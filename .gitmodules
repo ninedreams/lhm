@@ -1,0 +1,15 @@
+[submodule "thirdparty/fmt"]
+	path = thirdparty/fmt
+	url = https://gitee.com/mirrors/fmt.git
+[submodule "thirdparty/json"]
+	path = thirdparty/json
+	url = https://gitee.com/mirrors/nlohmann-json.git
+[submodule "thirdparty/googletest"]
+	path = thirdparty/googletest
+	url = https://gitee.com/mirrors/googletest.git
+[submodule "thirdparty/spdlog"]
+	path = thirdparty/spdlog
+	url = https://gitclone.com/github.com/gabime/spdlog.git
+[submodule "thirdparty/gflags"]
+	path = thirdparty/gflags
+	url = https://gitee.com/mirrors/gflags.git

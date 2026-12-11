@@ -1,0 +1,107 @@
+{
+  "_comment": "lhm CI 统一判据。ops 指标由 ci/ci.py ops 采集；limit 为门槛，direction=at_least/at_most。model 为按后端的基础判据 × 量化系数，calibrated 为实测固化值（ci.py model --update-baseline 写入），优先于计算值。",
+  "tolerance": {
+    "ops_headroom_pct": 25,
+    "model_headroom_pct": 20
+  },
+  "ops": {
+    "cpu": {
+      "matmul_512_gflops": {
+        "direction": "at_least",
+        "limit": 18.6
+      },
+      "gemv_4096x2560_mflops": {
+        "direction": "at_least",
+        "limit": 1690.0
+      },
+      "matmul_512_mflops": {
+        "direction": "at_least",
+        "limit": 20160.0
+      },
+      "rmsnorm_4096x2560_melem_s": {
+        "direction": "at_least",
+        "limit": 755.0
+      },
+      "transpose_2d_1024_mb_s": {
+        "direction": "at_least",
+        "limit": 13910.0
+      },
+      "silu_1m_ms": {
+        "direction": "at_most",
+        "limit": 3.3
+      },
+      "softmax_1m_ms": {
+        "direction": "at_most",
+        "limit": 5.9
+      },
+      "add_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.8
+      },
+      "copy_f32_f16_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.4
+      },
+      "buffer_pool_256kb_ms": {
+        "direction": "at_most",
+        "limit": 0.9
+      }
+    },
+    "metal": {
+      "matmul_512_gflops": {
+        "direction": "at_least",
+        "limit": 153.8
+      }
+    },
+    "cuda": {}
+  },
+  "model": {
+    "default": {
+      "min_decode_tps": 1.0,
+      "max_question_secs": 600,
+      "min_pass_ratio": 0.6,
+      "max_tokens": 256
+    },
+    "backends": {
+      "cpu": {
+        "min_decode_tps": 1.0,
+        "max_question_secs": 600,
+        "max_tokens": 256
+      },
+      "metal": {
+        "min_decode_tps": 4.0,
+        "max_question_secs": 240,
+        "max_tokens": 384
+      },
+      "cuda": {
+        "min_decode_tps": 15.0,
+        "max_question_secs": 90,
+        "max_tokens": 384
+      }
+    },
+    "quant_tps_factor": {
+      "q2_k_m": 1.6,
+      "q3_k_m": 1.4,
+      "q4_k_m": 1.0,
+      "q5_k_m": 0.9,
+      "q6_k_m": 0.7,
+      "q8_0": 0.6,
+      "q4_k_s": 1.05,
+      "q6_k_s": 0.75
+    },
+    "calibrated": {
+      "metal": {
+        "q4_k_m": {
+          "min_decode_tps": 6.39,
+          "measured_median_tps": 7.98,
+          "calibrated": true
+        },
+        "q6_k_m": {
+          "min_decode_tps": 1.36,
+          "measured_median_tps": 1.7,
+          "calibrated": true
+        }
+      }
+    }
+  }
+}

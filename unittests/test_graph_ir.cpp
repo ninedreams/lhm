@@ -1,0 +1,286 @@
+// L1 图 IR 的负向校验（越界 / 重复写 / 乱序 / 别名 / 形状 /
+// attrs / StateRef 被拒）+ 正向的拓扑、liveness 复用与稳定 dump。
+//
+// 这些用例只依赖 lhm_graph（L1）与 duma（L0），不加载模型、不碰设备 API，
+// 因此 CI 上任何后端组合都能跑，作为独立回退线。
+#include <gtest/gtest.h>
+
+#include <string>
+
+#include "graph/graph_ir.h"
+
+using namespace lhm;
+
+namespace {
+
+// 4x8 的权重描述符：形状校验只看 rows/cols/dtype，不需要真实权重数据。
+const WeightRef kW{nullptr, 0, 4, 8};
+
+struct Fixture {
+    ComputeGraph g;
+    GraphBuilder b;
+    Fixture() : b(g) {}
+};
+
+MatAttrs gemv_attrs() { return MatAttrs{&kW, nullptr, 4, 8, 0}; }
+
+// 合法链：x(8) → norm(8) → norm(8) → norm(8) → gemv → out(4)
+// 共 5 个槽位、4 个节点；liveness 复用后物理槽位应降到 2。
+void build_chain(Fixture& f) {
+    const int x = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    const int s1 = f.b.alloc(8), s2 = f.b.alloc(8), s3 = f.b.alloc(8);
+    const int o  = f.b.alloc(4);
+    f.b.add_node(OpType::RMSNorm, {x}, {s1}, NormAttrs{8, 1e-5f, nullptr});
+    f.b.add_node(OpType::RMSNorm, {s1}, {s2}, NormAttrs{8, 1e-5f, nullptr});
+    f.b.add_node(OpType::RMSNorm, {s2}, {s3}, NormAttrs{8, 1e-5f, nullptr});
+    f.b.add_node(OpType::Gemv, {s3}, {o}, gemv_attrs());
+}
+
+void expect_error(GraphBuilder& b, const char* needle) {
+    EXPECT_FALSE(b.finalize()) << b.error();
+    EXPECT_NE(b.error().find(needle), std::string::npos)
+        << "期望包含 '" << needle << "'，实际: " << b.error();
+    EXPECT_TRUE(b.topo().empty());
+}
+
+// 极简 Executor：验证图对外只有中性 capture/launch 接口。
+struct ProbeExecutor final : Executor {
+    bool supports = true;
+    int captured = 0, launched = 0;
+    bool supports_graph() const override { return supports; }
+    bool capture(ComputeGraph&) override { ++captured; return true; }
+    void launch(ComputeGraph&) override { ++launched; }
+    void execute_node(ComputeGraph&, const GraphNode&, ExecContext&) override {}
+    void execute_all(ComputeGraph&, ExecContext&) override {}
+};
+
+} // namespace
+
+// ---- 负向用例（≥8）------------------------------------------------------
+
+TEST(GraphIRNegative, InputSlotOutOfRange) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    const int y = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    f.b.add_node(OpType::RMSNorm, {99}, {y}, NormAttrs{8, 1e-5f, nullptr});
+    expect_error(f.b, "输入槽越界");
+}
+
+TEST(GraphIRNegative, OutputSlotOutOfRange) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    f.b.add_node(OpType::RMSNorm, {x}, {99}, NormAttrs{8, 1e-5f, nullptr});
+    expect_error(f.b, "输出槽越界");
+}
+
+TEST(GraphIRNegative, AttrsTypeMismatch) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    const int y = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    f.b.add_node(OpType::Gemv, {x}, {y}, NormAttrs{8, 1e-5f, nullptr});
+    expect_error(f.b, "attrs 与 op 类型不符");
+}
+
+TEST(GraphIRNegative, EmptyAttrsRejected) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    const int y = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    f.b.add_node(OpType::RMSNorm, {x}, {y}, std::monostate{});
+    expect_error(f.b, "attrs 与 op 类型不符");
+}
+
+TEST(GraphIRNegative, ShapeMismatch) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    const int y = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    // n=100 超过槽位容量，且权重描述符与 rows/cols 不一致也算形状违规
+    f.b.add_node(OpType::RMSNorm, {x}, {y}, NormAttrs{100, 1e-5f, nullptr});
+    expect_error(f.b, "形状/attrs 与槽位容量不符");
+}
+
+TEST(GraphIRNegative, WeightShapeMismatch) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    const int y = f.b.alloc(4);
+    f.b.mark_external_input(x);
+    f.b.add_node(OpType::Gemv, {x}, {y}, MatAttrs{&kW, nullptr, 8, 8, 0});
+    expect_error(f.b, "形状/attrs 与槽位容量不符");
+}
+
+TEST(GraphIRNegative, DuplicateWrite) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    const int y = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    f.b.add_node(OpType::RMSNorm, {x}, {y}, NormAttrs{8, 1e-5f, nullptr});
+    f.b.add_node(OpType::RMSNorm, {x}, {y}, NormAttrs{8, 1e-5f, nullptr});
+    expect_error(f.b, "重复写槽");
+}
+
+TEST(GraphIRNegative, InPlaceAliasRejected) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    // 只允许 ResidualAdd / SwiGLU 声明原地语义
+    f.b.add_node(OpType::RMSNorm, {x}, {x}, NormAttrs{8, 1e-5f, nullptr});
+    expect_error(f.b, "非法 in-place 别名");
+}
+
+TEST(GraphIRNegative, UndefinedInput) {
+    Fixture f;
+    (void)f.b.alloc(8);           // slot 0
+    (void)f.b.alloc(8);           // slot 1：既不写也不标为外部输入
+    const int o = f.b.alloc(8);
+    f.b.add_node(OpType::RMSNorm, {1}, {o}, NormAttrs{8, 1e-5f, nullptr});
+    expect_error(f.b, "输入槽未定义");
+}
+
+TEST(GraphIRNegative, OutOfOrderRead) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    const int y = f.b.alloc(8);
+    const int o = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    // node 0 先读 slot 1，node 1 才写它 → 前向引用（乱序）
+    f.b.add_node(OpType::RMSNorm, {y}, {o}, NormAttrs{8, 1e-5f, nullptr});
+    f.b.add_node(OpType::RMSNorm, {x}, {y}, NormAttrs{8, 1e-5f, nullptr});
+    expect_error(f.b, "前向引用（乱序）");
+}
+
+TEST(GraphIRNegative, StateRefMissing) {
+    Fixture f;
+    const int x = f.b.alloc(8);
+    const int o = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    AttnAttrs a;
+    a.NH = 2; a.NK = 2; a.HD = 4; a.half = 2; a.scale = 0.5f;
+    // 输入槽容量按 AttnAttrs 校验：q=NH*2*HD=16，k/v=NK*HD=8，out=NH*HD=8
+    const int q = f.b.alloc(16), k = f.b.alloc(8), v = f.b.alloc(8);
+    (void)x; (void)o;
+    f.b.add_node(OpType::AttentionDecode, {q, k, v}, {o}, a);
+    // q/k/v 从未写入 → 先被"输入槽未定义"挡下；补齐外部输入声明以触达状态校验
+    f.g.mark_external_input(q);
+    f.g.mark_external_input(k);
+    f.g.mark_external_input(v);
+    expect_error(f.b, "StateRef kind 与 op 不符");
+}
+
+TEST(GraphIRNegative, StateRefDuplicateId) {
+    Fixture f;
+    const int q = f.b.alloc(16), k = f.b.alloc(8), v = f.b.alloc(8);
+    const int o1 = f.b.alloc(8), o2 = f.b.alloc(8);
+    for (int s : {q, k, v}) f.b.mark_external_input(s);
+    AttnAttrs a;
+    a.NH = 2; a.NK = 2; a.HD = 4; a.half = 2; a.scale = 0.5f;
+    const StateRef st{7, StateKind::KVCache, 1024};
+    f.b.add_node(OpType::AttentionDecode, {q, k, v}, {o1}, a, st);
+    f.b.add_node(OpType::AttentionDecode, {q, k, v}, {o2}, a, st);
+    expect_error(f.b, "StateRef id 重复");
+}
+
+TEST(GraphIRNegative, StateRefIdNotMonotone) {
+    Fixture f;
+    const int q = f.b.alloc(16), k = f.b.alloc(8), v = f.b.alloc(8);
+    const int o1 = f.b.alloc(8), o2 = f.b.alloc(8);
+    for (int s : {q, k, v}) f.b.mark_external_input(s);
+    AttnAttrs a;
+    a.NH = 2; a.NK = 2; a.HD = 4; a.half = 2; a.scale = 0.5f;
+    f.b.add_node(OpType::AttentionDecode, {q, k, v}, {o1}, a,
+                 StateRef{9, StateKind::KVCache, 1024});
+    f.b.add_node(OpType::AttentionDecode, {q, k, v}, {o2}, a,
+                 StateRef{3, StateKind::KVCache, 1024});
+    expect_error(f.b, "StateRef id 未按拓扑序递增");
+}
+
+// ---- 正向用例 ------------------------------------------------------------
+
+TEST(GraphIRPositive, ValidGraphFinalizes) {
+    Fixture f;
+    build_chain(f);
+    ASSERT_TRUE(f.b.finalize()) << f.b.error();
+    EXPECT_TRUE(f.b.error().empty());
+    EXPECT_TRUE(f.g.finalized());
+    EXPECT_EQ(f.g.num_nodes(), 4);
+    EXPECT_EQ(f.g.pool().num_slots(), 5);
+    ASSERT_EQ(f.b.topo().size(), 4u);
+    for (size_t i = 0; i < f.b.topo().size(); ++i)
+        EXPECT_EQ(f.b.topo()[i], i) << "构建顺序即拓扑序";
+    EXPECT_LT(f.b.planned_slots(), f.g.pool().num_slots());
+}
+
+TEST(GraphIRPositive, TensorDescAndStableDump) {
+    Fixture f;
+    build_chain(f);
+    ASSERT_TRUE(f.b.finalize()) << f.b.error();
+    ASSERT_EQ(f.g.tensors().size(), 5u);
+    EXPECT_EQ(f.g.tensors()[0].numel(), 8);
+    EXPECT_EQ(f.g.tensors()[0].dtype, DType::F32);
+    ASSERT_EQ(f.g.tensors()[0].stride.size(), 1u);
+    EXPECT_EQ(f.g.tensors()[0].stride[0], 1);
+    EXPECT_EQ(f.g.tensors()[0].slot, 0);
+    const std::string d = f.g.dump();
+    EXPECT_NE(d.find("# lhm graph dump v1\nnodes=4 slots=5 elems=36 bytes=144\n"),
+              std::string::npos) << d;
+    EXPECT_NE(d.find("node 0|RMSNorm|in=0|out=1|w=-|w2=-|n=8|rows=0|cols=0"),
+              std::string::npos) << d;
+    EXPECT_NE(d.find("node 3|Gemv|in=3|out=4|w=4x8@0|w2=-|n=0|rows=4|cols=8"),
+              std::string::npos) << d;
+}
+
+TEST(GraphIRPositive, LivenessReuseCompactsPhysicalSlots) {
+    Fixture f;
+    build_chain(f);
+    ASSERT_TRUE(f.b.finalize(true)) << f.b.error();
+    const int planned = f.b.planned_slots();
+    ASSERT_GT(planned, 0);
+    EXPECT_EQ(f.g.pool().num_slots(), planned);
+    EXPECT_LT(planned, 5) << "liveness 必须真的复用槽位";
+    EXPECT_EQ(f.g.tensors().size(), (size_t)planned);
+    // 节点引用必须全部落到压缩后的槽位范围内，且描述符与物理槽一致
+    for (const auto& n : f.g.nodes()) {
+        for (int s : n.inputs) {
+            EXPECT_GE(s, 0);
+            EXPECT_LT(s, planned);
+            EXPECT_GE((int64_t)f.g.pool().size(s), 0);
+        }
+        for (int s : n.outputs) {
+            EXPECT_GE(s, 0);
+            EXPECT_LT(s, planned);
+        }
+    }
+    EXPECT_NE(f.g.dump().find("slots=" + std::to_string(planned)),
+              std::string::npos);
+}
+
+TEST(GraphIRPositive, NeutralCaptureLaunchAPI) {
+    Fixture f;
+    build_chain(f);
+    ASSERT_TRUE(f.b.finalize()) << f.b.error();
+    ProbeExecutor e;
+    EXPECT_TRUE(f.g.capture(e));
+    EXPECT_EQ(e.captured, 1);
+    f.g.launch(e);
+    EXPECT_EQ(e.launched, 1);
+    e.supports = false;
+    EXPECT_FALSE(f.g.capture(e));
+    EXPECT_EQ(e.captured, 1);
+}
+
+TEST(GraphIRPositive, ClearRebuildsGraph) {
+    Fixture f;
+    build_chain(f);
+    ASSERT_TRUE(f.b.finalize()) << f.b.error();
+    f.g.clear();
+    EXPECT_EQ(f.g.num_nodes(), 0);
+    EXPECT_EQ(f.g.pool().num_slots(), 0);
+    EXPECT_FALSE(f.g.finalized());
+    build_chain(f);
+    EXPECT_TRUE(f.b.finalize()) << f.b.error();
+    EXPECT_EQ(f.g.num_nodes(), 4);
+}

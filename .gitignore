@@ -1,0 +1,12 @@
+.vscode
+build
+build_asan
+.codefree
+.codefree-mem
+duma/build
+duma/build-asan
+/models
+logs
+/ci/out
+/ci/__pycache__
+.DS_Store

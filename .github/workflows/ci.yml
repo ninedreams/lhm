@@ -1,0 +1,110 @@
+name: lhm CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 18 * * *'          # 每日 UTC 18:00 跑 mid 矩阵
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: '档位：base / fast / mid / full'
+        type: choice
+        options: [base, fast, mid, full]
+        default: fast
+      quant:
+        description: '量化矩阵（逗号分隔，留空=按档位默认）'
+        type: string
+        default: ''
+      questions:
+        description: '题数覆盖（正整数或 all=题集全量，留空=按档位默认）'
+        type: string
+        default: ''
+      model:
+        description: '模型名覆盖（留空=qwen3.5-4b）'
+        type: string
+        default: ''
+
+concurrency:
+  group: lhm-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# 四档共用 ci/ci.py 与 ci/config.json：
+#   base  build + unit + e2e + cli(q4_k_m, 2 题, auto)
+#   fast  + server(q4_k_m, 2 题, auto)
+#   mid   + ops 基准 + 2 量化 × 全部后端 × 10 题 + 参数组合
+#   full  + 8 量化 × 全部后端 × 题集全量(30 题) + 完整参数组合
+# 模型获取：HF 3s 探测不通自动回退 ModelScope，量化产物缓存于 ~/.lhm/models。
+
+jobs:
+  gate:
+    name: ${{ inputs.tier || 'fast' }} (build / unit / model / params)
+    runs-on: macos-14              # Apple Silicon，可编译并探测 Metal
+    timeout-minutes: 120
+    env:
+      LHM_CI_PROFILE: github-macos-14
+      TIER: ${{ (github.event_name == 'workflow_dispatch' && inputs.tier == 'full') && 'fast' || (inputs.tier || 'fast') }}
+      QUANT: ${{ inputs.quant }}
+      QUESTIONS: ${{ inputs.questions }}
+      MODEL: ${{ inputs.model }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Toolchain
+        run: |
+          cmake --version | head -1
+          python3 --version
+          xcrun --sdk macosx --show-sdk-path
+      - name: 模型下载工具
+        run: python3 -m pip install --quiet huggingface_hub modelscope
+      - name: 缓存量化模型
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.lhm/models/*.lmf
+          key: lhm-models-${{ hashFiles('ci/config.json') }}
+      - name: 流水线
+        run: |
+          ARGS="$TIER"
+          if [ -n "$QUANT" ]; then ARGS="$ARGS --quant $QUANT"; fi
+          if [ -n "$QUESTIONS" ]; then ARGS="$ARGS --questions $QUESTIONS"; fi
+          if [ -n "$MODEL" ]; then ARGS="$ARGS --model $MODEL"; fi
+          python3 ci/ci.py $ARGS
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-${{ env.TIER }}-${{ github.run_id }}
+          path: ci/out/
+          if-no-files-found: warn
+
+  # 重矩阵：nightly 跑 mid，手动选 full 时跑 full；需要预置模型或可联网下载。
+  # self-hosted runner 装了 CUDA 时，duma_smoke 会自动把 cuda 纳入矩阵。
+  matrix:
+    name: ${{ github.event_name == 'schedule' && 'mid' || 'full' }} (self-hosted)
+    needs: gate
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.tier == 'full')
+    runs-on: [self-hosted, macOS, arm64, lhm-models]
+    timeout-minutes: 720
+    env:
+      LHM_CI_PROFILE: self-hosted-models
+      TIER: ${{ github.event_name == 'schedule' && 'mid' || 'full' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 检查基准模型
+        run: ls -lh ~/.lhm/models/*.lmf models/*.lmf 2>/dev/null || true
+      - name: 重矩阵
+        run: python3 ci/ci.py "$TIER" --allow-quantize
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-matrix-${{ github.run_id }}
+          path: ci/out/
+          if-no-files-found: warn

@@ -1,0 +1,133 @@
+// duma - CUDA 量化 gemv 扩展（模型权重投影走 NVIDIA GPU）。
+//
+// 与 Metal 版（metal_gemv.h，统一内存零拷贝）不同，CUDA 为离散显存：
+//   - 权重经 register_weights 一次性上传到 GPU 显存（cudaMemcpy，
+//     返回内部记录的注册表项；unregister 时释放）；
+//   - 每次 gemv：x 主机->设备拷贝、内核计算、y 设备->主机拷贝，
+//     返回时 y 已就绪（同步语义）；
+//   - w 参数传主机指针（必须位于已注册区间内），内部换算设备偏移。
+//
+// 不支持的 dtype / 未注册 / 无 GPU 返回 false（调用方回退 CPU），
+// 与 metal_gemv 的回退语义一致。
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace duma::cuda {
+
+// 编译进 CUDA 后端且 GPU 可用。
+bool gemv_supported();
+
+// 设置显存预留（给 scratch/KV cache/驱动开销），默认 1GB。
+// 必须在 register_weights 之前调用。
+void set_vram_reserve(size_t bytes);
+
+// 注册一段权重内存（整体上传显存）。幂等（重复注册同基址返回 true）。
+// 显存不足 / 无 GPU 返回 false。
+bool register_weights(const void* base, size_t bytes);
+// 注销（释放设备副本）。
+void unregister_weights(const void* base);
+
+// y (rows) = W @ x。W (rows, cols) 行主序，dtype 为 lmf 码：
+//   1=f16, 8=q8_0, 9=q4_0, 10..15=q2_k..q8_k（w 指向已注册区间内）。
+// 不支持的 dtype 返回 false。
+bool gemv(uint32_t dtype, const uint8_t* w, const float* x, float* y,
+          uint32_t rows, uint32_t cols);
+// 融合版：y1 = W1 @ x, y2 = W2 @ x（同 dtype 同形状，一次内核往返）。
+bool gemv2(uint32_t dtype, const uint8_t* w1, const uint8_t* w2,
+           const float* x, float* y1, float* y2,
+           uint32_t rows, uint32_t cols);
+// 批量版（prefill / 投机 verify）：X (n, cols) 行主序，Y (n, rows)
+// 行主序，Y[t] = W @ X[t]。反量化一次服务 n 个 token。
+bool gemm(uint32_t dtype, const uint8_t* w, const float* X, int n,
+          float* Y, uint32_t rows, uint32_t cols);
+
+// ---- 设备端 API（全 forward pass：中间激活常驻显存）-------------------
+// 设备端 gemv：x_dev/y_dev 均为设备指针（调用方管理），不做 H2D/D2H。
+// w 仍传主机指针（查注册区间换算设备偏移）。同步语义（返回时 y_dev 就绪）。
+bool gemv_dev(uint32_t dtype, const uint8_t* w, const float* x_dev,
+              float* y_dev, uint32_t rows, uint32_t cols);
+// 设备端融合双矩阵：y1 = W1 @ x, y2 = W2 @ x（同 dtype 同形状）。
+bool gemv2_dev(uint32_t dtype, const uint8_t* w1, const uint8_t* w2,
+               const float* x_dev, float* y1_dev, float* y2_dev,
+               uint32_t rows, uint32_t cols);
+// 分配/释放设备内存（模型层管理 KV cache / attention scratch）。
+bool alloc_dev(size_t bytes, void** dev);
+void free_dev(void* dev);
+// 设备端 H2D / D2H（模型层控制传输时机）。
+bool h2d(void* dev, const void* host, size_t bytes);
+bool d2h(void* host, const void* dev, size_t bytes);
+
+// ---- CUDA attention kernel（full attention 单 token decode）-----------
+// 参数说明（Qwen3.5 gated full attention）：
+//   q_raw: (NH, 2*HD) 设备指针，每 head [q | gate]
+//   k_raw: (NK, HD) 设备指针
+//   v_raw: (NK, HD) 设备指针
+//   q_norm_w / k_norm_w: (HD,) 设备指针（per-head RMSNorm 权重）
+//   k_cache / v_cache: (ctx_len, NK*HD) 设备指针（常驻显存）
+//   cos_buf / sin_buf: (half,) 设备指针（RoPE 预计算）
+//   attn_out: (NH, HD) 设备指针（输出）
+//   NH/NK/HD/half: 形状参数
+//   p_dev: 当前 token 绝对位置（设备内存，T = p+1）
+//   max_t: block 内 scores 共享内存容量（= 模型 max_ctx；须先经
+//          attention_prepare 校验并通过）
+//   scale: 1/sqrt(HD)
+//   rms_eps: RMSNorm epsilon
+// 返回 false：形状非法 / kernel launch 失败（调用方须终止本次 forward）。
+bool attention_decode(const float* q_raw, const float* k_raw,
+                      const float* v_raw, const float* q_norm_w,
+                      const float* k_norm_w, float* k_cache,
+                      float* v_cache, const float* cos_buf,
+                      const float* sin_buf, float* attn_out,
+                      int NH, int NK, int HD, int half,
+                      const int* p_dev, int max_t,
+                      float scale, float rms_eps);
+
+// 按 max_ctx 预检并登记 attention 的动态共享内存（>48KB 时需 opt-in）。
+// 必须在 CUDA Graph 录制之前调用；返回 false 表示当前上下文的共享内存
+// 装不下 max_t 个 token —— 调用方应拒绝启用 CUDA，绝不静默截断历史。
+bool attention_prepare(int max_t);
+
+// ---- 全 forward pass 辅助 kernel（设备端指针，调用方管理 stream）----
+// 获取当前 CUDA stream（模型层 kernel 需与 gemv_dev 同 stream）。
+// 返回 void* 避免非 CUDA 编译单元依赖 cuda_runtime.h。
+void* stream();
+
+// RMSNorm (Gemma: x * rsqrt(mean(x^2)+eps) * (1+w))
+void rmsnorm_dev(const float* x, const float* w, float* out, int n,
+                 float eps);
+// SwiGLU: out[i] = silu(gate[i]) * up[i]
+void swiglu_dev(const float* gate, const float* up, float* out, int n);
+// 残差: x[i] += out[i]
+void residual_add_dev(float* x, const float* out, int n);
+// DeltaNet 单 token recurrent step（conv1d + l2norm + delta rule + gated norm）
+// qkv: (C,) 设备指针（in_proj 输出，C = 2*nk*dk + nv*dv）
+// z: (nv*dv,) 设备指针（in_z 输出）
+// a: (nv,) 设备指针（in_a 输出）
+// b: (nv,) 设备指针（in_b 输出）
+// conv_w: (C*KW,) 设备指针
+// conv_hist: ((KW-1)*C,) 设备指针（持久，kernel 内更新）
+// state: (nv*dk*dv,) 设备指针（持久，kernel 内更新）
+// a_log: (nv,) 设备指针
+// dt_bias: (nv,) 设备指针
+// gnorm: (dv,) 设备指针
+// out: (nv*dv,) 设备指针
+void deltanet_step_dev(const float* qkv, const float* z, const float* a,
+                       const float* b, const float* conv_w, float* conv_hist,
+                       float* state, const float* a_log, const float* dt_bias,
+                       const float* gnorm, float* out,
+                       int nk, int nv, int dk, int dv, int kw, float rms_eps);
+
+// ---- CUDA Graph 录制/执行（decode 专用）-------------------------------
+// 开始录制：后续所有 kernel launch 被捕获到 Graph（不实际执行）。
+// 返回 true 表示录制开始成功。
+bool graph_begin_capture();
+// 结束录制：返回 cudaGraphExec_t（void*），失败返回 nullptr。
+void* graph_end_capture();
+// 执行已录制的 Graph（一次 API 调用替代 N 次 kernel launch）。
+void graph_launch(void* graph_exec);
+// 销毁 Graph
+void graph_destroy(void* graph_exec);
+
+} // namespace duma::cuda
