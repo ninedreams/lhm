@@ -1,0 +1,122 @@
+// 多模态媒体解码库（L1/L2 通用，模型无关）。
+//
+// 定位与边界（docs/architecture.md「多模态」一节）：
+//   - 本模块只负责「字节 -> 解码后的像素/采样值/帧」与「图像预处理
+//     （smart resize / 归一化 / CHW 变换）」，不含任何模型语义；
+//     L3（模型层）负责把解码结果喂进自己的多模态编码器。
+//   - 全自研，不引第三方解码库（类比 llama.cpp 自研 stb 系的思路，
+//     但代码适配本项目：spdlog 日志、显式错误串、C++17）。
+//   - 支持的容器/编码：
+//       图片：PNG（8bit，全部 5 种行滤波，不支持 interlace）、
+//             JPEG（baseline，SOF0；progressive/算术编码显式报错）、
+//             BMP（24/32bit 无压缩）、PPM/PGM（P5/P6）
+//       音频：WAV（PCM u8/s16/s24/s32、float32/64；多声道取均值）+
+//             线性插值重采样
+//       视频：GIF（87a/89a，自研 LZW，含 interlace 行重排）、
+//             AVI/MJPEG（RIFF movi 最小解析 + JPEG 帧）、
+//             帧图片目录（按文件名序逐帧解码）
+//     MP4/H.264/HEVC 明确不支持（自研熵解码+帧间预测不现实），
+//     显式报错并指引转 GIF / MJPEG / 帧目录。
+//   - 所有解码失败显式返回 false + 错误串，绝不静默产出坏数据。
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lhm::media {
+
+// ---- 解码结果 ----------------------------------------------------------
+
+struct Image {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgb;   // 交织 RGB，3*w*h（alpha 丢弃）
+};
+
+struct Audio {
+    int sample_rate = 0;
+    std::vector<float> pcm_mono;   // 单声道 [-1,1]
+};
+
+struct Video {
+    std::vector<Image> frames;
+    double fps = 8.0;              // GIF 帧延迟折算 / AVI 头部 / 目录默认
+};
+
+// 一次多模态输入的一段：文本 or 已解码媒体。
+// CLI / Server 负责把路径、base64 变成字节并解码；Engine / 模型层
+// 只消费这里的结果。
+struct ContentPart {
+    enum class Kind { Text, Image, Audio, Video };
+    Kind        kind = Kind::Text;
+    std::string text;   // Kind::Text
+    Image       image;  // Kind::Image
+    Audio       audio;  // Kind::Audio
+    Video       video;  // Kind::Video
+
+};
+
+// ---- 解码 API（魔数探测，字节 -> 结构）----------------------------------
+// 失败返回 false 并把人类可读原因写入 *err（err 可为 nullptr）。
+
+bool decode_image(const uint8_t* data, size_t n, Image& out,
+                  std::string* err = nullptr);
+bool decode_audio(const uint8_t* data, size_t n, int target_rate, Audio& out,
+                  std::string* err = nullptr);
+bool decode_video(const uint8_t* data, size_t n, int max_frames, Video& out,
+                  std::string* err = nullptr);
+
+// ---- 文件入口（读文件 + 目录帧序列展开）---------------------------------
+
+bool load_image_file(const std::string& path, Image& out,
+                     std::string* err = nullptr);
+bool load_audio_file(const std::string& path, int target_rate, Audio& out,
+                     std::string* err = nullptr);
+// path：.gif / .avi(.mjpeg) 文件，或「帧图片目录」。
+bool load_video(const std::string& path, int max_frames, Video& out,
+                std::string* err = nullptr);
+// 文本文件整读（CLI /file、server 便捷用）。
+bool load_text_file(const std::string& path, std::string& out,
+                    std::string* err = nullptr);
+
+// ---- base64（server 的 data URL 用）-------------------------------------
+
+bool base64_decode(std::string_view in, std::vector<uint8_t>& out);
+std::string base64_encode(const uint8_t* data, size_t n);
+
+// ---- 各解码器（按格式分发，实现分布在 image_*.cpp / audio.cpp / video.cpp）--
+
+bool decode_png(const uint8_t* data, size_t n, Image& out, std::string* err);
+bool decode_jpeg(const uint8_t* data, size_t n, Image& out, std::string* err);
+bool decode_bmp(const uint8_t* data, size_t n, Image& out, std::string* err);
+bool decode_ppm(const uint8_t* data, size_t n, Image& out, std::string* err);
+bool decode_wav(const uint8_t* data, size_t n, int target_rate, Audio& out,
+                std::string* err);
+bool decode_gif(const uint8_t* data, size_t n, int max_frames, Video& out,
+                std::string* err);
+bool decode_avi_mjpeg(const uint8_t* data, size_t n, int max_frames,
+                      Video& out, std::string* err);
+
+// ---- 图像预处理（Qwen-VL 系语义）-----------------------------------------
+
+// smart_resize：把 (w,h) 调整为 factor 的整数倍并夹进
+// [min_pixels, max_pixels] 像素预算（HF Qwen2.5-VL image_processing
+// 的 smart_resize 语义；factor = patch*merge）。
+void smart_resize(int& w, int& h, int factor, int min_pixels,
+                  int max_pixels);
+
+// 双线性缩放（RGB 交织），dst 尺寸由调用方给出（通常来自 smart_resize）。
+void resize_bilinear(const uint8_t* src, int sw, int sh, int dw, int dh,
+                     std::vector<uint8_t>& out);
+
+// RGB -> CHW float32，按通道 mean/std 归一化（out 尺寸 3*dw*dh）。
+void normalize_chw(const uint8_t* rgb, int w, int h, const float mean[3],
+                   const float stdv[3], std::vector<float>& out);
+
+// ---- 音频重采样（线性插值，任意率 -> target）------------------------------
+
+void resample_pcm(const std::vector<float>& in, int in_rate, int out_rate,
+                  std::vector<float>& out);
+
+} // namespace lhm::media

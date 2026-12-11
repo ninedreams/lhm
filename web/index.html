@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>lhm-server 控制台</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #0f1117; color: #d7dae0; display: flex; height: 100vh;
+  }
+  /* ---------- 左侧聊天区 ---------- */
+  .chat-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .chat-header {
+    padding: 14px 20px; border-bottom: 1px solid #23262f;
+    font-size: 18px; font-weight: 600; color: #7aa2f7;
+    display: flex; align-items: center; gap: 10px;
+  }
+  .chat-header .dot { width: 9px; height: 9px; border-radius: 50%; background: #565f89; }
+  .chat-header .dot.ok  { background: #9ece6a; }
+  .chat-header .dot.err { background: #f7768e; }
+  #messages {
+    flex: 1; overflow-y: auto; padding: 20px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .msg { max-width: 80%; padding: 10px 14px; border-radius: 10px;
+         white-space: pre-wrap; word-break: break-word; line-height: 1.55; }
+  .msg.user   { align-self: flex-end; background: #2d4a7a; color: #e6e9ef; }
+  .msg.assistant { align-self: flex-start; background: #1c1f2b; border: 1px solid #2a2e3a; }
+  .msg.error  { align-self: stretch; max-width: 100%; background: #3a1e26; color: #f7768e; border: 1px solid #5a2e3a; }
+  .msg-body { white-space: pre-wrap; }
+  .msg-meta { font-size: 11px; color: #79818f; margin-top: 6px; font-family: Consolas, monospace; }
+  .msg-body pre { background: #0f1117; border: 1px solid #2a2e3a; border-radius: 6px;
+                  padding: 8px 10px; overflow-x: auto; margin: 6px 0; font-size: 12px;
+                  font-family: Consolas, monospace; }
+  .msg-body code { background: #0f1117; border-radius: 4px; padding: 1px 5px;
+                   font-family: Consolas, monospace; font-size: 12.5px; color: #9ece6a; }
+  .msg-body pre code { background: none; padding: 0; color: inherit; }
+  .msg-body h1, .msg-body h2, .msg-body h3 { margin: 8px 0 4px; font-size: 1.06em; color: #7aa2f7; }
+  .msg-body ul, .msg-body ol { margin: 4px 0; padding-left: 22px; }
+  .msg-body li { margin: 2px 0; }
+  .msg-body p { margin: 4px 0; }
+  .msg-body a { color: #7aa2f7; }
+  .msg.assistant .msg-body { cursor: pointer; }
+  .chat-header .spacer { flex: 1; }
+  button.small { padding: 5px 12px; font-size: 12px; }
+  .composer {
+    border-top: 1px solid #23262f; padding: 12px 16px;
+    display: flex; gap: 10px; align-items: flex-end;
+  }
+  #input {
+    flex: 1; background: #161923; color: #d7dae0; border: 1px solid #2a2e3a;
+    border-radius: 8px; padding: 10px 12px; font-size: 14px;
+    resize: none; height: 68px; font-family: inherit;
+  }
+  #input:focus { outline: none; border-color: #7aa2f7; }
+  button {
+    background: #2d4a7a; color: #e6e9ef; border: none; border-radius: 8px;
+    padding: 10px 18px; font-size: 14px; cursor: pointer; white-space: nowrap;
+  }
+  button:hover { background: #3a5d97; }
+  button:disabled { background: #333846; color: #79818f; cursor: not-allowed; }
+  button.ghost { background: #23262f; color: #a9b1d6; }
+  button.ghost:hover { background: #2c3040; }
+  /* ---------- 右侧面板 ---------- */
+  .side-pane {
+    width: 380px; border-left: 1px solid #23262f; overflow-y: auto;
+    padding: 16px; display: flex; flex-direction: column; gap: 16px;
+    background: #12141c;
+  }
+  .card {
+    background: #161923; border: 1px solid #2a2e3a; border-radius: 10px;
+    padding: 14px;
+  }
+  .card h3 { font-size: 13px; color: #7aa2f7; margin-bottom: 10px;
+             text-transform: uppercase; letter-spacing: .5px; }
+  .row { display: flex; justify-content: space-between; padding: 3px 0; font-size: 13px; }
+  .row .k { color: #8b93a7; }
+  .row .v { color: #d7dae0; font-family: Consolas, monospace; text-align: right; }
+  .row .v.good { color: #9ece6a; }
+  .row .v.perf { color: #e0af68; font-weight: 700; }
+  .msg-meta b { color: #e0af68; font-weight: 700; }
+  .conn-row { display: flex; gap: 8px; }
+  #baseUrl { flex: 1; background: #0f1117; color: #d7dae0; border: 1px solid #2a2e3a;
+             border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: Consolas, monospace; }
+  .testcase { padding: 8px 0; border-bottom: 1px dashed #23262f; font-size: 13px; }
+  .testcase:last-child { border-bottom: none; }
+  .tc-head { display: flex; justify-content: space-between; }
+  .tc-name { color: #c0caf5; }
+  .tc-status { font-family: Consolas, monospace; }
+  .tc-status.pass { color: #9ece6a; }
+  .tc-status.fail { color: #f7768e; }
+  .tc-status.run  { color: #e0af68; }
+  .tc-detail { color: #8b93a7; font-size: 12px; margin-top: 3px;
+               font-family: Consolas, monospace; word-break: break-all; white-space: pre-wrap; }
+  .controls { display: flex; gap: 10px; align-items: center; font-size: 13px; }
+  .controls label { color: #8b93a7; }
+  .controls input[type=number] {
+    width: 70px; background: #0f1117; color: #d7dae0; border: 1px solid #2a2e3a;
+    border-radius: 6px; padding: 5px 8px; font-family: Consolas, monospace;
+  }
+  .controls input[type=checkbox] { accent-color: #7aa2f7; }
+</style>
+</head>
+<body>
+  <div class="chat-pane">
+    <div class="chat-header">
+      <span>lhm-server 控制台</span>
+      <span class="dot" id="connDot"></span>
+      <span class="spacer"></span>
+      <button id="clearBtn" class="ghost small">清空对话</button>
+    </div>
+    <div id="messages">
+      <div class="msg assistant">输入内容并发送，调用 lhm-server 的 /v1/chat/completions（OpenAI 兼容格式）。右侧面板可查看模型与参数，并运行服务正确性自检。</div>
+    </div>
+    <div id="attachBar" style="display:none;border-top:1px solid #23262f;padding:8px 16px;flex-wrap:wrap;gap:8px;"></div>
+    <div class="composer">
+      <textarea id="input" placeholder="输入消息，Enter 发送 / Shift+Enter 换行…"></textarea>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button id="sendBtn">发送</button>
+        <div style="display:flex;gap:8px;">
+          <button id="attachBtn" class="ghost" style="flex:1;" title="附加图片/音频/视频">📎</button>
+          <button id="stopBtn" class="ghost" disabled>停止</button>
+        </div>
+      </div>
+      <input type="file" id="fileInput" multiple
+             accept="image/*,audio/*,video/*" style="display:none;">
+    </div>
+  </div>
+
+  <div class="side-pane">
+    <div class="card">
+      <h3>服务连接</h3>
+      <div class="conn-row">
+        <input id="baseUrl" value="http://127.0.0.1:8080">
+        <button id="connectBtn">连接</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>模型与参数</h3>
+      <div id="modelInfo"><div class="row"><span class="k">状态</span><span class="v">未连接</span></div></div>
+    </div>
+
+    <div class="card">
+      <h3>生成参数</h3>
+      <div class="controls">
+        <label>max_tokens</label>
+        <input type="number" id="maxTokens" value="2048" min="1" step="1">
+        <label><input type="checkbox" id="streamChk" checked> 流式</label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>服务正确性自检</h3>
+      <button id="testBtn" style="width:100%;margin-bottom:10px;">运行自检</button>
+      <div id="testResults"><div class="row"><span class="k">尚未运行</span></div></div>
+    </div>
+  </div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let ctrl = null; // AbortController for streaming requests
+const history = [];        // 多轮上下文 {role, content}
+const HISTORY_LIMIT = 8;   // 服务端每请求 reset，需重发最近 N 条
+
+// ---------- 工具 ----------
+function addMsg(role, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + role;
+  const body = document.createElement("div");
+  body.className = "msg-body";
+  body.textContent = text;
+  const meta = document.createElement("div");
+  meta.className = "msg-meta";
+  el.appendChild(body);
+  el.appendChild(meta);
+  el.body = body; el.meta = meta;
+  $("messages").appendChild(el);
+  $("messages").scrollTop = $("messages").scrollHeight;
+  return el;
+}
+function esc(s) {
+  return s == null ? "" : String(s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+// 安全 Markdown 渲染：整体先 HTML 转义，再生成受控标签（无 raw HTML 通道）
+function mdRender(src) {
+  if (!src) return "";
+  const inline = s => esc(s)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\*([^*\n]+)\*/g, "<i>$1</i>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+             '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  // 按 ``` 围栏切分：奇数段是代码块
+  const parts = String(src).split(/```(?:[a-zA-Z0-9+#-]*)\n?/);
+  let html = "";
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      html += "<pre><code>" + esc(parts[i].replace(/\n$/, "")) + "</code></pre>";
+      continue;
+    }
+    const lines = parts[i].split("\n");
+    let list = null, para = [];
+    const flushPara = () => { if (para.length) { html += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
+    const flushList = () => { if (list) { html += "</" + list + ">"; list = null; } };
+    for (const ln of lines) {
+      const t = ln.trim();
+      const h  = t.match(/^(#{1,3})\s+(.*)$/);
+      const ul = t.match(/^[-*]\s+(.*)$/);
+      const ol = t.match(/^\d+[.)]\s+(.*)$/);
+      if (h)       { flushPara(); flushList(); html += "<h" + h[1].length + ">" + inline(h[2]) + "</h" + h[1].length + ">"; }
+      else if (ul) { flushPara(); if (list !== "ul") { flushList(); html += "<ul>"; list = "ul"; } html += "<li>" + inline(ul[1]) + "</li>"; }
+      else if (ol) { flushPara(); if (list !== "ol") { flushList(); html += "<ol>"; list = "ol"; } html += "<li>" + inline(ol[1]) + "</li>"; }
+      else if (!t) { flushPara(); flushList(); }
+      else         { flushList(); para.push(t); }
+    }
+    flushPara(); flushList();
+  }
+  return html;
+}
+// 助手消息最终渲染（保留原文供复制）
+function renderFinal(el, raw) {
+  el.raw = raw;
+  el.body.innerHTML = mdRender(raw);
+}
+// 生成完成后附加耗时/吞吐 meta（读服务端 last_stats）
+async function attachMeta(el, t0) {
+  const secs = ((performance.now() - t0) / 1000).toFixed(1);
+  const h = await refreshHealth();
+  const st = (h && h.last_stats) || {};
+  el.meta.innerHTML = "耗时 <b>" + secs + "s</b> · decode <b>" +
+    (st.gen_tokens ?? "?") + " tok</b> @ <b>" + fmtTps(st.gen_tps) + " tok/s</b>";
+}
+function fmtTps(v) { return (typeof v === "number" && isFinite(v)) ? v.toFixed(2) : "-"; }
+
+function base() { return $("baseUrl").value.replace(/\/+$/, ""); }
+async function fetchJson(path, opts) {
+  const r = await fetch(base() + path, opts);
+  let body = null;
+  try { body = await r.json(); } catch (_) {}
+  return { status: r.status, body };
+}
+
+// ---------- 健康面板 ----------
+async function refreshHealth() {
+  const dot = $("connDot");
+  try {
+    const { status, body } = await fetchJson("/health");
+    if (status !== 200 || !body || body.status !== "ok") throw new Error("health 异常: HTTP " + status);
+    dot.className = "dot ok";
+    const p = body.params || {}, st = body.last_stats || {};
+    const rows = [
+      ["状态", body.model === "loaded" ? "已加载" : "空"],
+      ["模型文件", esc(body.model_path)],
+      ["架构", esc(body.arch)],
+      ["后端", esc(body.backend)],
+      ["层数", body.n_layers + " 层 / " + body.n_heads + " 头 (kv " + body.n_kv_heads + ")"],
+      ["hidden / vocab", body.hidden_size + " / " + body.vocab_size],
+      ["上下文窗口", body.max_ctx],
+      ["context_used", body.context_used],
+      ["多模态", body.multimodal ? "支持" : "否"],
+      ["temperature", esc(p.temperature)],
+      ["top_k / top_p", esc(p.top_k) + " / " + esc(p.top_p)],
+      ["seed", esc(p.seed)],
+      ["投机解码", p.spec ? "开 (draft " + esc(p.spec_draft_len) + ")" : "关"],
+      ["think", p.think_active ? "生效" : (p.think ? "开(模型不支持)" : "关")],
+      ["上轮 prompt", st.prompt_tokens + " tok @ " + fmtTps(st.prompt_tps) + " tok/s"],
+      ["上轮 decode", st.gen_tokens + " tok @ " + fmtTps(st.gen_tps) + " tok/s"],
+    ];
+    const perfKeys = new Set(["上轮 prompt", "上轮 decode"]);
+    $("modelInfo").innerHTML = rows.map(([k, v]) =>
+      '<div class="row"><span class="k">' + k + '</span><span class="v' +
+      (perfKeys.has(k) ? " perf" : "") + '">' + v + "</span></div>").join("");
+    return body;
+  } catch (e) {
+    dot.className = "dot err";
+    $("modelInfo").innerHTML =
+      '<div class="row"><span class="k">状态</span><span class="v">连接失败</span></div>' +
+      '<div class="tc-detail">' + esc(e.message) + "</div>";
+    return null;
+  }
+}
+
+// ---------- 附件（图片/音频/视频，OpenAI content 数组）----------
+const pendingFiles = [];   // {kind, url(dataURL), name, size}
+function renderAttachBar() {
+  const bar = $("attachBar");
+  if (!pendingFiles.length) { bar.style.display = "none"; bar.innerHTML = ""; return; }
+  bar.style.display = "flex";
+  bar.innerHTML = pendingFiles.map((f, i) => {
+    const kb = (f.size / 1024).toFixed(0);
+    const thumb = f.kind === "image_url"
+      ? '<img src="' + f.url + '" style="height:44px;border-radius:6px;">'
+      : '<span style="font-size:26px;">' + (f.kind === "input_audio" ? "🔊" : "🎬") + "</span>";
+    return '<div style="display:flex;align-items:center;gap:6px;background:#161923;' +
+      'border:1px solid #2a2e3a;border-radius:8px;padding:4px 8px;">' + thumb +
+      '<div style="font-size:12px;"><div style="max-width:160px;overflow:hidden;' +
+      'text-overflow:ellipsis;white-space:nowrap;">' + esc(f.name) + "</div>" +
+      '<div style="color:#79818f;">' + kb + " KB</div></div>" +
+      '<button class="ghost" style="padding:2px 8px;font-size:12px;" ' +
+      'onclick="removeFile(' + i + ')">✕</button></div>';
+  }).join("");
+}
+window.removeFile = i => { pendingFiles.splice(i, 1); renderAttachBar(); };
+
+// ---------- 聊天 ----------
+async function send() {
+  const text = $("input").value.trim();
+  if (!text && !pendingFiles.length) return;
+  $("input").value = "";
+  addMsg("user", text || "（媒体输入）");
+  history.push({ role: "user", content: text });   // 历史存纯文本
+  if (history.length > HISTORY_LIMIT) history.splice(0, history.length - HISTORY_LIMIT);
+  const useStream = $("streamChk").checked;
+  // 多轮：服务端每请求 reset，需带上下文；附件只随本轮发送
+  const msgs = history.slice();
+  if (pendingFiles.length && msgs.length &&
+      msgs[msgs.length - 1].role === "user") {
+    const content = [{ type: "text", text: text || "请描述这些内容。" }];
+    for (const f of pendingFiles) {
+      if (f.kind === "input_audio")
+        content.push({ type: "input_audio", input_audio: { data: f.url } });
+      else if (f.kind === "video_url")
+        content.push({ type: "video_url", video_url: { url: f.url } });
+      else
+        content.push({ type: "image_url", image_url: { url: f.url } });
+    }
+    msgs[msgs.length - 1].content = content;
+    pendingFiles.length = 0;
+    renderAttachBar();
+  }
+  const payload = {
+    messages: msgs,
+    stream: useStream,
+    max_tokens: parseInt($("maxTokens").value, 10) || 2048,
+  };
+  ctrl = new AbortController();
+  $("sendBtn").disabled = true;
+  $("stopBtn").disabled = false;
+  const outEl = addMsg("assistant", "…");
+  const t0 = performance.now();
+  let fullText = "";
+  try {
+    if (useStream) {
+      const r = await fetch(base() + "/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      if (!r.ok) {
+        let msg = "HTTP " + r.status;
+        try { msg = (await r.json()).error?.message || msg; } catch (_) {}
+        throw new Error(msg);
+      }
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const ev = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          for (const line of ev.split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            if (line.slice(6) === "[DONE]") continue;   // 结束哨兵不是 JSON
+            const chunk = JSON.parse(line.slice(6));
+            const piece = chunk.choices?.[0]?.delta?.content || "";
+            fullText += piece;
+            outEl.body.textContent = fullText;
+            $("messages").scrollTop = $("messages").scrollHeight;
+          }
+        }
+      }
+      if (!fullText) throw new Error("流式响应无内容");
+      renderFinal(outEl, fullText);   // 流式期间纯文本，结束后按格式渲染
+    } else {
+      const { status, body } = await fetchJson("/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      if (status !== 200 || !body?.choices) {
+        throw new Error(body?.error?.message || "HTTP " + status);
+      }
+      fullText = body.choices[0].message.content;
+      renderFinal(outEl, fullText);
+    }
+    history.push({ role: "assistant", content: fullText });
+    $("messages").scrollTop = $("messages").scrollHeight;
+    attachMeta(outEl, t0);
+  } catch (e) {
+    if (e.name === "AbortError") outEl.body.textContent += "\n[已停止]";
+    else {
+      outEl.remove();
+      addMsg("error", "请求失败: " + e.message);
+    }
+    history.pop(); // 失败/中止的 user 轮不进上下文
+  } finally {
+    ctrl = null;
+    $("sendBtn").disabled = false;
+    $("stopBtn").disabled = true;
+    refreshHealth();
+  }
+}
+
+// ---------- 服务正确性自检 ----------
+const results = [];
+function renderTests() {
+  $("testResults").innerHTML = results.map((t, i) => {
+    const cls = t.status === "pass" ? "pass" : t.status === "fail" ? "fail" : "run";
+    const label = t.status === "pass" ? "PASS" : t.status === "fail" ? "FAIL" : "RUN…";
+    return '<div class="testcase"><div class="tc-head"><span class="tc-name">' +
+      (i + 1) + ". " + t.name + '</span><span class="tc-status ' + cls + '">' + label +
+      '</span></div><div class="tc-detail">' + esc(t.detail) + "</div></div>";
+  }).join("");
+}
+function resetTests(names) {
+  results.length = 0;
+  names.forEach(n => results.push({ name: n, status: "wait", detail: "" }));
+  renderTests();
+}
+function setResult(i, status, detail) {
+  results[i].status = status;
+  results[i].detail = detail || "";
+  renderTests();
+}
+const post = body => fetchJson("/v1/chat/completions", {
+  method: "POST", headers: { "Content-Type": "application/json" },
+  body: typeof body === "string" ? body : JSON.stringify(body),
+});
+
+async function runTests() {
+  $("testBtn").disabled = true;
+  const names = [
+    "GET /health 返回 ok 且模型已加载",
+    "POST 非法 JSON 返回 400",
+    "POST 缺少 messages 返回 400",
+    "未知路由返回 404",
+    "非流式 chat 返回非空内容",
+    "流式 SSE 返回逐块内容",
+    "响应带 CORS 头（浏览器跨源可用）",
+  ];
+  resetTests(names);
+  let pass = 0;
+
+  // 1. health
+  setResult(0, "run");
+  {
+    const h = await refreshHealth();
+    if (h && h.model === "loaded" && h.arch) { setResult(0, "pass", "arch=" + h.arch + " backend=" + h.backend); pass++; }
+    else setResult(0, "fail", h ? "模型未加载或信息缺失" : "无法连接服务");
+  }
+  // 2. 非法 JSON
+  setResult(1, "run");
+  {
+    const { status, body } = await post("{not valid json");
+    if (status === 400) { setResult(1, "pass", "HTTP 400: " + esc(body?.error?.message)); pass++; }
+    else setResult(1, "fail", "期望 400，实际 " + status);
+  }
+  // 3. 缺 messages
+  setResult(2, "run");
+  {
+    const { status, body } = await post({ stream: false });
+    if (status === 400) { setResult(2, "pass", "HTTP 400: " + esc(body?.error?.message)); pass++; }
+    else setResult(2, "fail", "期望 400，实际 " + status);
+  }
+  // 4. 404
+  setResult(3, "run");
+  {
+    const { status } = await fetchJson("/no/such/route");
+    if (status === 404) { setResult(3, "pass", "HTTP 404"); pass++; }
+    else setResult(3, "fail", "期望 404，实际 " + status);
+  }
+  // 5. 非流式（空生成自动重试一次）
+  setResult(4, "run");
+  {
+    let status = 0, text = "";
+    for (let attempt = 0; attempt < 2 && !String(text).trim(); attempt++) {
+      const res = await post({
+        messages: [{ role: "user", content: "你好" }],
+        stream: false, max_tokens: 48,
+      });
+      status = res.status;
+      text = res.body?.choices?.[0]?.message?.content;
+    }
+    if (status === 200 && typeof text === "string" && text.trim()) {
+      setResult(4, "pass", "生成 " + text.length + " 字符"); pass++;
+    } else setResult(4, "fail", "HTTP " + status + " content=" + JSON.stringify(text).slice(0, 80));
+  }
+  // 6. 流式 SSE（temp>0 采样下模型偶发空生成/首 token EOT，空结果自动重试）
+  setResult(5, "run");
+  {
+    try {
+      let chunks = 0, full = "", raw = "", ct = "", lastErr = null;
+      for (let attempt = 0; attempt < 3 && !full.trim(); attempt++) {
+        const r = await fetch(base() + "/v1/chat/completions", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ messages: [{ role: "user", content: "你好" }],
+                                 stream: true, max_tokens: 48 }),
+        });
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        ct = r.headers.get("Content-Type") || "";
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        let buf = ""; chunks = 0; full = ""; raw = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const text = dec.decode(value, { stream: true });
+          raw += text; buf += text;
+          let idx;
+          while ((idx = buf.indexOf("\n\n")) >= 0) {
+            const ev = buf.slice(0, idx); buf = buf.slice(idx + 2);
+            for (const line of ev.split("\n")) {
+              if (!line.startsWith("data: ")) continue;
+              if (line.slice(6) === "[DONE]") continue;   // 结束哨兵不是 JSON
+              const c = JSON.parse(line.slice(6));
+              if (c.choices?.[0]?.delta?.content) { chunks++; full += c.choices[0].delta.content; }
+            }
+          }
+        }
+      }
+      if (chunks >= 1 && full.trim()) { setResult(5, "pass", chunks + " 个 SSE 块"); pass++; }
+      else setResult(5, "fail", "块数=" + chunks + " type=" + ct +
+        " 原始=" + JSON.stringify(raw.slice(0, 100)) + " err=" + (lastErr || "空生成"));
+    } catch (e) { setResult(5, "fail", e.message); }
+  }
+  // 7. CORS：跨域下 JS 读不到 CORS 响应头（未在 Expose-Headers 中），
+  //    所以用"OPTIONS 预检请求本身成功"来验证——预检不过 fetch 会直接抛错。
+  setResult(6, "run");
+  {
+    try {
+      const r = await fetch(base() + "/health", { method: "OPTIONS" });
+      if (r.status === 204) { setResult(6, "pass", "OPTIONS 预检通过 (HTTP 204)"); pass++; }
+      else setResult(6, "fail", "期望 204，实际 " + r.status);
+    } catch (e) { setResult(6, "fail", "预检被拒: " + e.message); }
+  }
+
+  const summary = document.createElement("div");
+  summary.className = "tc-detail";
+  summary.style.color = pass === names.length ? "#9ece6a" : "#f7768e";
+  summary.textContent = "自检完成: " + pass + "/" + names.length + " 通过";
+  $("testResults").appendChild(summary);
+  $("testBtn").disabled = false;
+  refreshHealth();
+}
+
+// ---------- 事件绑定 ----------
+$("sendBtn").onclick = send;
+$("stopBtn").onclick = () => ctrl && ctrl.abort();
+$("connectBtn").onclick = refreshHealth;
+// 附件：📎 选择文件 -> dataURL 入队
+$("attachBtn").onclick = () => $("fileInput").click();
+$("fileInput").onchange = e => {
+  for (const f of e.target.files || []) {
+    const kind = f.type.startsWith("image") ? "image_url"
+               : f.type.startsWith("audio") ? "input_audio"
+               : "video_url";
+    const reader = new FileReader();
+    reader.onload = () => {
+      pendingFiles.push({ kind, url: reader.result, name: f.name, size: f.size });
+      if (pendingFiles.length > 4) pendingFiles.length = 4;   // 服务端上限
+      renderAttachBar();
+    };
+    reader.readAsDataURL(f);
+  }
+  e.target.value = "";
+};
+$("testBtn").onclick = runTests;
+$("clearBtn").onclick = () => {
+  history.length = 0;
+  $("messages").innerHTML = "";
+  addMsg("assistant", "对话已清空（上下文与服务端 KV 均已重置）。");
+};
+$("input").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+// 点击助手消息复制内容
+$("messages").addEventListener("click", e => {
+  const body = e.target.closest(".msg.assistant .msg-body");
+  if (!body || !body.textContent) return;
+  const msg = body.closest(".msg");
+  navigator.clipboard.writeText(msg.raw || body.textContent).then(() => {
+    const old = msg.meta.textContent;
+    msg.meta.textContent = "已复制到剪贴板";
+    setTimeout(() => { if (msg.meta.textContent === "已复制到剪贴板") msg.meta.textContent = old; }, 1200);
+  });
+});
+refreshHealth();
+setInterval(refreshHealth, 5000);
+</script>
+</body>
+</html>

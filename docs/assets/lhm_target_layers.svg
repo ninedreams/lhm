@@ -1,0 +1,51 @@
+<svg viewBox="0 0 680 360" width="100%" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>lhm 重构目标分层</title>
+<desc>四层结构：通用后端算子层、通用计算图 IR 层、通用运行时层，以及只实现特有逻辑的模型层，依赖方向单向向下。</desc>
+<style><![CDATA[
+  :root { --muted-foreground: #6b7280; }
+  .th { font: 600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+  .ts { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+  .c-blue  { --node-bg: #eef4fd; --node-border: #a8c6ec; --node-text: #17365d; --node-text-sub: #456a97; }
+  .c-coral { --node-bg: #fdf0ea; --node-border: #edb39e; --node-text: #6b2f1d; --node-text-sub: #915a44; }
+  .c-blue rect, .c-coral rect { fill: var(--node-bg); stroke: var(--node-border); }
+  .c-blue .th, .c-coral .th { fill: var(--node-text); }
+  .c-blue .ts, .c-coral .ts { fill: var(--node-text-sub); }
+  .arr { stroke: var(--muted-foreground); }
+  @media (prefers-color-scheme: dark) {
+    :root { --muted-foreground: #9ca3af; }
+    .c-blue  { --node-bg: #16283f; --node-border: #3b6494; --node-text: #dbe9fb; --node-text-sub: #a7c4e6; }
+    .c-coral { --node-bg: #3a201a; --node-border: #9a5a44; --node-text: #fbe0d3; --node-text-sub: #dfae98; }
+  }
+]]></style>
+<defs>
+  <marker id="arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+</defs>
+<text class="ts" x="60" y="28" fill="var(--muted-foreground)">依赖单向向下：上层只用下层接口，下层不反向引用</text>
+<line class="arr" x1="48" y1="316" x2="48" y2="52" stroke="var(--muted-foreground)" stroke-width="0.5"/>
+<g class="c-coral">
+  <rect x="60" y="44" width="580" height="62" rx="10" fill="var(--node-bg)" stroke="var(--node-border)" stroke-width="0.5"/>
+  <text class="th" x="80" y="68" fill="var(--node-text)" dominant-baseline="central">L3 模型层（特有）</text>
+  <text class="ts" x="80" y="89" fill="var(--node-text-sub)" dominant-baseline="central">parse_config · 权重命名 · emit 层布局 IR · chat 模板 · 状态声明</text>
+  <text class="ts" x="620" y="68" text-anchor="end" fill="var(--node-text-sub)" dominant-baseline="central">models/&lt;arch&gt;</text>
+</g>
+<g class="c-blue">
+  <rect x="60" y="120" width="580" height="62" rx="10" fill="var(--node-bg)" stroke="var(--node-border)" stroke-width="0.5"/>
+  <text class="th" x="80" y="144" fill="var(--node-text)" dominant-baseline="central">L2 执行 / 运行时层（通用）</text>
+  <text class="ts" x="80" y="165" fill="var(--node-text-sub)" dominant-baseline="central">由 IR + 能力表生成执行计划 · 投机解码 · 采样 · 内存预算</text>
+  <text class="ts" x="620" y="144" text-anchor="end" fill="var(--node-text-sub)" dominant-baseline="central">runtime · executor</text>
+</g>
+<g class="c-blue">
+  <rect x="60" y="196" width="580" height="62" rx="10" fill="var(--node-bg)" stroke="var(--node-border)" stroke-width="0.5"/>
+  <text class="th" x="80" y="220" fill="var(--node-text)" dominant-baseline="central">L1 计算图 IR 层（通用）</text>
+  <text class="ts" x="80" y="241" fill="var(--node-text-sub)" dominant-baseline="central">校验 · 拓扑 · liveness · lowering · decode/prefill 双图 · 零设备指针</text>
+  <text class="ts" x="620" y="220" text-anchor="end" fill="var(--node-text-sub)" dominant-baseline="central">graph/</text>
+</g>
+<g class="c-blue">
+  <rect x="60" y="272" width="580" height="62" rx="10" fill="var(--node-bg)" stroke="var(--node-border)" stroke-width="0.5"/>
+  <text class="th" x="80" y="296" fill="var(--node-text)" dominant-baseline="central">L0 算子 / 后端层（通用）</text>
+  <text class="ts" x="80" y="317" fill="var(--node-text-sub)" dominant-baseline="central">KernelTable: OpType × backend + capability · MemoryPlane · capture</text>
+  <text class="ts" x="620" y="296" text-anchor="end" fill="var(--node-text-sub)" dominant-baseline="central">duma/</text>
+</g>
+</svg>

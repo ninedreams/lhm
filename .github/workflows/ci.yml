@@ -1,0 +1,42 @@
+name: lhm CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]            # 只对目标为 main 的 PR 触发
+  workflow_dispatch:
+
+concurrency:
+  group: lhm-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# 仅跑 build（编译 + 单元测试 + e2e）与 benchmark（benchmark/ 下算子基准），
+# 对应 ci/ci.py 的 benchmark 复合入口（profiles.benchmark）。
+
+jobs:
+  benchmark:
+    name: benchmark (build + ops)
+    runs-on: ubuntu-24.04          # 通用 Linux 机器，不要求 GPU/CPU 特定后端
+    timeout-minutes: 180
+    env:
+      LHM_CI_PROFILE: github-ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Toolchain
+        run: |
+          cmake --version | head -1
+          g++ --version | head -1
+          python3 --version
+      - name: 流水线
+        run: python3 ci/ci.py benchmark
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-benchmark-${{ github.run_id }}
+          path: ci/out/
+          if-no-files-found: warn
+

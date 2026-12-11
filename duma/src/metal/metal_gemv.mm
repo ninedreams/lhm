@@ -1,0 +1,1613 @@
+// duma Metal 量化 gemv 实现：模型权重投影（wgemv）走 Apple GPU。
+//
+// 零拷贝链路（Apple Silicon 统一内存）：
+//   - 权重 mmap / 计算 scratch 经 register_shared 包装为共享存储
+//     MTLBuffer（newBufferWithBytesNoCopy，页对齐基址，不复制）；
+//   - 内核参数直接传 CPU 指针值（统一内存下即 GPU 地址），
+//     指针存放在 constant space（setBytes 8 字节）。
+//
+// 内核形状：每行一个 128 线程组（dispatchThreadgroups）；每线程处理
+// 32 元素 slice（Q4_K：16B 位流；Q6_K：24B 位流），simd_sum 归约。
+// 数值与 CPU NEON 快路径一致：f = d*sc/7.5（或 /31.5），val = (q-mid)*f。
+#import <Metal/Metal.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <map>
+#include <string>
+
+#include "duma/metal_gemv.h"
+
+namespace duma::metal {
+
+namespace {
+
+std::mutex g_mutex;
+
+// 可选 profiler（LHM_METAL_PROFILE=1）：统计 run_bound 调用次数与总耗时
+// （commit + waitUntilCompleted），进程退出时打印，用于定位 Metal 开销。
+struct ProfBucket {
+    uint64_t calls = 0;
+    double total_ms = 0.0;
+    double gpu_ms = 0.0;
+    uint64_t bytes = 0;
+};
+struct MetalProf {
+    bool on = false;
+    uint64_t calls = 0;
+    double total_ms = 0.0;
+    double gpu_ms = 0.0;
+    std::map<std::string, ProfBucket> per_fn;
+    ~MetalProf() {
+        if (!(on && calls)) return;
+        std::fprintf(stderr,
+                     "duma::metal prof: %llu calls, wall=%.1f ms gpu=%.1f ms "
+                     "(%.1f us/call wall, %.1f us/call gpu)\n",
+                     (unsigned long long)calls, total_ms, gpu_ms,
+                     total_ms * 1000.0 / (double)calls,
+                     gpu_ms * 1000.0 / (double)calls);
+        for (auto& kv : per_fn) {
+            const auto& b = kv.second;
+            std::fprintf(stderr,
+                         "  %-14s calls=%-7llu wall=%8.1f ms gpu=%8.1f ms "
+                         "avg=%7.1f us gpu_avg=%7.1f us bw=%6.1f GB/s\n",
+                         kv.first.c_str(), (unsigned long long)b.calls,
+                         b.total_ms, b.gpu_ms,
+                         b.total_ms * 1000.0 / (double)b.calls,
+                         b.gpu_ms * 1000.0 / (double)b.calls,
+                         b.gpu_ms > 0 ? (double)b.bytes / (b.gpu_ms * 1e6)
+                                      : 0.0);
+        }
+    }
+};
+MetalProf& prof() {
+    static MetalProf p = [] {
+        MetalProf m;
+        m.on = std::getenv("LHM_METAL_PROFILE") != nullptr;
+        return m;
+    }();
+    return p;
+}
+
+struct MetalCtx {
+    id<MTLDevice>       device = nil;
+    id<MTLCommandQueue> queue  = nil;
+    id<MTLLibrary>      lib    = nil;
+    // 已注册共享内存：基址 -> MTLBuffer（保活用；指针即 GPU 地址）
+    std::map<const void*, id<MTLBuffer>> regs;
+    // pipeline 缓存
+    std::map<std::string, id<MTLComputePipelineState>> pipes;
+    // 批处理：连续 GPU dispatch 累积到同一 command buffer/encoder，
+    // 直到 flush()（CPU 侧需要读结果前 / 图执行结束）才一次 commit+wait。
+    // 每次 commit+wait 有固定同步开销（实测 ~150-270us），逐调用提交
+    // 会占解码时间近半，故按段批处理。
+    id<MTLCommandBuffer>         pend_cb  = nil;
+    id<MTLComputeCommandEncoder> pend_enc = nil;
+    bool batch = false;              // 批处理模式：仅图执行期间为 true
+    bool ok = false;
+};
+
+MetalCtx& ctx() {
+    static MetalCtx* c = [] {
+        auto* p = new MetalCtx();
+        p->device = MTLCreateSystemDefaultDevice();
+        if (!p->device) return p;
+        p->queue = [p->device newCommandQueue];
+        NSError* err = nil;
+        p->lib = [p->device newLibraryWithSource:[NSString stringWithUTF8String:R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// ---- Q4_K gemv：W (rows, cols) 行主序，块 138B（KHead 10B + 128B 位流）----
+// 每行一个 threadgroup（128 线程）；每线程处理 32 元素 slice：
+//   slice s：块 s>>3，块内 (s&7)；位流 16B，x 段 32 floats。
+// 内存访问模式（macOS Apple Silicon 关键差异）：
+//   GPU 不共享 CPU 虚拟地址（GPU 侧有独立页表），shader 内裸用 CPU
+//   指针值无效。必须把宿主指针所在的 MTLBuffer 经 setBuffer 绑定到
+//   [[buffer(N)]] 形参（指针值 = buffer GPU 地址 + 绑定 offset），
+//   由 wrapper 查注册表换算 (buffer, offset)。
+// 内核参数：w/x/y 三个 buffer 绑定 + constant uint2 dims（setBytes）。
+
+// Q4_K 单 slice（32 元素，16B 位流）点积，返回本线程的标量部分和。
+inline float q4k_slice(const device uint8_t* rowp, const device float* x,
+                       uint s, float inv) {
+    const device uint8_t* blk = rowp + (size_t)(s >> 3) * 138;
+    const float d = (float)*(const device half*)blk;
+    const uint8_t scb = blk[2 + (s & 7)];
+    const float f0 = d * (float)(scb & 0x0f) * inv;
+    const float f1 = d * (float)(scb >> 4) * inv;
+    const device uint8_t* bits = blk + 10 + (size_t)(s & 7) * 16;
+    const device float* xs = x + (size_t)s * 32;
+    float a = 0.0f;
+    for (uint j = 0; j < 16; ++j) {
+        const uint8_t byte = bits[j];
+        const float f = (j < 8) ? f0 : f1;
+        a += (((float)(byte & 0x0f) - 7.5f) * f) * xs[2 * j];
+        a += (((float)(byte >> 4) - 7.5f) * f) * xs[2 * j + 1];
+    }
+    return a;
+}
+
+kernel void gemv_q4k(const device uint8_t* w [[buffer(0)]],
+                     const device float*   x [[buffer(1)]],
+                     device float*         y [[buffer(2)]],
+                     constant uint2&       dims [[buffer(3)]],
+                     uint row [[threadgroup_position_in_grid]],
+                     uint tid [[thread_position_in_threadgroup]],
+                     uint tgs [[threads_per_threadgroup]]) {
+    const uint cols = dims.y;
+    const uint ns = cols >> 5;               // 32 元素 slice 数
+    const device uint8_t* rowp = w + (size_t)row * ((size_t)(cols >> 8) * 138);
+    device float* yp = y;
+    const float inv = 1.0f / 7.5f;
+    // MLP 优化：每线程同时处理 2 个 slice（s 与 s+tgs，相隔一个 threadgroup
+    // 宽度的不同块），形成 2 条独立权重访存流 + 2 独立累加器。gemv2 双矩阵
+    // 之所以能到 ~69 GB/s（单矩阵仅 ~54）正是有两条独立访存流隐藏延迟。
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint s = tid; s < ns; s += 2 * tgs) {
+        acc0 += q4k_slice(rowp, x, s, inv);
+        const uint s2 = s + tgs;
+        if (s2 < ns) acc1 += q4k_slice(rowp, x, s2, inv);
+    }
+    float acc = acc0 + acc1;
+    // 归约：tid 所在 simd 组内 simd_sum，再按 simd 组数（tgs/32）合并。
+    // tgs=32 时只有 1 组，直接写出（无 threadgroup barrier）。
+    acc = simd_sum(acc);
+    if (tgs == 32) {
+        if (tid == 0) yp[row] = acc;
+        return;
+    }
+    threadgroup float partial[4];
+    if ((tid & 31) == 0) partial[tid >> 5] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        for (uint g = 0; g < (tgs >> 5); ++g) t += partial[g];
+        yp[row] = t;
+    }
+}
+kernel void gemv2_q4k(const device uint8_t* w1 [[buffer(0)]],
+                      const device uint8_t* w2 [[buffer(1)]],
+                      const device float*   x [[buffer(2)]],
+                      device float*         y1 [[buffer(3)]],
+                      device float*         y2 [[buffer(4)]],
+                      constant uint2&       dims [[buffer(5)]],
+                      uint row [[threadgroup_position_in_grid]],
+                      uint tid [[thread_position_in_threadgroup]]) {
+    const uint cols = dims.y;
+    const size_t rowbytes = (size_t)(cols >> 8) * 138;
+    const device uint8_t* r1 = w1 + (size_t)row * rowbytes;
+    const device uint8_t* r2 = w2 + (size_t)row * rowbytes;
+    device float* y1p = y1;
+    device float* y2p = y2;
+    const float inv = 1.0f / 7.5f;
+    float a1 = 0.0f, a2 = 0.0f;
+    for (uint s = tid; s < (cols >> 5); s += 128) {
+        const device uint8_t* b1 = r1 + (size_t)(s >> 3) * 138;
+        const device uint8_t* b2 = r2 + (size_t)(s >> 3) * 138;
+        const device float* xs = x + (size_t)s * 32;
+        const float d1 = (float)*(const device half*)b1;
+        const float d2 = (float)*(const device half*)b2;
+        const uint8_t s1 = b1[2 + (s & 7)];
+        const uint8_t s2 = b2[2 + (s & 7)];
+        const float fa0 = d1 * (float)(s1 & 0x0f) * inv;
+        const float fa1 = d1 * (float)(s1 >> 4) * inv;
+        const float fb0 = d2 * (float)(s2 & 0x0f) * inv;
+        const float fb1 = d2 * (float)(s2 >> 4) * inv;
+        const device uint8_t* bt1 = b1 + 10 + (size_t)(s & 7) * 16;
+        const device uint8_t* bt2 = b2 + 10 + (size_t)(s & 7) * 16;
+        for (uint j = 0; j < 16; ++j) {
+            const uint8_t e1 = bt1[j];
+            const uint8_t e2 = bt2[j];
+            const float f1a = (j < 8) ? fa0 : fa1;
+            const float f2a = (j < 8) ? fb0 : fb1;
+            a1 += (((float)(e1 & 0x0f) - 7.5f) * f1a) * xs[2 * j];
+            a1 += (((float)(e1 >> 4) - 7.5f) * f1a) * xs[2 * j + 1];
+            a2 += (((float)(e2 & 0x0f) - 7.5f) * f2a) * xs[2 * j];
+            a2 += (((float)(e2 >> 4) - 7.5f) * f2a) * xs[2 * j + 1];
+        }
+    }
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
+    threadgroup float partial[4];
+    threadgroup float partial2[4];
+    if ((tid & 31) == 0) {
+        partial[tid >> 5]  = a1;
+        partial2[tid >> 5] = a2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        y1p[row] = partial[0] + partial[1] + partial[2] + partial[3];
+        y2p[row] = partial2[0] + partial2[1] + partial2[2] + partial2[3];
+    }
+}
+
+// ---- Q6_K gemv：块 202B（KHead 10B + 192B 位流）----
+// 每 32 元素 slice = 24B 位流；64-bit 滑窗解包 6-bit 值。
+kernel void gemv_q6k(const device uint8_t* w [[buffer(0)]],
+                     const device float*   x [[buffer(1)]],
+                     device float*         y [[buffer(2)]],
+                     constant uint2&       dims [[buffer(3)]],
+                     uint row [[threadgroup_position_in_grid]],
+                     uint tid [[thread_position_in_threadgroup]]) {
+    const uint cols = dims.y;
+    device float* yp = y;
+    const device uint8_t* rowp = w + (size_t)row * ((size_t)(cols >> 8) * 202);
+    const float inv = 1.0f / 31.5f;
+    float acc = 0.0f;
+    for (uint s = tid; s < (cols >> 5); s += 128) {
+        const device uint8_t* blk = rowp + (size_t)(s >> 3) * 202;
+        const float d = (float)*(const device half*)blk;
+        const uint8_t scb = blk[2 + (s & 7)];
+        const float f0 = d * (float)(scb & 0x0f) * inv;
+        const float f1 = d * (float)(scb >> 4) * inv;
+        const device uint8_t* bits = blk + 10 + (size_t)(s & 7) * 24;
+        const device float* xs = x + (size_t)s * 32;
+        uint64_t win = 0;
+        int have = 0, bp = 0;
+        for (uint e = 0; e < 32; ++e) {
+            while (have < 6) {
+                win |= (uint64_t)bits[bp++] << (uint64_t)have;
+                have += 8;
+            }
+            const float f = (e < 16) ? f0 : f1;
+            acc += (((float)(uint32_t)(win & 63ull) - 31.5f) * f) * xs[e];
+            win >>= 6;
+            have -= 6;
+        }
+    }
+    acc = simd_sum(acc);
+    threadgroup float partial[4];
+    if ((tid & 31) == 0) partial[tid >> 5] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0)
+        yp[row] = partial[0] + partial[1] + partial[2] + partial[3];
+}
+
+// ---- 其余量化 dtype 的通用 gemv（布局见 src/quant/quant.cpp）------------
+// 说明：下列 helper 只计算本线程负责的元素点积（未归约），由 kernel
+// 用 simd_sum + threadgroup 共享内存合并 4 个 simd 组的结果。
+
+// f16：非块量化，行主序 half[cols]；不要求 cols 为 32 倍数。
+inline float dot_f16(const device uint8_t* w, const device float* x,
+                     uint row, uint tid, uint cols) {
+    const device half* rowp =
+        (const device half*)(w + (size_t)row * (size_t)cols * 2);
+    float acc = 0.0f;
+    for (uint i = tid; i < cols; i += 128)
+        acc += (float)rowp[i] * x[i];
+    return acc;
+}
+
+// Q8_0：块 34B = [fp16 d | int8[32]]；cols 必须为 32 倍数。
+inline float q8_0_dot(const device uint8_t* w, const device float* x,
+                      uint row, uint tid, uint cols) {
+    const device uint8_t* rowp =
+        w + (size_t)row * ((size_t)(cols >> 5) * 34);
+    float acc = 0.0f;
+    for (uint s = tid; s < (cols >> 5); s += 128) {
+        const device uint8_t* blk = rowp + (size_t)s * 34;
+        const float d = (float)*(const device half*)blk;
+        const device int8_t* q = (const device int8_t*)(blk + 2);
+        const device float* xs = x + (size_t)s * 32;
+        float a = 0.0f;
+        for (uint i = 0; i < 32; ++i) a += (float)q[i] * xs[i];
+        acc += a * d;
+    }
+    return acc;
+}
+
+// Q4_0：块 18B = [fp16 d | 16B nibble]；低 4 位偶下标，高 4 位奇下标。
+inline float q4_0_dot(const device uint8_t* w, const device float* x,
+                      uint row, uint tid, uint cols) {
+    const device uint8_t* rowp =
+        w + (size_t)row * ((size_t)(cols >> 5) * 18);
+    float acc = 0.0f;
+    for (uint s = tid; s < (cols >> 5); s += 128) {
+        const device uint8_t* blk = rowp + (size_t)s * 18;
+        const float d = (float)*(const device half*)blk;
+        const device uint8_t* qs = blk + 2;
+        const device float* xs = x + (size_t)s * 32;
+        float a = 0.0f;
+        for (uint j = 0; j < 16; ++j) {
+            const uint8_t byte = qs[j];
+            const float lo = (float)((int)(byte & 0x0f) - 8);
+            const float hi = (float)((int)(byte >> 4) - 8);
+            a += lo * xs[2 * j] + hi * xs[2 * j + 1];
+        }
+        acc += a * d;
+    }
+    return acc;
+}
+
+// Q8_K：超块 258B = [fp16 d | int8[256]]；cols 必须为 256 倍数。
+inline float q8_k_dot(const device uint8_t* w, const device float* x,
+                      uint row, uint tid, uint cols) {
+    const device uint8_t* rowp =
+        w + (size_t)row * ((size_t)(cols >> 8) * 258);
+    float acc = 0.0f;
+    for (uint s = tid; s < (cols >> 5); s += 128) {
+        const device uint8_t* blk = rowp + (size_t)(s >> 3) * 258;
+        const float d = (float)*(const device half*)blk;
+        const device int8_t* q =
+            (const device int8_t*)(blk + 2) + (size_t)(s & 7) * 32;
+        const device float* xs = x + (size_t)s * 32;
+        float a = 0.0f;
+        for (uint i = 0; i < 32; ++i) a += (float)q[i] * xs[i];
+        acc += a * d;
+    }
+    return acc;
+}
+
+// K-quant 通用版（Q2_K/Q3_K/Q5_K；Q4_K/Q6_K 另有特化 kernel）。
+// 块头 10B + 32*bits 字节位流；每 32 元素 slice = 2 个 sub-block，
+// 位流用 64-bit 滑窗按 LSB-first 解包（与 quant.cpp 完全一致）。
+inline float kq_dot(const device uint8_t* w, const device float* x,
+                    uint row, uint tid, uint cols, uint bits,
+                    uint block_bytes, float mid, float inv_mid) {
+    const device uint8_t* rowp =
+        w + (size_t)row * ((size_t)(cols >> 8) * block_bytes);
+    const uint mask = (1u << bits) - 1u;
+    const uint slice_bytes = bits * 4u;   // 32 * bits / 8
+    float acc = 0.0f;
+    for (uint s = tid; s < (cols >> 5); s += 128) {
+        const device uint8_t* blk = rowp + (size_t)(s >> 3) * block_bytes;
+        const float d = (float)*(const device half*)blk;
+        const uint8_t scb = blk[2 + (s & 7)];
+        const float f0 = d * (float)(scb & 0x0f) * inv_mid;
+        const float f1 = d * (float)(scb >> 4) * inv_mid;
+        const device uint8_t* bp = blk + 10 + (size_t)(s & 7) * slice_bytes;
+        const device float* xs = x + (size_t)s * 32;
+        uint64_t win = 0;
+        uint have = 0, pos = 0;
+        for (uint e = 0; e < 32; ++e) {
+            while (have < bits) {
+                win |= (uint64_t)bp[pos++] << have;
+                have += 8;
+            }
+            const uint q = (uint)(win & mask);
+            win >>= bits;
+            have -= bits;
+            const float f = (e < 16) ? f0 : f1;
+            acc += (((float)q - mid) * f) * xs[e];
+        }
+    }
+    return acc;
+}
+
+#define GEMV_KERNEL(NAME, EXPR)                                             \
+kernel void NAME(const device uint8_t* w [[buffer(0)]],                     \
+                 const device float* x [[buffer(1)]],                       \
+                 device float* y [[buffer(2)]],                            \
+                 constant uint2& dims [[buffer(3)]],                        \
+                 uint row [[threadgroup_position_in_grid]],                 \
+                 uint tid [[thread_position_in_threadgroup]]) {             \
+    float acc = (EXPR);                                                     \
+    acc = simd_sum(acc);                                                    \
+    threadgroup float partial[4];                                           \
+    if ((tid & 31) == 0) partial[tid >> 5] = acc;                           \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                        \
+    if (tid == 0)                                                           \
+        y[row] = partial[0] + partial[1] + partial[2] + partial[3];         \
+}
+
+#define GEMV2_KERNEL(NAME, EXPR1, EXPR2)                                    \
+kernel void NAME(const device uint8_t* w1 [[buffer(0)]],                    \
+                 const device uint8_t* w2 [[buffer(1)]],                    \
+                 const device float* x [[buffer(2)]],                       \
+                 device float* y1 [[buffer(3)]],                            \
+                 device float* y2 [[buffer(4)]],                            \
+                 constant uint2& dims [[buffer(5)]],                        \
+                 uint row [[threadgroup_position_in_grid]],                 \
+                 uint tid [[thread_position_in_threadgroup]]) {             \
+    float a1 = (EXPR1);                                                     \
+    float a2 = (EXPR2);                                                     \
+    a1 = simd_sum(a1);                                                      \
+    a2 = simd_sum(a2);                                                      \
+    threadgroup float partial[4];                                           \
+    threadgroup float partial2[4];                                          \
+    if ((tid & 31) == 0) {                                                  \
+        partial[tid >> 5] = a1;                                             \
+        partial2[tid >> 5] = a2;                                            \
+    }                                                                       \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                        \
+    if (tid == 0) {                                                         \
+        y1[row] = partial[0] + partial[1] + partial[2] + partial[3];        \
+        y2[row] = partial2[0] + partial2[1] + partial2[2] + partial2[3];    \
+    }                                                                       \
+}
+
+// f16
+GEMV_KERNEL(gemv_f16,
+    dot_f16(w, x, row, tid, dims.y))
+GEMV2_KERNEL(gemv2_f16,
+    dot_f16(w1, x, row, tid, dims.y),
+    dot_f16(w2, x, row, tid, dims.y))
+
+// Q8_0 / Q4_0
+GEMV_KERNEL(gemv_q8_0,
+    q8_0_dot(w, x, row, tid, dims.y))
+GEMV2_KERNEL(gemv2_q8_0,
+    q8_0_dot(w1, x, row, tid, dims.y),
+    q8_0_dot(w2, x, row, tid, dims.y))
+GEMV_KERNEL(gemv_q4_0,
+    q4_0_dot(w, x, row, tid, dims.y))
+GEMV2_KERNEL(gemv2_q4_0,
+    q4_0_dot(w1, x, row, tid, dims.y),
+    q4_0_dot(w2, x, row, tid, dims.y))
+
+// Q2_K / Q3_K / Q5_K（mid = (2^bits - 1) / 2）
+GEMV_KERNEL(gemv_q2k,
+    kq_dot(w, x, row, tid, dims.y, 2u, 74u, 1.5f, 1.0f / 1.5f))
+GEMV2_KERNEL(gemv2_q2k,
+    kq_dot(w1, x, row, tid, dims.y, 2u, 74u, 1.5f, 1.0f / 1.5f),
+    kq_dot(w2, x, row, tid, dims.y, 2u, 74u, 1.5f, 1.0f / 1.5f))
+GEMV_KERNEL(gemv_q3k,
+    kq_dot(w, x, row, tid, dims.y, 3u, 106u, 3.5f, 1.0f / 3.5f))
+GEMV2_KERNEL(gemv2_q3k,
+    kq_dot(w1, x, row, tid, dims.y, 3u, 106u, 3.5f, 1.0f / 3.5f),
+    kq_dot(w2, x, row, tid, dims.y, 3u, 106u, 3.5f, 1.0f / 3.5f))
+GEMV_KERNEL(gemv_q5k,
+    kq_dot(w, x, row, tid, dims.y, 5u, 170u, 15.5f, 1.0f / 15.5f))
+GEMV2_KERNEL(gemv2_q5k,
+    kq_dot(w1, x, row, tid, dims.y, 5u, 170u, 15.5f, 1.0f / 15.5f),
+    kq_dot(w2, x, row, tid, dims.y, 5u, 170u, 15.5f, 1.0f / 15.5f))
+
+// Q6_K（gemv 已有特化实现，gemv2 复用通用滑窗）
+GEMV2_KERNEL(gemv2_q6k,
+    kq_dot(w1, x, row, tid, dims.y, 6u, 202u, 31.5f, 1.0f / 31.5f),
+    kq_dot(w2, x, row, tid, dims.y, 6u, 202u, 31.5f, 1.0f / 31.5f))
+
+// Q8_K
+GEMV_KERNEL(gemv_q8_k,
+    q8_k_dot(w, x, row, tid, dims.y))
+GEMV2_KERNEL(gemv2_q8_k,
+    q8_k_dot(w1, x, row, tid, dims.y),
+    q8_k_dot(w2, x, row, tid, dims.y))
+
+// ---- 轻量逐元素/归一化算子（与 gemv 同队列，便于与相邻矩阵投影并入同一
+// command buffer，减少 CPU↔GPU 同步次数）-------------------------------
+struct RmsConst { uint n; float eps; uint plus_one; };
+// y[r] = x[r] * rsqrt(mean(x^2)+eps) * (plus_one ? 1+w : w)
+kernel void gpu_rmsnorm(const device float* x [[buffer(0)]],
+                        const device float* w [[buffer(1)]],
+                        device float* y [[buffer(2)]],
+                        constant RmsConst& p [[buffer(3)]],
+                        uint row [[threadgroup_position_in_grid]],
+                        uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup float partial[4];
+    float ss = 0.0f;
+    for (uint i = lid; i < p.n; i += 128) {
+        const float v = x[row * p.n + i];
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if ((lid & 31) == 0) partial[lid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = partial[0] + partial[1] + partial[2] + partial[3];
+    const float inv = rsqrt(total / (float)p.n + p.eps);
+    for (uint i = lid; i < p.n; i += 128) {
+        const float ww = p.plus_one ? (1.0f + w[i]) : w[i];
+        y[row * p.n + i] = x[row * p.n + i] * inv * ww;
+    }
+}
+
+struct AddConst { uint n; };
+kernel void gpu_resadd(device float* dst [[buffer(0)]],
+                       const device float* src [[buffer(1)]],
+                       constant AddConst& p [[buffer(2)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i < p.n) dst[i] += src[i];
+}
+
+struct SwiConst { uint inter; };
+// gu[i] = silu(gate[i]) * up[i]，gu 布局 [gate(0:inter)|up(inter:2*inter)]
+kernel void gpu_swiglu(device float* gu [[buffer(0)]],
+                       constant SwiConst& p [[buffer(1)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= p.inter) return;
+    const float g = gu[i];
+    const float u = gu[p.inter + i];
+    gu[i] = (g / (1.0f + exp(-g))) * u;
+}
+
+struct ScaleConst { uint n; float s; };
+kernel void gpu_scale(device float* x [[buffer(0)]],
+                      constant ScaleConst& p [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+    if (i < p.n) x[i] *= p.s;
+}
+
+struct GegluConst { uint n; uint off_b; };
+// out[i] = gelu_tanh(a[i]) * b[off_b + i]
+kernel void gpu_geglu(device float* o [[buffer(0)]],
+                      const device float* a [[buffer(1)]],
+                      const device float* b [[buffer(2)]],
+                      constant GegluConst& p [[buffer(3)]],
+                      uint i [[thread_position_in_grid]]) {
+    if (i >= p.n) return;
+    const float x = a[i];
+    float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    // tanh 饱和区钳位：Metal GPU 的 tanh 实现（exp 展开）在 |inner| 较大
+    // 时溢出成 inf/inf = NaN（实测 Gemma4 门控前激活 |x|>~10 即触发）。
+    // 钳到 ±15 后 tanh 饱和为 ±1，数值与 CPU std::tanh 等价。
+    inner = clamp(inner, -15.0f, 15.0f);
+    const float gel = 0.5f * x * (1.0f + tanh(inner));
+    o[i] = gel * b[p.off_b + i];
+}
+
+// ---- DeltaNetStep（线性注意力，与 gemv/逐元素算子同队列）-----------------
+// D1：深度可分离因果卷积 + silu + 卷积历史移位（每通道独立）。
+struct DeltaConvConst { uint C; uint kw; uint hist_rows; };
+kernel void gpu_delta_conv(device float* qkv [[buffer(0)]],
+                           const device float* conv_w [[buffer(1)]],
+                           device float* hist [[buffer(2)]],
+                           constant DeltaConvConst& p [[buffer(3)]],
+                           uint ch [[thread_position_in_grid]]) {
+    if (ch >= p.C) return;
+    const uint C = p.C, kw = p.kw;
+    const float cur = qkv[ch];
+    float acc = 0.0f;
+    for (uint j = 0; j < p.hist_rows; ++j)
+        acc += conv_w[ch * kw + j] * hist[(size_t)j * C + ch];
+    acc += conv_w[ch * kw + kw - 1] * cur;
+    qkv[ch] = acc / (1.0f + exp(-acc));            // silu
+    for (uint j = 0; j + 1 < p.hist_rows; ++j)
+        hist[(size_t)j * C + ch] = hist[(size_t)(j + 1) * C + ch];
+    if (p.hist_rows > 0)
+        hist[(size_t)(p.hist_rows - 1) * C + ch] = cur;
+}
+
+// D2：每个 v-head 的 recurrent gated delta rule + gated RMSNorm * z 门。
+// 每个 threadgroup 处理一个 v-head；线程负责状态矩阵的列 d（dv 维）。
+// 三段严格同序（decay*S → u=(v-Sᵀk)*beta → S+=k uᵀ），与 CPU 参考对齐。
+struct DeltaRecConst {
+    uint nklin; uint nv; uint dk; uint dv; uint kw; float eps;
+    uint a_off; uint b_off; uint z_sigmoid;
+};
+kernel void gpu_delta_rec(const device float* qkv [[buffer(0)]],
+                          const device float* z [[buffer(1)]],
+                          const device float* a [[buffer(2)]],
+                          const device float* b [[buffer(3)]],
+                          device float* out [[buffer(4)]],
+                          device float* state [[buffer(5)]],
+                          const device float* a_log [[buffer(6)]],
+                          const device float* dt_bias [[buffer(7)]],
+                          const device float* gnorm [[buffer(8)]],
+                          constant DeltaRecConst& p [[buffer(9)]],
+                          uint head [[threadgroup_position_in_grid]],
+                          uint tid [[thread_position_in_threadgroup]],
+                          uint tgs [[threads_per_threadgroup]]) {
+    if (head >= p.nv) return;
+    const uint dk = p.dk, dv = p.dv, nklin = p.nklin;
+    const uint rep = p.nv / nklin;
+    const uint kh = head / rep;
+
+    const device float* qp = qkv;
+    const device float* kp = qkv + (size_t)nklin * dk;
+    const device float* vp = qkv + (size_t)2 * nklin * dk;
+
+    threadgroup float sh_q[128];
+    threadgroup float sh_k[128];
+    threadgroup float red[4];
+
+    // l2norm(q) / l2norm(k)（eps 加在范数平方上，同 duma::ref::l2norm_row）
+    float sq = 0.0f, sk = 0.0f;
+    for (uint e = tid; e < dk; e += tgs) {
+        const float qv = qp[(size_t)kh * dk + e];
+        const float kv = kp[(size_t)kh * dk + e];
+        sq += qv * qv;
+        sk += kv * kv;
+    }
+    sq = simd_sum(sq);
+    sk = simd_sum(sk);
+    const uint ng = tgs >> 5;
+    if ((tid & 31) == 0) red[tid >> 5] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_q = 0.0f;
+    for (uint g = 0; g < ng; ++g) tot_q += red[g];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tid & 31) == 0) red[tid >> 5] = sk;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_k = 0.0f;
+    for (uint g = 0; g < ng; ++g) tot_k += red[g];
+
+    const float inv_q = 1.0f / sqrt(tot_q + 1e-6f);
+    const float inv_k = 1.0f / sqrt(tot_k + 1e-6f);
+    const float qscale = rsqrt((float)dk);
+    for (uint e = tid; e < dk; e += tgs) {
+        sh_q[e] = qp[(size_t)kh * dk + e] * inv_q * qscale;
+        sh_k[e] = kp[(size_t)kh * dk + e] * inv_k;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float beta = 1.0f / (1.0f + exp(-b[p.b_off + head]));
+    const float a_arg = a[p.a_off + head] + dt_bias[head];
+    const float sp = a_arg > 20.0f ? a_arg : log(1.0f + exp(a_arg));
+    const float decay = exp(-exp(a_log[head]) * sp);
+
+    device float* Si = state + (size_t)head * dk * dv;
+    float ss = 0.0f;
+    for (uint d = tid; d < dv; d += tgs) {
+        float a1 = 0.0f;
+        for (uint e = 0; e < dk; ++e) {
+            const size_t idx = (size_t)e * dv + d;
+            const float s = Si[idx] * decay;
+            Si[idx] = s;
+            a1 += s * sh_k[e];
+        }
+        const float u = (vp[(size_t)head * dv + d] - a1) * beta;
+        for (uint e = 0; e < dk; ++e)
+            Si[(size_t)e * dv + d] += sh_k[e] * u;
+        float oh = 0.0f;
+        for (uint e = 0; e < dk; ++e)
+            oh += Si[(size_t)e * dv + d] * sh_q[e];
+        out[(size_t)head * dv + d] = oh;
+        ss += oh * oh;
+    }
+    ss = simd_sum(ss);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint g = 0; g < ng; ++g) tot += red[g];
+    const float inv = 1.0f / sqrt(tot / (float)dv + p.eps);
+    for (uint d = tid; d < dv; d += tgs) {
+        const float oh = out[(size_t)head * dv + d];
+        const float zv = z[(size_t)head * dv + d];
+        const float zact = p.z_sigmoid ? (1.0f / (1.0f + exp(-zv)))
+                                       : (zv / (1.0f + exp(-zv)));
+        out[(size_t)head * dv + d] = oh * inv * gnorm[d] * zact;
+    }
+}
+
+// ---- AttentionDecode（GQA + QK-norm + RoPE + 在线 softmax + gate）--------
+// 共享内存数组按 head_dim 上限 512 固定尺寸（Qwen3.5 HD=256 / Gemma4 512）。
+struct AttnConst {
+    uint NH; uint NK; uint HD; uint rot_half;
+    float scale; float eps; float softcap;
+    uint q_gate; uint plain_norm; uint v_norm; uint write_kv;
+    uint lo; uint len; uint S; uint chunk;
+    uint kvstride; uint qstride; uint ctx_pos;
+};
+// K0：Q 预处理（RMSNorm + RoPE）→ qh[head][HD]。
+// plain_norm=true 用 *w，否则 *(1+w)；RoPE 旋转 [0,2*half)，其余维度原样保留。
+kernel void gpu_attn_qprep(const device float* qbuf [[buffer(0)]],
+                           const device float* q_norm_w [[buffer(1)]],
+                           const device float* rope_cos [[buffer(2)]],
+                           const device float* rope_sin [[buffer(3)]],
+                           device float* qh [[buffer(4)]],
+                           constant AttnConst& p [[buffer(5)]],
+                           uint head [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]],
+                           uint tgs [[threads_per_threadgroup]]) {
+    if (head >= p.NH) return;
+    const uint HD = p.HD;
+    const device float* qsrc = qbuf + (size_t)head * p.qstride;
+    threadgroup float sh[512];
+    threadgroup float red[4];
+    float ss = 0.0f;
+    for (uint d = tid; d < HD; d += tgs) {
+        const float v = qsrc[d];
+        sh[d] = v;
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint ng = tgs >> 5;
+    float tot = 0.0f;
+    for (uint g = 0; g < ng; ++g) tot += red[g];
+    const float inv = 1.0f / sqrt(tot / (float)HD + p.eps);
+    for (uint d = tid; d < HD; d += tgs) {
+        const float ww = p.plain_norm ? q_norm_w[d] : (1.0f + q_norm_w[d]);
+        sh[d] = sh[d] * inv * ww;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* qout = qh + (size_t)head * HD;
+    for (uint d = tid; d < p.rot_half; d += tgs) {
+        const float x1 = sh[d], x2 = sh[d + p.rot_half];
+        qout[d]           = x1 * rope_cos[d] - x2 * rope_sin[d];
+        qout[d + p.rot_half]  = x2 * rope_cos[d] + x1 * rope_sin[d];
+    }
+    for (uint d = 2 * p.rot_half + tid; d < HD; d += tgs) qout[d] = sh[d];
+}
+
+// K1k：K 的 RMSNorm + RoPE，写入 k_cache 当前行第 j 个 kv 头。
+kernel void gpu_attn_kwrite(const device float* kbuf [[buffer(0)]],
+                            const device float* k_norm_w [[buffer(1)]],
+                            const device float* rope_cos [[buffer(2)]],
+                            const device float* rope_sin [[buffer(3)]],
+                            device float* k_cache [[buffer(4)]],
+                            constant AttnConst& p [[buffer(5)]],
+                            uint j [[threadgroup_position_in_grid]],
+                            uint tid [[thread_position_in_threadgroup]],
+                            uint tgs [[threads_per_threadgroup]]) {
+    if (j >= p.NK) return;
+    const uint HD = p.HD;
+    const device float* kin = kbuf + (size_t)j * HD;
+    device float* krow = k_cache + (size_t)p.ctx_pos * p.kvstride
+                         + (size_t)j * HD;
+    threadgroup float sh[512];
+    threadgroup float red[4];
+    float ss = 0.0f;
+    for (uint d = tid; d < HD; d += tgs) {
+        const float v = kin[d];
+        sh[d] = v;
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint ng = tgs >> 5;
+    float tot = 0.0f;
+    for (uint g = 0; g < ng; ++g) tot += red[g];
+    const float inv = 1.0f / sqrt(tot / (float)HD + p.eps);
+    for (uint d = tid; d < HD; d += tgs) {
+        const float ww = p.plain_norm ? k_norm_w[d] : (1.0f + k_norm_w[d]);
+        sh[d] = sh[d] * inv * ww;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = tid; d < p.rot_half; d += tgs) {
+        const float x1 = sh[d], x2 = sh[d + p.rot_half];
+        krow[d]          = x1 * rope_cos[d] - x2 * rope_sin[d];
+        krow[d + p.rot_half] = x2 * rope_cos[d] + x1 * rope_sin[d];
+    }
+    for (uint d = 2 * p.rot_half + tid; d < HD; d += tgs) krow[d] = sh[d];
+}
+
+// K1v：V 写入 v_cache 当前行第 j 个 kv 头（v_norm 时过无权 RMSNorm）。
+kernel void gpu_attn_vwrite(const device float* vbuf [[buffer(0)]],
+                            device float* v_cache [[buffer(1)]],
+                            constant AttnConst& p [[buffer(2)]],
+                            uint j [[threadgroup_position_in_grid]],
+                            uint tid [[thread_position_in_threadgroup]],
+                            uint tgs [[threads_per_threadgroup]]) {
+    if (j >= p.NK) return;
+    const uint HD = p.HD;
+    const device float* vin = vbuf + (size_t)j * HD;
+    device float* vrow = v_cache + (size_t)p.ctx_pos * p.kvstride
+                         + (size_t)j * HD;
+    if (!p.v_norm) {
+        for (uint d = tid; d < HD; d += tgs) vrow[d] = vin[d];
+        return;
+    }
+    threadgroup float shv[512];
+    threadgroup float red[4];
+    float sv = 0.0f;
+    for (uint d = tid; d < HD; d += tgs) {
+        const float v = vin[d];
+        shv[d] = v;
+        sv += v * v;
+    }
+    sv = simd_sum(sv);
+    if ((tid & 31) == 0) red[tid >> 5] = sv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint ng = tgs >> 5;
+    float tot = 0.0f;
+    for (uint g = 0; g < ng; ++g) tot += red[g];
+    const float inv = 1.0f / sqrt(tot / (float)HD + p.eps);
+    for (uint d = tid; d < HD; d += tgs) vrow[d] = shv[d] * inv;
+}
+
+// K2：打分 + 在线 softmax（每线程组一个 simdgroup，处理一个 (head, split)）。
+// 线程组内 32 线程各持有 HD/32 个分量；dot 用 simd_sum 归约。
+kernel void gpu_attn_score(const device float* qh [[buffer(0)]],
+                           const device float* k_cache [[buffer(1)]],
+                           const device float* v_cache [[buffer(2)]],
+                           device float* pm [[buffer(3)]],
+                           device float* pl [[buffer(4)]],
+                           device float* po [[buffer(5)]],
+                           constant AttnConst& p [[buffer(6)]],
+                           uint gid [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]]) {
+    const uint head = gid / p.S;
+    const uint split = gid % p.S;
+    if (head >= p.NH) return;
+    const uint HD = p.HD;
+    const uint nd = HD / 32;
+    const uint grp = p.NH / p.NK;
+    const uint gidx = head / grp;
+    const uint base_k = gidx * HD;
+    const uint t0 = p.lo + split * p.chunk;
+    const uint t1 = min(p.lo + (split + 1) * p.chunk, p.lo + p.len);
+    if (t0 >= t1) {
+        if (tid == 0) {
+            pm[gid] = -1e30f;
+            pl[gid] = 0.0f;
+        }
+        for (uint u = 0; u < nd; ++u)
+            po[(size_t)gid * HD + (tid + u * 32)] = 0.0f;
+        return;
+    }
+    const device float* qrow = qh + (size_t)head * HD;
+    float m = -1e30f;
+    float l = 0.0f;
+    float o[16];
+    for (uint u = 0; u < nd; ++u) o[u] = 0.0f;
+    for (uint t = t0; t < t1; ++t) {
+        const device float* krow = k_cache + (size_t)t * p.kvstride + base_k;
+        float dotp = 0.0f;
+        for (uint u = 0; u < nd; ++u) {
+            const uint d = tid + u * 32;
+            dotp += qrow[d] * krow[d];
+        }
+        dotp = simd_sum(dotp);
+        float sc = dotp * p.scale;
+        if (p.softcap > 0.0f) {
+            float inner = clamp(sc / p.softcap, -15.0f, 15.0f);
+            sc = p.softcap * tanh(inner);
+        }
+        const float new_m = max(m, sc);
+        const float alpha = exp(m - new_m);
+        const float w = exp(sc - new_m);
+        l = l * alpha + w;
+        m = new_m;
+        const device float* vrow = v_cache + (size_t)t * p.kvstride + base_k;
+        for (uint u = 0; u < nd; ++u) {
+            const uint d = tid + u * 32;
+            o[u] = o[u] * alpha + w * vrow[d];
+        }
+    }
+    if (tid == 0) {
+        pm[gid] = m;
+        pl[gid] = l;
+    }
+    for (uint u = 0; u < nd; ++u) {
+        const uint d = tid + u * 32;
+        po[(size_t)gid * HD + d] = o[u];
+    }
+}
+
+// K3：合并各 split 的在线 softmax 部分解，应用 q_gate 后写 out。
+kernel void gpu_attn_combine(const device float* qbuf [[buffer(0)]],
+                             const device float* pm [[buffer(1)]],
+                             const device float* pl [[buffer(2)]],
+                             const device float* po [[buffer(3)]],
+                             device float* out [[buffer(4)]],
+                             constant AttnConst& p [[buffer(5)]],
+                             uint head [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]]) {
+    if (head >= p.NH) return;
+    const uint HD = p.HD;
+    const uint S = p.S;
+    const uint nd = HD / 32;
+    float mf = -1e30f;
+    for (uint s = 0; s < S; ++s) {
+        const float ms = pm[(size_t)head * S + s];
+        if (ms > mf) mf = ms;
+    }
+    float lf = 0.0f;
+    for (uint s = 0; s < S; ++s) {
+        const float ms = pm[(size_t)head * S + s];
+        const float ls = pl[(size_t)head * S + s];
+        lf += ls * exp(ms - mf);
+    }
+    const float inv_l = 1.0f / lf;
+    const device float* gate =
+        p.q_gate ? (qbuf + (size_t)head * p.qstride + HD)
+                 : (const device float*)0;
+    device float* orow = out + (size_t)head * HD;
+    for (uint u = 0; u < nd; ++u) {
+        const uint d = tid + u * 32;
+        float acc = 0.0f;
+        for (uint s = 0; s < S; ++s) {
+            const float ms = pm[(size_t)head * S + s];
+            acc += po[(size_t)(head * S + s) * HD + d] * exp(ms - mf);
+        }
+        float v = acc * inv_l;
+        if (p.q_gate) v = v / (1.0f + exp(-gate[d]));
+        orow[d] = v;
+    }
+}
+)METAL"]
+                                      options:nil
+                                        error:&err];
+        if (!p->lib) {
+            p->device = nil;   // shader 编译失败：回退 CPU
+            std::fprintf(stderr,
+                         "duma::metal: gemv shader 编译失败: %s\n",
+                         err ? err.localizedDescription.UTF8String : "?");
+            return p;
+        }
+        p->ok = true;
+        return p;
+    }();
+    return *c;
+}
+
+id<MTLComputePipelineState> pipe(const char* fn) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return nil;
+    auto it = c.pipes.find(fn);
+    if (it != c.pipes.end()) return it->second;
+    id<MTLFunction> f = [c.lib newFunctionWithName:[NSString stringWithUTF8String:fn]];
+    if (!f) return nil;
+    NSError* err = nil;
+    id<MTLComputePipelineState> p = [c.device newComputePipelineStateWithFunction:f
+                                                                            error:&err];
+    if (p) c.pipes[fn] = p;
+    return p;
+}
+
+// 查指针所在的注册段：返回段对应的 MTLBuffer 与段内偏移。
+// 未注册 / 越界返回 nil（调用方回退 CPU 路径）。
+// upper_bound 找到首个 base > p 的项后回退，得到 base <= p 的最近段。
+id<MTLBuffer> seg_of(const void* p, size_t* off) {
+    MetalCtx& c = ctx();
+    if (!c.ok || c.regs.empty()) return nil;
+    auto it = c.regs.upper_bound(p);
+    if (it == c.regs.begin()) return nil;
+    --it;
+    const uintptr_t o = (uintptr_t)p - (uintptr_t)it->first;
+    if (o >= (uintptr_t)it->second.length) return nil;
+    *off = (size_t)o;
+    return it->second;
+}
+
+void flush_locked(MetalCtx& c);
+
+// 已解析的绑定参数：buffer + 段内偏移。
+struct BoundBuf { id<MTLBuffer> buf; size_t off; };
+
+// 小常量暂存：把未注册的宿主机小张量（如 rmsnorm 权重 f32 向量）一次性
+// 拷进 GPU 可访问的共享 MTLBuffer 并缓存（按 (ptr,bytes) 键，权重稳定）。
+// 返回 nil 表示分配失败（调用方回退 CPU）。
+id<MTLBuffer> stage_buffer(const void* p, size_t nbytes) {
+    if (!p || nbytes == 0) return nil;
+    MetalCtx& c = ctx();
+    if (!c.ok) return nil;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lk(m);
+    static std::map<std::pair<const void*, size_t>, id<MTLBuffer>> cache;
+    auto key = std::make_pair(p, nbytes);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    id<MTLBuffer> b = [c.device newBufferWithBytes:p length:nbytes
+                                           options:MTLResourceStorageModeShared];
+    if (!b) return nil;
+    cache[key] = b;
+    return b;
+}
+
+// 编码一个 dispatch 到 pending command buffer（锁已持有）；非批处理模式
+// 立即提交并等待以保持同步语义。
+void encode_locked(MetalCtx& c, id<MTLComputePipelineState> p,
+                   const BoundBuf* bufs, size_t nb,
+                   const void* cdata, size_t cbytes,
+                   uint32_t grid, uint32_t tg) {
+    if (!c.pend_cb) {
+        @autoreleasepool {
+            c.pend_cb  = [[c.queue commandBuffer] retain];
+            c.pend_enc = [[c.pend_cb computeCommandEncoder] retain];
+        }
+    }
+    id<MTLComputeCommandEncoder> enc = c.pend_enc;
+    [enc setComputePipelineState:p];
+    for (size_t i = 0; i < nb; ++i)
+        [enc setBuffer:bufs[i].buf offset:bufs[i].off atIndex:(uint32_t)i];
+    if (cbytes) [enc setBytes:cdata length:cbytes atIndex:(uint32_t)nb];
+    [enc dispatchThreadgroups:MTLSizeMake(grid, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    if (!c.batch) flush_locked(c);
+}
+
+// 统一 dispatch：ptrs 内每个指针解析为 (buffer, offset) 后经
+// setBuffer 绑定到 [[buffer(0..n-1)]]；cdata 为末尾 constant 数据
+// （setBytes，落在 [[buffer(n)]]）。GPU 侧不使用 CPU 虚拟地址。
+bool run_bound(const char* fn, const void* const* ptrs, size_t nptrs,
+               const void* cdata, size_t cbytes,
+               uint32_t grid, uint32_t tg, size_t wbytes = 0) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    id<MTLComputePipelineState> p = pipe(fn);
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    // 先解析全部指针，再创建 command buffer：任一指针未注册时直接
+    // 回退 CPU，不留未 commit 的 command buffer 挂在队列上占资源。
+    BoundBuf bb[8];
+    if (nptrs > 8) return false;
+    static std::map<std::string, int> warned;   // 每个指针只告警一次
+    for (size_t i = 0; i < nptrs; ++i) {
+        size_t off = 0;
+        id<MTLBuffer> buf = seg_of(ptrs[i], &off);
+        if (!buf) {
+            char key[64];
+            std::snprintf(key, sizeof key, "%s:%p", fn, ptrs[i]);
+            if (warned[key]++ == 0)
+                std::fprintf(stderr,
+                             "duma::metal: %s ptr[%zu]=%p unregistered "
+                             "(fallback CPU)\n", fn, i, ptrs[i]);
+            return false;   // 未注册指针：回退 CPU
+        }
+        bb[i] = {buf, off};
+    }
+    if (prof().on) {
+        prof().calls += 1;
+        auto& b = prof().per_fn[fn];
+        b.calls += 1;
+        b.bytes += wbytes;
+    }
+    // 批处理：把本次 dispatch 编码进 pending command buffer，不提交；
+    // 由 flush()（CPU 需读结果前 / 图执行结束）统一 commit + wait。
+    encode_locked(c, p, bb, nptrs, cdata, cbytes, grid, tg);
+    return true;
+}
+
+void flush_locked(MetalCtx& c) {
+    if (!c.pend_enc) return;
+    const auto t0 = prof().on ? std::chrono::steady_clock::now()
+                              : std::chrono::steady_clock::time_point{};
+    [c.pend_enc endEncoding];
+    [c.pend_enc release];
+    c.pend_enc = nil;
+    [c.pend_cb commit];
+    [c.pend_cb waitUntilCompleted];
+    if (prof().on) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        const double gms = (c.pend_cb.GPUEndTime - c.pend_cb.GPUStartTime)
+                           * 1000.0;
+        prof().total_ms += ms;
+        prof().gpu_ms += gms;
+        auto& b = prof().per_fn["<flush>"];
+        b.calls += 1;
+        b.total_ms += ms;
+        b.gpu_ms += gms;
+    }
+    if (c.pend_cb.error) {
+        std::fprintf(stderr, "duma::metal: flush 执行失败: %s\n",
+                     c.pend_cb.error.localizedDescription.UTF8String);
+    }
+    [c.pend_cb release];
+    c.pend_cb = nil;
+}
+} // namespace
+
+void flush() {
+    MetalCtx& c = ctx();
+    if (!c.ok) return;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    flush_locked(c);
+}
+
+void begin_batch() {
+    MetalCtx& c = ctx();
+    if (!c.ok) return;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    c.batch = true;
+}
+
+void end_batch() {
+    MetalCtx& c = ctx();
+    if (!c.ok) return;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    flush_locked(c);
+    c.batch = false;
+}
+
+bool gemv_supported() { return ctx().ok; }
+
+bool register_shared(const void* base, size_t bytes) {
+    MetalCtx& c = ctx();
+    if (!c.ok || bytes == 0) return false;
+    const size_t ps = (size_t)getpagesize();
+    if ((uintptr_t)base % ps != 0) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    auto it = c.regs.find(base);
+    if (it != c.regs.end()) return true;   // 幂等
+    const size_t len = ((bytes + ps - 1) / ps) * ps;
+    id<MTLBuffer> buf = [c.device
+        newBufferWithBytesNoCopy:const_cast<void*>(base)
+                          length:len
+                         options:MTLResourceStorageModeShared
+                     deallocator:nil];
+    if (!buf) {
+        std::fprintf(stderr, "duma::metal: register_shared %p (%zuB) 失败\n",
+                     base, bytes);
+        return false;
+    }
+    c.regs[base] = buf;
+    return true;
+}
+
+void unregister_shared(const void* base) {
+    MetalCtx& c = ctx();
+    std::lock_guard<std::mutex> lk(g_mutex);
+    c.regs.erase(base);
+}
+
+bool gemv_q4k(const uint8_t* w, const float* x, float* y,
+              uint32_t rows, uint32_t cols) {
+    return gemv_dtype(12, w, x, y, rows, cols);
+}
+
+bool gemv_q6k(const uint8_t* w, const float* x, float* y,
+              uint32_t rows, uint32_t cols) {
+    return gemv_dtype(14, w, x, y, rows, cols);
+}
+
+bool gemv2_q4k(const uint8_t* w1, const uint8_t* w2, const float* x,
+               float* y1, float* y2, uint32_t rows, uint32_t cols) {
+    return gemv2_dtype(12, w1, w2, x, y1, y2, rows, cols);
+}
+
+bool gemv_dtype(uint32_t dtype, const uint8_t* w, const float* x, float* y,
+                uint32_t rows, uint32_t cols) {
+    const char* fn = nullptr;
+    switch (dtype) {
+        case 1:  fn = "gemv_f16";  break;
+        case 8:  fn = "gemv_q8_0"; break;
+        case 9:  fn = "gemv_q4_0"; break;
+        case 10: fn = "gemv_q2k";  break;
+        case 11: fn = "gemv_q3k";  break;
+        case 12: fn = "gemv_q4k";  break;
+        case 13: fn = "gemv_q5k";  break;
+        case 14: fn = "gemv_q6k";  break;
+        case 15: fn = "gemv_q8_k"; break;
+        default: return false;
+    }
+    if (rows == 0 || cols == 0) return false;
+    if (dtype >= 10 && dtype <= 15) {
+        if ((cols & 255) != 0) return false;   // K-quant 超块对齐
+    } else if (dtype == 8 || dtype == 9) {
+        if ((cols & 31) != 0) return false;    // 基础块 32 对齐
+    }
+    const void* ptrs[3] = {w, x, y};
+    const uint32_t dims[2] = {rows, cols};
+    size_t wbytes = 0;
+    switch (dtype) {
+        case 1:  wbytes = (size_t)rows * cols * 2; break;
+        case 8:  wbytes = (size_t)rows * (cols >> 5) * 34; break;
+        case 9:  wbytes = (size_t)rows * (cols >> 5) * 18; break;
+        case 10: wbytes = (size_t)rows * (cols >> 8) * 74; break;
+        case 11: wbytes = (size_t)rows * (cols >> 8) * 106; break;
+        case 12: wbytes = (size_t)rows * (cols >> 8) * 138; break;
+        case 13: wbytes = (size_t)rows * (cols >> 8) * 170; break;
+        case 14: wbytes = (size_t)rows * (cols >> 8) * 202; break;
+        case 15: wbytes = (size_t)rows * (cols >> 8) * 258; break;
+    }
+    // q4k 单矩阵用 32 线程/行（单 simdgroup）：列 slice 数在 cols=2560 时
+    // 仅 80，128 线程有 48 空闲；32 线程/行让每线程多 slice、无跨组归约，
+    // 小工作组建驻留更多组提升延迟隐藏。
+    // TODO
+    const uint32_t tg = (dtype == 12) ? 32u : 128u;
+    return run_bound(fn, ptrs, 3, dims, sizeof(dims), rows, tg, wbytes);
+}
+
+bool gemv2_dtype(uint32_t dtype, const uint8_t* w1, const uint8_t* w2,
+                 const float* x, float* y1, float* y2,
+                 uint32_t rows, uint32_t cols) {
+    const char* fn = nullptr;
+    switch (dtype) {
+        case 1:  fn = "gemv2_f16";  break;
+        case 8:  fn = "gemv2_q8_0"; break;
+        case 9:  fn = "gemv2_q4_0"; break;
+        case 10: fn = "gemv2_q2k";  break;
+        case 11: fn = "gemv2_q3k";  break;
+        case 12: fn = "gemv2_q4k";  break;
+        case 13: fn = "gemv2_q5k";  break;
+        case 14: fn = "gemv2_q6k";  break;
+        case 15: fn = "gemv2_q8_k"; break;
+        default: return false;
+    }
+    if (rows == 0 || cols == 0) return false;
+    if (dtype >= 10 && dtype <= 15) {
+        if ((cols & 255) != 0) return false;
+    } else if (dtype == 8 || dtype == 9) {
+        if ((cols & 31) != 0) return false;
+    }
+    const void* ptrs[5] = {w1, w2, x, y1, y2};
+    const uint32_t dims[2] = {rows, cols};
+    size_t wbytes = 0;
+    switch (dtype) {
+        case 1:  wbytes = (size_t)rows * cols * 4; break;
+        case 8:  wbytes = (size_t)rows * (cols >> 5) * 68; break;
+        case 9:  wbytes = (size_t)rows * (cols >> 5) * 36; break;
+        case 10: wbytes = (size_t)rows * (cols >> 8) * 148; break;
+        case 11: wbytes = (size_t)rows * (cols >> 8) * 212; break;
+        case 12: wbytes = (size_t)rows * (cols >> 8) * 276; break;
+        case 13: wbytes = (size_t)rows * (cols >> 8) * 340; break;
+        case 14: wbytes = (size_t)rows * (cols >> 8) * 404; break;
+        case 15: wbytes = (size_t)rows * (cols >> 8) * 516; break;
+    }
+    return run_bound(fn, ptrs, 5, dims, sizeof(dims), rows, 128, wbytes);
+}
+
+// ---------------------------------------------------------------------------
+// 轻量逐元素/归一化算子（与 gemv 同 Metal 上下文，便于并入同一 command buffer）
+// ---------------------------------------------------------------------------
+
+namespace {
+struct RmsConst { uint32_t n; float eps; uint32_t plus_one; };
+struct AddConst { uint32_t n; };
+struct SwiConst { uint32_t inter; };
+struct ScaleConst { uint32_t n; float s; };
+struct GegluConst { uint32_t n; uint32_t off_b; };
+} // namespace
+
+bool rmsnorm(const float* x, const float* w, float* y, uint32_t rows,
+             uint32_t cols, float eps, bool plus_one) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    id<MTLComputePipelineState> p = pipe("gpu_rmsnorm");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t xo = 0, yo = 0, wo = 0;
+    id<MTLBuffer> xb = seg_of(x, &xo);
+    id<MTLBuffer> yb = seg_of(y, &yo);
+    if (!xb || !yb) return false;
+    id<MTLBuffer> wb = seg_of(w, &wo);
+    if (!wb) {   // norm 权重通常是未注册的宿主 f32 向量：暂存一份
+        wb = stage_buffer(w, (size_t)cols * sizeof(float));
+        wo = 0;
+        if (!wb) return false;
+    }
+    BoundBuf bb[3] = {{xb, xo}, {wb, wo}, {yb, yo}};
+    RmsConst rc{cols, eps, plus_one ? 1u : 0u};
+    encode_locked(c, p, bb, 3, &rc, sizeof(rc), rows, 128);
+    return true;
+}
+
+bool residual_add(float* dst, const float* src, uint32_t n) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    id<MTLComputePipelineState> p = pipe("gpu_resadd");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t doff = 0, soff = 0;
+    id<MTLBuffer> db = seg_of(dst, &doff);
+    id<MTLBuffer> sb = seg_of(src, &soff);
+    if (!db || !sb) return false;
+    BoundBuf bb[2] = {{db, doff}, {sb, soff}};
+    AddConst ac{n};
+    encode_locked(c, p, bb, 2, &ac, sizeof(ac), (n + 63) / 64, 64);
+    return true;
+}
+
+bool swiglu(float* gu, uint32_t inter) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    id<MTLComputePipelineState> p = pipe("gpu_swiglu");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t goff = 0;
+    id<MTLBuffer> gb = seg_of(gu, &goff);
+    if (!gb) return false;
+    BoundBuf bb[1] = {{gb, goff}};
+    SwiConst sc{inter};
+    encode_locked(c, p, bb, 1, &sc, sizeof(sc), (inter + 63) / 64, 64);
+    return true;
+}
+
+bool scale(float* x, uint32_t n, float s) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    id<MTLComputePipelineState> p = pipe("gpu_scale");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t xo = 0;
+    id<MTLBuffer> xb = seg_of(x, &xo);
+    if (!xb) return false;
+    BoundBuf bb[1] = {{xb, xo}};
+    ScaleConst sc{n, s};
+    encode_locked(c, p, bb, 1, &sc, sizeof(sc), (n + 63) / 64, 64);
+    return true;
+}
+
+bool geglu(float* o, const float* a, const float* b, uint32_t n,
+           uint32_t off_b) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    id<MTLComputePipelineState> p = pipe("gpu_geglu");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t oo = 0, ao = 0, bo = 0;
+    id<MTLBuffer> ob = seg_of(o, &oo);
+    id<MTLBuffer> ab = seg_of(a, &ao);
+    id<MTLBuffer> bbuf = seg_of(b, &bo);
+    if (!ob || !ab || !bbuf) return false;
+    BoundBuf bb[3] = {{ob, oo}, {ab, ao}, {bbuf, bo}};
+    GegluConst gc{n, off_b};
+    encode_locked(c, p, bb, 3, &gc, sizeof(gc), (n + 63) / 64, 64);
+    return true;
+}
+
+namespace {
+struct DeltaConvConstC { uint32_t C; uint32_t kw; uint32_t hist_rows; };
+struct DeltaRecConstC {
+    uint32_t nklin; uint32_t nv; uint32_t dk; uint32_t dv; uint32_t kw;
+    float eps; uint32_t a_off; uint32_t b_off; uint32_t z_sigmoid;
+};
+} // namespace
+
+// DeltaNetStep 设备实现：两次 dispatch 并入当前批处理（不提交），由
+// flush()/end_batch() 统一提交。任一主缓冲未注册/维度超限则返回 false
+// 让调用方回退 CPU。
+bool deltanet_step(const DeltaNetArgs& a) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    // 输入校验：维度合法且不超内核线程组共享内存上限。
+    if (a.nk <= 0 || a.nv <= 0 || a.dk <= 0 || a.dv <= 0 || a.kw <= 0)
+        return false;
+    if (a.nv % a.nk != 0) return false;
+    if (a.dk > 128 || a.dv > 128) return false;
+    if (!a.qkv_in || !a.z || !a.a || !a.b || !a.out ||
+        !a.dn_state || !a.dn_conv_hist ||
+        !a.conv_w || !a.a_log || !a.dt_bias || !a.gnorm)
+        return false;
+    const uint32_t C = (uint32_t)(2 * a.nk * a.dk + a.nv * a.dv);
+    id<MTLComputePipelineState> pc = pipe("gpu_delta_conv");
+    id<MTLComputePipelineState> pr = pipe("gpu_delta_rec");
+    if (!pc || !pr) return false;
+
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t o = 0;
+    // 激活/持久状态：必须位于已注册共享内存内。
+    id<MTLBuffer> qkv_b = seg_of(a.qkv_in, &o);
+    if (!qkv_b) return false;
+    const size_t qkv_o = o;
+    id<MTLBuffer> z_b = seg_of(a.z, &o);
+    if (!z_b) return false;
+    const size_t z_o = o;
+    id<MTLBuffer> a_b = seg_of(a.a, &o);
+    if (!a_b) return false;
+    const size_t a_o = o;
+    id<MTLBuffer> b_b = seg_of(a.b, &o);
+    if (!b_b) return false;
+    const size_t b_o = o;
+    id<MTLBuffer> out_b = seg_of(a.out, &o);
+    if (!out_b) return false;
+    const size_t out_o = o;
+    id<MTLBuffer> st_b = seg_of(a.dn_state, &o);
+    if (!st_b) return false;
+    const size_t st_o = o;
+    id<MTLBuffer> hist_b = seg_of(a.dn_conv_hist, &o);
+    if (!hist_b) return false;
+    const size_t hist_o = o;
+
+    // 小常量权重：通常未注册，暂存一份（按指针缓存，权重稳定）。
+    size_t cw_o = 0;
+    id<MTLBuffer> cw_b = seg_of(a.conv_w, &cw_o);
+    if (!cw_b) {
+        cw_b = stage_buffer(a.conv_w, (size_t)C * (size_t)a.kw * sizeof(float));
+        cw_o = 0;
+        if (!cw_b) return false;
+    }
+    size_t al_o = 0;
+    id<MTLBuffer> al_b = seg_of(a.a_log, &al_o);
+    if (!al_b) {
+        al_b = stage_buffer(a.a_log, (size_t)a.nv * sizeof(float));
+        al_o = 0;
+        if (!al_b) return false;
+    }
+    size_t db_o = 0;
+    id<MTLBuffer> db_b = seg_of(a.dt_bias, &db_o);
+    if (!db_b) {
+        db_b = stage_buffer(a.dt_bias, (size_t)a.nv * sizeof(float));
+        db_o = 0;
+        if (!db_b) return false;
+    }
+    size_t gn_o = 0;
+    id<MTLBuffer> gn_b = seg_of(a.gnorm, &gn_o);
+    if (!gn_b) {
+        gn_b = stage_buffer(a.gnorm, (size_t)a.dv * sizeof(float));
+        gn_o = 0;
+        if (!gn_b) return false;
+    }
+
+    // D1：卷积 + silu + 历史移位
+    {
+        BoundBuf bb[3] = {{qkv_b, qkv_o}, {cw_b, cw_o}, {hist_b, hist_o}};
+        DeltaConvConstC cc{C, (uint32_t)a.kw, (uint32_t)(a.kw - 1)};
+        encode_locked(c, pc, bb, 3, &cc, sizeof(cc), (C + 63) / 64, 64);
+    }
+    // D2：递推 + gated RMSNorm
+    {
+        BoundBuf bb[9] = {
+            {qkv_b, qkv_o}, {z_b, z_o}, {a_b, a_o}, {b_b, b_o},
+            {out_b, out_o}, {st_b, st_o}, {al_b, al_o}, {db_b, db_o},
+            {gn_b, gn_o}
+        };
+        DeltaRecConstC rc{(uint32_t)a.nk, (uint32_t)a.nv, (uint32_t)a.dk,
+                          (uint32_t)a.dv, (uint32_t)a.kw, a.eps,
+                          (uint32_t)a.a_off, (uint32_t)a.b_off,
+                          (uint32_t)(a.z_sigmoid ? 1 : 0)};
+        encode_locked(c, pr, bb, 9, &rc, sizeof(rc), (uint32_t)a.nv, 128);
+    }
+    return true;
+}
+
+namespace {
+struct AttnConstC {
+    uint32_t NH, NK, HD, half;
+    float scale, eps, softcap;
+    uint32_t q_gate, plain_norm, v_norm, write_kv;
+    uint32_t lo, len, S, chunk;
+    uint32_t kvstride, qstride, ctx_pos;
+};
+
+// GPU 内部持久 scratch（按名字复用；增长时旧缓冲保留不释放，避免与仍在
+// 执行队列中被引用的命令缓冲竞争）。
+id<MTLBuffer> ensure_scratch_locked(const char* name, size_t bytes) {
+    static std::mutex m;
+    std::lock_guard<std::mutex> lk(m);
+    static std::map<std::string, id<MTLBuffer>> slots;
+    id<MTLBuffer>& b = slots[name];
+    if (!b || (size_t)b.length < bytes) {
+        MetalCtx& c = ctx();
+        b = [c.device newBufferWithLength:bytes
+                                  options:MTLResourceStorageModeShared];
+        if (!b) return nil;
+    }
+    return b;
+}
+
+// 可变内容表镜像：按指针复用缓冲，每次调用 memcpy 刷新内容（如每步刷新
+// 的 RoPE 表）。不能用 stage_buffer 的指针缓存（那会保留旧内容）。
+id<MTLBuffer> mirror_const_locked(const void* ptr, size_t nbytes) {
+    if (!ptr || nbytes == 0) return nil;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lk(m);
+    static std::map<const void*, id<MTLBuffer>> slots;
+    id<MTLBuffer>& b = slots[ptr];
+    if (!b || (size_t)b.length < nbytes) {
+        MetalCtx& c = ctx();
+        b = [c.device newBufferWithLength:nbytes
+                                  options:MTLResourceStorageModeShared];
+        if (!b) return nil;
+    }
+    std::memcpy(b.contents, ptr, nbytes);
+    return b;
+}
+} // namespace
+
+// AttentionDecode 设备实现：K0 Q 预处理 → K1 KV 写入 → K2 打分+在线
+// softmax（NH*S 线程组）→ K3 合并+gate，全部并入当前批处理（不提交）。
+// 任一主缓冲未注册/维度超限则返回 false 让调用方回退 CPU。
+bool attention_decode(const AttnArgs& a) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    if (a.NH <= 0 || a.NK <= 0 || a.HD <= 0 || a.half <= 0) return false;
+    if (a.HD > 512 || (a.HD % 32) != 0) return false;
+    if (a.half > a.HD / 2) return false;
+    if (a.NH % a.NK != 0) return false;
+    if (a.ctx_pos < 0) return false;
+    if (!a.qbuf || !a.out || !a.k_cache || !a.v_cache) return false;
+    if (!a.q_norm_w || !a.rope_cos || !a.rope_sin) return false;
+    if (a.write_kv && (!a.kbuf || !a.vbuf || !a.k_norm_w)) return false;
+
+    const uint32_t T = (uint32_t)(a.ctx_pos + 1);
+    uint32_t lo = 0u;
+    if (a.window > 0 && (int)T > a.window) lo = (uint32_t)((int)T - a.window);
+    const uint32_t len = T - lo;
+    uint32_t S = (len + 63u) / 64u;
+    if (S < 1u) S = 1u;
+    if (S > 64u) S = 64u;
+    const uint32_t chunk = (len + S - 1u) / S;
+
+    id<MTLComputePipelineState> p_q = pipe("gpu_attn_qprep");
+    id<MTLComputePipelineState> p_k = pipe("gpu_attn_kwrite");
+    id<MTLComputePipelineState> p_v = pipe("gpu_attn_vwrite");
+    id<MTLComputePipelineState> p_s = pipe("gpu_attn_score");
+    id<MTLComputePipelineState> p_c = pipe("gpu_attn_combine");
+    if (!p_q || !p_k || !p_v || !p_s || !p_c) return false;
+
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t o = 0;
+    id<MTLBuffer> qb = seg_of(a.qbuf, &o);
+    if (!qb) return false;
+    const size_t qo = o;
+    id<MTLBuffer> ob = seg_of(a.out, &o);
+    if (!ob) return false;
+    const size_t oo = o;
+    id<MTLBuffer> kcb = seg_of(a.k_cache, &o);
+    if (!kcb) return false;
+    const size_t kco = o;
+    id<MTLBuffer> vcb = seg_of(a.v_cache, &o);
+    if (!vcb) return false;
+    const size_t vco = o;
+
+    // 常量权重：未注册则暂存一份（按指针缓存）。
+    size_t qn_o = 0;
+    id<MTLBuffer> qnb = seg_of(a.q_norm_w, &qn_o);
+    if (!qnb) {
+        qnb = stage_buffer(a.q_norm_w, (size_t)a.HD * sizeof(float));
+        qn_o = 0;
+        if (!qnb) return false;
+    }
+    id<MTLBuffer> knb = nil;
+    size_t kn_o = 0;
+    if (a.write_kv) {
+        knb = seg_of(a.k_norm_w, &kn_o);
+        if (!knb) {
+            knb = stage_buffer(a.k_norm_w, (size_t)a.HD * sizeof(float));
+            kn_o = 0;
+            if (!knb) return false;
+        }
+    }
+
+    // K/V 输入（仅写 cache 时用）。
+    id<MTLBuffer> kb = nil;
+    id<MTLBuffer> vb = nil;
+    size_t kbo = 0;
+    size_t vbo = 0;
+    if (a.write_kv) {
+        kb = seg_of(a.kbuf, &kbo);
+        if (!kb) return false;
+        vb = seg_of(a.vbuf, &vbo);
+        if (!vb) return false;
+    }
+
+    // RoPE 表：每步刷新内容，镜像到 GPU 缓冲。
+    id<MTLBuffer> rcb = mirror_const_locked(a.rope_cos,
+                                            (size_t)a.half * sizeof(float));
+    id<MTLBuffer> rsb = mirror_const_locked(a.rope_sin,
+                                            (size_t)a.half * sizeof(float));
+    if (!rcb || !rsb) return false;
+
+    // GPU 内部 scratch。
+    const size_t pm_bytes = (size_t)a.NH * S * sizeof(float);
+    id<MTLBuffer> qh_b = ensure_scratch_locked(
+        "attn_qh", (size_t)a.NH * a.HD * sizeof(float));
+    id<MTLBuffer> pm_b = ensure_scratch_locked("attn_pm", pm_bytes);
+    id<MTLBuffer> pl_b = ensure_scratch_locked("attn_pl", pm_bytes);
+    id<MTLBuffer> po_b = ensure_scratch_locked(
+        "attn_po", (size_t)a.NH * S * a.HD * sizeof(float));
+    if (!qh_b || !pm_b || !pl_b || !po_b) return false;
+
+    AttnConstC ac;
+    ac.NH = (uint32_t)a.NH;
+    ac.NK = (uint32_t)a.NK;
+    ac.HD = (uint32_t)a.HD;
+    ac.half = (uint32_t)a.half;
+    ac.scale = a.scale;
+    ac.eps = a.eps;
+    ac.softcap = a.softcap;
+    ac.q_gate = (uint32_t)(a.q_gate ? 1 : 0);
+    ac.plain_norm = (uint32_t)(a.plain_norm ? 1 : 0);
+    ac.v_norm = (uint32_t)(a.v_norm ? 1 : 0);
+    ac.write_kv = (uint32_t)(a.write_kv ? 1 : 0);
+    ac.lo = lo;
+    ac.len = len;
+    ac.S = S;
+    ac.chunk = chunk;
+    ac.kvstride = (uint32_t)a.NK * (uint32_t)a.HD;
+    ac.qstride = (uint32_t)a.HD * (a.q_gate ? 2u : 1u);
+    ac.ctx_pos = (uint32_t)a.ctx_pos;
+
+    // K0：Q 预处理
+    {
+        BoundBuf bb[5] = {{qb, qo}, {qnb, qn_o}, {rcb, 0}, {rsb, 0},
+                          {qh_b, 0}};
+        encode_locked(c, p_q, bb, 5, &ac, sizeof(ac), (uint32_t)a.NH, 128);
+    }
+    // K1：KV 写入（仅 write_kv）
+    if (a.write_kv) {
+        BoundBuf bb[5] = {{kb, kbo}, {knb, kn_o}, {rcb, 0}, {rsb, 0},
+                          {kcb, kco}};
+        encode_locked(c, p_k, bb, 5, &ac, sizeof(ac), (uint32_t)a.NK, 128);
+        BoundBuf bv[2] = {{vb, vbo}, {vcb, vco}};
+        encode_locked(c, p_v, bv, 2, &ac, sizeof(ac), (uint32_t)a.NK, 128);
+    }
+    // K2：打分 + 在线 softmax
+    {
+        BoundBuf bb[6] = {{qh_b, 0}, {kcb, kco}, {vcb, vco},
+                          {pm_b, 0}, {pl_b, 0}, {po_b, 0}};
+        encode_locked(c, p_s, bb, 6, &ac, sizeof(ac),
+                      (uint32_t)a.NH * S, 32);
+    }
+    // K3：合并 + gate
+    {
+        BoundBuf bb[5] = {{qb, qo}, {pm_b, 0}, {pl_b, 0}, {po_b, 0},
+                          {ob, oo}};
+        encode_locked(c, p_c, bb, 5, &ac, sizeof(ac), (uint32_t)a.NH, 32);
+    }
+    return true;
+}
+
+} // namespace duma::metal

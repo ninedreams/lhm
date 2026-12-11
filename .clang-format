@@ -1,0 +1,23 @@
+BasedOnStyle: Google
+
+Standard: c++17
+ColumnLimit: 100
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+AccessModifierOffset: -4
+PointerAlignment: Right
+ReferenceAlignment: Left
+DerivePointerAlignment: false
+AlignConsecutiveAssignments: Consecutive
+AlignTrailingComments: true
+AlignEscapedNewlines: Right
+FixNamespaceComments: true
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+IncludeIsMainRegex: '_?$'
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortLambdasOnASingleLine: Inline
+NamespaceIndentation: None
+IndentPPDirectives: None
