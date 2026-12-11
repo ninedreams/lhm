@@ -1,0 +1,29 @@
+# lhm graph dump v2
+nodes=27 slots=22 elems=260 bytes=1040
+node 0|RMSNorm|in=0|out=1|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999997e-07|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=p1=1,w=1
+node 1|Gemv|in=1|out=2|w=24x8@0|w2=-|n=0|rows=24|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 2|Gemv|in=1|out=3|w=8x8@0|w2=-|n=0|rows=8|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 3|Gemv|in=1|out=4|w=2x8@0|w2=-|n=0|rows=2|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 4|Gemv|in=1|out=5|w=2x8@0|w2=-|n=0|rows=2|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 5|DeltaNetStep|in=2,3,4,5|out=6|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999997e-07|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=2|nv=2|dk=4|dv=4|kw=4|dn=0|devmask=0|st=0:2:32:-1|a=zs=0,cw=1,al=1,db=1,gn=1,dst=1,dch=1
+node 6|Gemv|in=6|out=7|w=8x8@0|w2=-|n=0|rows=8|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 7|ResidualAdd|in=0,7|out=0|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 8|RMSNorm|in=0|out=8|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999997e-07|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=p1=1,w=1
+node 9|Gemv2|in=8|out=9|w=16x8@0|w2=16x8@0|n=0|rows=16|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 10|SwiGLU|in=9|out=9|w=-|w2=-|n=16|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 11|Gemv|in=9|out=10|w=8x16@0|w2=-|n=0|rows=8|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 12|ResidualAdd|in=0,10|out=0|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 13|RMSNorm|in=0|out=11|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999997e-07|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=p1=1,w=1
+node 14|Gemv|in=11|out=12|w=16x8@0|w2=-|n=0|rows=16|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 15|Gemv|in=11|out=13|w=8x8@0|w2=-|n=0|rows=8|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 16|Gemv|in=11|out=14|w=8x8@0|w2=-|n=0|rows=8|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 17|AttentionDecode|in=12,13,14|out=15|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999997e-07|scale=0.5|NH=2|NK=2|HD=4|half=2|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=0:1:512:-1|a=qg=1,pn=0,vn=0,wkv=1,qnw=1,knw=1,kc=1,vc=1
+node 18|Gemv|in=15|out=16|w=8x8@0|w2=-|n=0|rows=8|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 19|ResidualAdd|in=0,16|out=0|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 20|RMSNorm|in=0|out=17|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999997e-07|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=p1=1,w=1
+node 21|Gemv2|in=17|out=18|w=16x8@0|w2=16x8@0|n=0|rows=16|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 22|SwiGLU|in=18|out=18|w=-|w2=-|n=16|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 23|Gemv|in=18|out=19|w=8x16@0|w2=-|n=0|rows=8|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 24|ResidualAdd|in=0,19|out=0|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 25|RMSNorm|in=0|out=20|w=-|w2=-|n=8|rows=0|cols=0|eps=9.99999997e-07|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=p1=1,w=1
+node 26|LMHead|in=20|out=21|w=32x8@0|w2=-|n=0|rows=32|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-

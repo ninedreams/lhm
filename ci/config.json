@@ -1,0 +1,119 @@
+{
+  "_comment": "lhm CI 默认配置与四档 profile。命令行参数优先于 defaults，profile 覆盖 defaults。devices: 所有档位统一为 auto（当前机器最适配后端，-device auto），不再逐后端遍历；all 仅保留作显式覆盖。clients: cli / server。models: 模型列表（可扩展），每项 name/hf_repo/ms_repo，可选 aliases、enabled=false、quants=[...]（覆盖全局量化矩阵）、note；模型文件按 <name>-<quant>.lmf 命名。questions: 正整数或 \"all\"（题集全量，新增题目自动纳入）。",
+  "defaults": {
+    "models": [
+      { "name": "qwen3.5-4b",
+        "hf_repo": "Qwen/Qwen3.5-4B",
+        "ms_repo": "Qwen/Qwen3.5-4B",
+        "note": "主力回归模型：hybrid attention + DeltaNet + 投机解码" },
+      { "name": "gemma4-e2b-it",
+        "aliases": ["gemma4-2b", "gemma4-2b-it", "gemma4"],
+        "hf_repo": "google/gemma-4-E2B-it",
+        "ms_repo": "google/gemma-4-E2B-it",
+        "note": "2B 级（E2B）变体；name 与 walkthrough 产出的 gemma4-e2b-it-<quant>.lmf 一致，gemma4-2b 走 aliases。换尺寸（E4B/27B）复制这一项改名即可" }
+    ],
+    "hf_probe_secs": 3,
+    "models_dir": "~/.lhm/models",
+    "questions_file": "ci/questions_bench.json",
+    "device": "auto",
+    "max_tokens": 512,
+    "seed": 42,
+    "temp": 0,
+    "top_k": 0,
+    "top_p": 1.0,
+    "spec": false,
+    "allow_quantize": true,
+    "auto_fetch": true,
+    "quant_min_elems": 4096,
+    "fetch_timeout": 7200,
+    "convert_timeout": 3600,
+    "quantize_timeout": 3600,
+    "params_model": "tests/tiny_e2e/tiny.lmf",
+    "params_prompt": "hello world",
+    "params_max_tokens": 64
+  },
+  "profiles": {
+    "benchmark": {
+      "stages": ["build", "ops"],
+      "clients": ["cli"],
+      "quants": ["q4_k_m"],
+      "devices": "auto",
+      "questions": 2,
+      "param_cases": [],
+      "ops": true
+    },
+    "base": {
+      "stages": ["build", "model"],
+      "clients": ["cli"],
+      "quants": ["q4_k_m"],
+      "devices": "auto",
+      "questions": 2,
+      "param_cases": [],
+      "ops": false
+    },
+    "fast": {
+      "stages": ["build", "model"],
+      "clients": ["cli", "server"],
+      "quants": ["q4_k_m"],
+      "devices": "auto",
+      "questions": 2,
+      "param_cases": [],
+      "ops": false
+    },
+    "mid": {
+      "stages": ["build", "ops", "model", "params"],
+      "clients": ["cli", "server"],
+      "quants": ["q4_k_m", "q6_k_m"],
+      "devices": "auto",
+      "questions": 10,
+      "balanced_languages": true,
+      "param_cases": ["greedy_base", "spec_once", "sampling_low", "sampling_mid", "sampling_high"],
+      "params_clients": ["cli", "server"],
+      "ops": true
+    },
+    "full": {
+      "stages": ["build", "ops", "model", "params"],
+      "clients": ["cli", "server"],
+      "quants": ["q2_k_m", "q3_k_m", "q4_k_m", "q5_k_m", "q6_k_m", "q8_0", "q4_k_s", "q6_k_s"],
+      "devices": "auto",
+      "questions": "all",
+      "balanced_languages": true,
+      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "spec_stochastic", "sampling_low", "sampling_mid", "sampling_high", "nucleus_tight", "topk1_argmax"],
+      "params_clients": ["cli", "server"],
+      "ops": true
+    }
+  },
+  "param_cases": {
+    "_comment": "启动期 flags，逐 case 独立起进程。same_as = 输出须与参照 case 逐字一致；deterministic = 同 flags 重启两次一致；health = server 的 /health 参数快照校验。repeat_penalty 设为 1.0 才能让 greedy 投机解码真正生效（>1 时 rep_on 关闭 spec；cli 与 server 均支持）。",
+    "greedy_base": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": false, "seed": 42, "repeat_penalty": 1.0}
+    },
+    "spec_once": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": true, "spec_draft_len": 5, "seed": 42, "repeat_penalty": 1.0},
+      "same_as": "greedy_base"
+    },
+    "greedy_spec_draft8": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": true, "spec_draft_len": 8, "seed": 42, "repeat_penalty": 1.0},
+      "same_as": "greedy_base"
+    },
+    "spec_stochastic": {
+      "flags": {"temp": 0.7, "top_k": 20, "top_p": 0.8, "spec": true, "seed": 42}
+    },
+    "sampling_low": {
+      "flags": {"temp": 0.2, "top_k": 10, "top_p": 0.5, "spec": false, "seed": 42}
+    },
+    "sampling_mid": {
+      "flags": {"temp": 0.7, "top_k": 20, "top_p": 0.8, "spec": false, "seed": 42}
+    },
+    "sampling_high": {
+      "flags": {"temp": 1.0, "top_k": 40, "top_p": 0.95, "spec": false, "seed": 7}
+    },
+    "nucleus_tight": {
+      "flags": {"temp": 0.8, "top_k": 0, "top_p": 0.3, "spec": false, "seed": 42}
+    },
+    "topk1_argmax": {
+      "flags": {"temp": 0.8, "top_k": 1, "top_p": 1.0, "spec": false, "seed": 42, "repeat_penalty": 1.0},
+      "same_as": "greedy_base"
+    }
+  }
+}

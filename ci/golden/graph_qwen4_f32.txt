@@ -1,0 +1,28 @@
+# lhm graph dump v2
+nodes=26 slots=26 elems=358 bytes=1432
+node 0|HcMix|in=0|out=1,2|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 1|Gemv|in=1|out=4|w=24x16@0|w2=-|n=0|rows=16|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=perm=16,permh=93aab7c5
+node 2|Gemv|in=1|out=5|w=24x16@0|w2=-|n=0|rows=8|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=perm=8,permh=d0b00e05
+node 3|Gemv|in=1|out=6|w=4x16@0|w2=-|n=0|rows=4|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 4|DeltaNetStep|in=4,5,6,6|out=7|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999997e-07|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=1|nv=2|dk=4|dv=4|kw=2|dn=0|devmask=0|st=0:2:32:-1|a=ao=2,zs=1,cw=1,al=1,db=1,gn=1,dst=1,dch=1
+node 5|Gemv|in=7|out=3|w=16x8@0|w2=-|n=0|rows=16|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 6|HcCombine|in=0,3,2|out=0|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 7|HcMix|in=0|out=8,9|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 8|Gemv2|in=8|out=11|w=16x16@0|w2=16x16@0|n=0|rows=16|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 9|SwiGLU|in=11|out=11|w=-|w2=-|n=16|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 10|Gemv|in=11|out=10|w=16x16@0|w2=-|n=0|rows=16|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 11|HcCombine|in=0,10,9|out=0|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 12|HcMix|in=0|out=12,13|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 13|Gemv|in=12|out=15|w=16x16@0|w2=-|n=0|rows=16|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 14|Gemv|in=12|out=16|w=8x16@0|w2=-|n=0|rows=8|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 15|Gemv|in=12|out=17|w=8x16@0|w2=-|n=0|rows=8|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 16|AttentionDecode|in=15,16,17|out=18|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999997e-07|scale=0.5|NH=2|NK=2|HD=4|half=2|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=1:1:256:-1|a=qg=1,pn=0,vn=0,wkv=1,qnw=1,knw=1,kc=1,vc=1
+node 17|Gemv|in=18|out=14|w=16x8@0|w2=-|n=0|rows=16|cols=8|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 18|HcCombine|in=0,14,13|out=0|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 19|HcMix|in=0|out=19,20|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 20|Gemv2|in=19|out=22|w=16x16@0|w2=16x16@0|n=0|rows=16|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 21|SwiGLU|in=22|out=22|w=-|w2=-|n=16|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 22|Gemv|in=22|out=21|w=16x16@0|w2=-|n=0|rows=16|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 23|HcCombine|in=0,21,20|out=0|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 24|HcMix|in=0|out=23,24|w=-|w2=-|n=0|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=hid=16,hc=2,lr=4,hnw=1,down=4x32@0,up=32x4@0,inj=-
+node 25|LMHead|in=23|out=25|w=32x16@0|w2=-|n=0|rows=32|cols=16|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-

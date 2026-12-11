@@ -1,0 +1,610 @@
+// Qwen3.5-VL 视觉塔实现（结构见 qwen35_vl.h 声明）。
+//
+// 为什么视觉塔不入 duma 图：
+//   1. 视觉塔是每轮一次性的 prefill 前置计算（图片编码一次进
+//      KV），不在逐 token 热路径，图化收益≈0；
+//   2. 入图需要新增 OpType（conv3d / 2D attention / spatial
+//      merge），牵动 KernelTable 9+ 注册点与 CUDA/Metal golden，
+//      风险远大于收益；
+//   3. 输出只经 set_input_embeddings 进入文本栈，文本图与既有
+//      golden/CI 逐位不变。
+// 计算全部走 ModelBase::wgemm（patches × cols 批量）+ parallel_for。
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "common/log.h"
+#include "duma/reference_ops.h"
+#include "media/media.h"
+#include "models/qwen/qwen35_vl.h"
+
+namespace lhm {
+
+// ---------------------------------------------------------------------------
+// 配置解析
+// ---------------------------------------------------------------------------
+ModelConfig Qwen35VL::parse_config(const LmfReader& lmf) const {
+    // 视觉超参从 lmf KV "vision.*"（safetensors2lmf 把 config.json
+    // 的 vision_config 展平写入；键名对齐 Qwen3.5-4B 实测 config）。
+    ModelConfig cfg = Qwen35::parse_config(lmf);
+    int64_t     v   = 0;
+    if (lmf.get_int("vision.hidden_size", v) && v > 0) {
+        cfg.vision_hidden = (int)v;   // >0 即视觉变体（Engine 不用此
+                                      // 判定：arch 名即判定）
+    }
+    if (lmf.get_int("vision.depth", v)) cfg.vision_depth = (int)v;
+    if (lmf.get_int("vision.num_heads", v)) cfg.vision_heads = (int)v;
+    if (lmf.get_int("vision.intermediate_size", v))
+        cfg.vision_inter = (int)v;
+    if (lmf.get_int("vision.out_hidden_size", v) && v > 0)
+        cfg.vision_out_hidden = (int)v;
+    if (lmf.get_int("vision.patch_size", v) && v > 0)
+        cfg.vision_patch = (int)v;
+    if (lmf.get_int("vision.temporal_patch_size", v) && v > 0)
+        cfg.vision_temporal = (int)v;
+    // 键名兼容：Qwen3.5 是 vision.spatial_merge_size
+    if (lmf.get_int("vision.spatial_merge_size", v) && v > 0)
+        cfg.vision_merge = (int)v;
+    else if (lmf.get_int("vision.merge_size", v) && v > 0)
+        cfg.vision_merge = (int)v;
+    if (lmf.get_int("vision.num_position_embeddings", v) && v > 0)
+        cfg.vision_max_pos = (int)v;
+    // 预处理像素预算（preprocessor size.shortest_edge / longest_edge
+    // 由 converter 写入；vision.* 兜底）
+    if (lmf.get_int("vision.min_pixels", v))
+        cfg.vision_min_pixels = (int)v;
+    if (lmf.get_int("vision.max_pixels", v))
+        cfg.vision_max_pixels = (int)v;
+    return cfg;
+}
+
+bool Qwen35VL::init(const ModelConfig& cfg, const std::string& backend) {
+    // 视觉塔配置从 cfg_（parse_config 结果）取：Engine load 时先
+    // parse_config 再 init，配置链路同文本栈。
+    if (!Qwen35::init(cfg, backend)) return false;
+    // -multimodal=false：不初始化视觉塔（后续 load_weights 同样跳过
+    // visual.* 权重，省视觉参数内存；文本栈与纯文本模型完全一致）
+    mm_enabled_ = cfg.multimodal;
+    if (!mm_enabled_) {
+        LHM_INFO("qwen35_vl: multimodal disabled, skip vision tower "
+                 "(text-only mode)");
+        return true;
+    }
+    // 默认值 = Qwen3.5-4B 实测（config.json vision_config）
+    vcfg_.hidden     = cfg.vision_hidden > 0 ? cfg.vision_hidden : 1024;
+    vcfg_.depth      = cfg.vision_depth > 0 ? cfg.vision_depth : 24;
+    vcfg_.num_heads  = cfg.vision_heads > 0 ? cfg.vision_heads : 16;
+    vcfg_.inter      = cfg.vision_inter > 0 ? cfg.vision_inter : 4096;
+    vcfg_.out_hidden = cfg.vision_out_hidden > 0 ? cfg.vision_out_hidden
+                                                 : 2560;
+    vcfg_.patch      = cfg.vision_patch > 0 ? cfg.vision_patch : 16;
+    vcfg_.temporal   = cfg.vision_temporal > 0 ? cfg.vision_temporal : 2;
+    vcfg_.merge      = cfg.vision_merge > 0 ? cfg.vision_merge : 2;
+    vcfg_.max_pos    = cfg.vision_max_pos > 0 ? cfg.vision_max_pos : 2304;
+    // 预处理像素预算：preprocessor size.shortest_edge/longest_edge
+    //（Qwen3.5-4B 实测 65536 / 16777216），再按 pos_embed 表上限
+    // clamp：max_pixels = max_pos * patch^2（patch 网格不得超表）
+    vcfg_.min_pixels = cfg.vision_min_pixels > 0 ? cfg.vision_min_pixels
+                                                 : 65536;
+    const int pos_cap = vcfg_.max_pos * vcfg_.patch * vcfg_.patch;
+    int       want_max =
+        cfg.vision_max_pixels > 0 ? cfg.vision_max_pixels : pos_cap;
+    vcfg_.max_pixels = std::min(want_max, pos_cap);
+    if (vcfg_.hidden % vcfg_.num_heads != 0) {
+        LHM_ERROR("qwen35_vl: vision hidden {} not divisible by heads {}",
+                  vcfg_.hidden, vcfg_.num_heads);
+        return false;
+    }
+    // merger 输出必须等于文本 hidden（注入文本栈的 embedding 维度）
+    if (vcfg_.out_hidden != cfg.hidden_size) {
+        LHM_ERROR("qwen35_vl: vision out_hidden {} != text hidden {}",
+                  vcfg_.out_hidden, cfg.hidden_size);
+        return false;
+    }
+    vblocks_.resize((size_t)vcfg_.depth);
+    return true;
+}
+
+bool Qwen35VL::load_weights(const LmfReader& lmf) {
+    if (!Qwen35::load_weights(lmf)) return false;
+    // -multimodal=false：不加载 visual.* 权重（视觉张量留在 lmf 里
+    // 不读，mmap 不常驻，省视觉参数内存）
+    if (!mm_enabled_) return true;
+
+    // ---- preprocessor 配置（asset preprocessor_config.json）-----------
+    // 轻量提取 image_mean / image_std 数组（不引 json 依赖：模型层
+    // 只需要这两个 3 元数组；缺失时保持 VisionCfg 默认 CLIP 值）。
+    std::string ppc;
+    if (lmf.read_asset("preprocessor_config.json", ppc)) {
+        auto grab3 = [&ppc](const char* key, float dst[3]) {
+            const std::string pat = std::string("\"") + key + "\"";
+            size_t p = ppc.find(pat);
+            if (p == std::string::npos) return false;
+            p = ppc.find('[', p);
+            if (p == std::string::npos) return false;
+            float  v[3] = {0, 0, 0};
+            char*  end  = nullptr;
+            for (int i = 0; i < 3; ++i) {
+                v[i] = std::strtof(ppc.c_str() + p + 1, &end);
+                if (end == ppc.c_str() + p + 1) return false;
+                p = (size_t)(end - ppc.c_str());
+                p = ppc.find(',', p);
+                if (p == std::string::npos && i < 2) return false;
+            }
+            dst[0] = v[0];
+            dst[1] = v[1];
+            dst[2] = v[2];
+            return true;
+        };
+        float m[3], s[3];
+        if (grab3("image_mean", m)) {
+            vcfg_.mean[0] = m[0];
+            vcfg_.mean[1] = m[1];
+            vcfg_.mean[2] = m[2];
+        }
+        if (grab3("image_std", s)) {
+            vcfg_.stdv[0] = s[0];
+            vcfg_.stdv[1] = s[1];
+            vcfg_.stdv[2] = s[2];
+        }
+    } else {
+        LHM_WARN("qwen35_vl: no preprocessor_config.json asset, use "
+                 "default CLIP mean/std (BLIND-PORT)");
+    }
+
+    // ---- video_preprocessor_config.json：视频帧像素预算 ---------------
+    // 视频帧的 min/max 像素预算独立于图像（Qwen3.5-4B 实测：
+    // shortest_edge=4096, longest_edge=25165824）。轻量提取 size 对象
+    // 中的 shortest_edge / longest_edge 整数值。
+    std::string vppc;
+    if (lmf.read_asset("video_preprocessor_config.json", vppc)) {
+        auto grab_int = [&vppc](const char* key) -> int64_t {
+            const std::string pat = std::string("\"") + key + "\"";
+            size_t p = vppc.find(pat);
+            if (p == std::string::npos) return 0;
+            p = vppc.find(':', p);
+            if (p == std::string::npos) return 0;
+            char* end = nullptr;
+            long long v = std::strtoll(vppc.c_str() + p + 1, &end, 10);
+            return (end == vppc.c_str() + p + 1) ? 0 : (int64_t)v;
+        };
+        int64_t se = grab_int("shortest_edge");
+        int64_t le = grab_int("longest_edge");
+        if (se > 0) vcfg_.v_min_pixels = (int)se;
+        if (le > 0) vcfg_.v_max_pixels = (int)le;
+        // clamp：视频帧 patch 网格同样不得超 pos_embed 表
+        const int pos_cap = vcfg_.max_pos * vcfg_.patch * vcfg_.patch;
+        if (vcfg_.v_max_pixels > pos_cap) vcfg_.v_max_pixels = pos_cap;
+        LHM_INFO("qwen35_vl: video preprocessor pixels [{}..{}]",
+                 vcfg_.v_min_pixels, vcfg_.v_max_pixels);
+    } else {
+        LHM_INFO("qwen35_vl: no video_preprocessor_config.json asset, "
+                 "video uses image pixel budget");
+    }
+
+    // 视觉权重（safetensors2lmf 已把 "model.visual.*" 重命名为
+    // "visual.*"；全部权重名/形状对齐 Qwen3.5-4B 实测 safetensors）。
+    // 逐块加载辅助：WMat + bias（vector）必须同时存在
+    auto grab = [&](const char* wname, WMat& w, const char* bname,
+                    std::vector<float>& b, int want_rows) -> bool {
+        w = find_wmat(lmf, wname);
+        if (w.rows == 0 || w.rows != want_rows) {
+            LHM_ERROR("qwen35_vl: missing/bad {}", wname);
+            return false;
+        }
+        if (!load_f32vec(lmf, bname, b) || (int)b.size() != want_rows) {
+            LHM_ERROR("qwen35_vl: missing/bad {}", bname);
+            return false;
+        }
+        return true;
+    };
+    patch_w_ = find_wmat(lmf, "visual.patch_embed.proj.weight");
+    if (patch_w_.rows != vcfg_.hidden) {
+        LHM_ERROR("qwen35_vl: missing/bad visual.patch_embed.proj.weight");
+        return false;
+    }
+    if (!load_f32vec(lmf, "visual.patch_embed.proj.bias", patch_b_) ||
+        (int)patch_b_.size() != vcfg_.hidden) {
+        LHM_ERROR("qwen35_vl: missing/bad visual.patch_embed.proj.bias");
+        return false;
+    }
+    // pos_embed：[num_position_embeddings, hidden] 加性位置表
+    if (!load_f32vec(lmf, "visual.pos_embed.weight", pos_embed_) ||
+        (int)pos_embed_.size() !=
+            vcfg_.max_pos * vcfg_.hidden) {
+        LHM_ERROR("qwen35_vl: missing/bad visual.pos_embed.weight");
+        return false;
+    }
+    for (int i = 0; i < vcfg_.depth; ++i) {
+        VBlock& b = vblocks_[(size_t)i];
+        const std::string p = "visual.blocks." + std::to_string(i) + ".";
+        if (!grab((p + "attn.qkv.weight").c_str(), b.qkv,
+                  (p + "attn.qkv.bias").c_str(), b.qkv_b,
+                  3 * vcfg_.hidden))
+            return false;
+        if (!grab((p + "attn.proj.weight").c_str(), b.proj,
+                  (p + "attn.proj.bias").c_str(), b.proj_b, vcfg_.hidden))
+            return false;
+        if (!grab((p + "mlp.linear_fc1.weight").c_str(), b.fc1,
+                  (p + "mlp.linear_fc1.bias").c_str(), b.fc1_b,
+                  vcfg_.inter))
+            return false;
+        if (!grab((p + "mlp.linear_fc2.weight").c_str(), b.fc2,
+                  (p + "mlp.linear_fc2.bias").c_str(), b.fc2_b,
+                  vcfg_.hidden))
+            return false;
+        if (!load_f32vec(lmf, p + "norm1.weight", b.norm1_w) ||
+            !load_f32vec(lmf, p + "norm1.bias", b.norm1_b) ||
+            !load_f32vec(lmf, p + "norm2.weight", b.norm2_w) ||
+            !load_f32vec(lmf, p + "norm2.bias", b.norm2_b) ||
+            (int)b.norm1_w.size() != vcfg_.hidden ||
+            (int)b.norm1_b.size() != vcfg_.hidden ||
+            (int)b.norm2_w.size() != vcfg_.hidden ||
+            (int)b.norm2_b.size() != vcfg_.hidden) {
+            LHM_ERROR("qwen35_vl: missing/bad {}norm*", p);
+            return false;
+        }
+    }
+    // merger：norm -> 4*hidden 拼接 -> linear_fc1 -> gelu_tanh ->
+    // linear_fc2 -> out_hidden（=文本 hidden）
+    if (!grab("visual.merger.linear_fc1.weight", m_fc1_,
+              "visual.merger.linear_fc1.bias", m_fc1_b_,
+              vcfg_.inter))
+        return false;
+    if (!grab("visual.merger.linear_fc2.weight", m_fc2_,
+              "visual.merger.linear_fc2.bias", m_fc2_b_,
+              vcfg_.out_hidden))
+        return false;
+    if (!load_f32vec(lmf, "visual.merger.norm.weight", m_norm_w_) ||
+        !load_f32vec(lmf, "visual.merger.norm.bias", m_norm_b_) ||
+        (int)m_norm_w_.size() != vcfg_.hidden ||
+        (int)m_norm_b_.size() != vcfg_.hidden) {
+        LHM_ERROR("qwen35_vl: missing/bad visual.merger.norm");
+        return false;
+    }
+    LHM_INFO("qwen35_vl: vision tower ready (hidden={} depth={} heads={} "
+             "patch={} temporal={} merge={} out_hidden={} max_pos={})",
+             vcfg_.hidden, vcfg_.depth, vcfg_.num_heads, vcfg_.patch,
+             vcfg_.temporal, vcfg_.merge, vcfg_.out_hidden, vcfg_.max_pos);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 多模态能力接口（L2 通用接口的 L3 实现）
+// ---------------------------------------------------------------------------
+int Qwen35VL::media_token_count(const media::ContentPart& part) const {
+    using K = media::ContentPart::Kind;
+    // 视觉塔未加载（-multimodal=false）：显式不支持，Engine 据此报错
+    if (!mm_enabled_) return -1;
+    // factor = patch*merge（Qwen-VL smart resize 对齐因子；smart_resize
+    // 保证输出为 factor 整数倍，token 数即 (H/f)*(W/f)）
+    const int f = vcfg_.patch * vcfg_.merge;
+    if (part.kind == K::Image) {
+        int w = part.image.w, h = part.image.h;
+        if (w <= 0 || h <= 0) return -1;
+        media::smart_resize(w, h, f, vcfg_.min_pixels, vcfg_.max_pixels);
+        return (h / f) * (w / f);
+    }
+    if (part.kind == K::Video) {
+        if (part.video.frames.empty()) return -1;
+        int w = part.video.frames[0].w, h = part.video.frames[0].h;
+        if (w <= 0 || h <= 0) return -1;
+        const int vmin = vcfg_.v_min_pixels > 0 ? vcfg_.v_min_pixels
+                                                : vcfg_.min_pixels;
+        const int vmax = vcfg_.v_max_pixels > 0 ? vcfg_.v_max_pixels
+                                                : vcfg_.max_pixels;
+        media::smart_resize(w, h, f, vmin, vmax);
+        const int n_slot =
+            ((int)part.video.frames.size() + vcfg_.temporal - 1) /
+            vcfg_.temporal;
+        return n_slot * (h / f) * (w / f);
+    }
+    return -1;   // audio：Qwen3.5-VL 盲写只覆盖视觉塔，显式不支持
+}
+
+std::string Qwen35VL::media_placeholder(
+    media::ContentPart::Kind kind) const {
+    // Qwen3.5 实测 tokenizer.json 的 special token
+    //（id：image_pad=248056 / video_pad=248057）
+    if (kind == media::ContentPart::Kind::Image) return "<|image_pad|>";
+    if (kind == media::ContentPart::Kind::Video) return "<|video_pad|>";
+    return {};
+}
+
+std::string Qwen35VL::media_span_prefix(
+    media::ContentPart::Kind kind) const {
+    if (kind == media::ContentPart::Kind::Image ||
+        kind == media::ContentPart::Kind::Video)
+        return "<|vision_start|>";   // id 248053
+    return {};
+}
+
+std::string Qwen35VL::media_span_suffix(
+    media::ContentPart::Kind kind) const {
+    if (kind == media::ContentPart::Kind::Image ||
+        kind == media::ContentPart::Kind::Video)
+        return "<|vision_end|>";     // id 248054
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// 编码管线：帧序列 -> (tokens, hidden)
+// ---------------------------------------------------------------------------
+// LayerNorm（带 bias，eps 1e-6）
+static void layer_norm(const float* x, const float* w, const float* b,
+                       int n, float* out) {
+    double mean = 0;
+    for (int i = 0; i < n; ++i) mean += x[i];
+    mean /= n;
+    double var = 0;
+    for (int i = 0; i < n; ++i) var += (x[i] - mean) * (x[i] - mean);
+    var /= n;
+    const float inv = 1.f / std::sqrt((float)var + 1e-6f);
+    for (int i = 0; i < n; ++i)
+        out[i] = ((x[i] - (float)mean) * inv) * w[i] + b[i];
+}
+
+// gelu_pytorch_tanh（vision_config.hidden_act 实测值）。
+// 唯一实现在 L0 duma::ref::gelu_tanh（与文本栈 GeGLU 共用同一份常数，
+// 避免视觉塔与文本栈的 tanh 近似常数漂移）；下面直接用 ref 的版本。
+
+bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
+                             std::vector<float>& out,
+                             int min_px, int max_px) {
+    if (frames.empty()) return false;
+    const int f    = vcfg_.patch * vcfg_.merge;
+    int       W    = frames[0].w, H = frames[0].h;
+    if (W <= 0 || H <= 0) return false;
+    media::smart_resize(W, H, f, min_px, max_px);
+
+    // ---- 帧预处理：resize + normalize + 补齐 temporal 倍数 --------------
+    std::vector<std::vector<float>> chw;   // 每帧 (3*W*H)
+    chw.reserve(frames.size() + vcfg_.temporal);
+    std::vector<uint8_t> resized;
+    for (const auto& img : frames) {
+        media::resize_bilinear(img.rgb.data(), img.w, img.h, W, H, resized);
+        std::vector<float> plane;
+        media::normalize_chw(resized.data(), W, H, vcfg_.mean, vcfg_.stdv,
+                             plane);
+        chw.push_back(std::move(plane));
+    }
+    while ((int)chw.size() % vcfg_.temporal != 0)
+        chw.push_back(chw.back());   // 复制尾帧补时间对
+
+    // ---- patchify：Conv3d(k=(temporal,patch,patch)) 等价展平 gemm ------
+    const int pt = vcfg_.patch;
+    const int ph = H / pt, pw = W / pt;
+    const int nt = (int)chw.size() / vcfg_.temporal;
+    const int n_patch = nt * ph * pw;
+    const int in_dim  = 3 * vcfg_.temporal * pt * pt;
+    // BLIND-PORT: 输入布局按 (C, T, H, W) 惯例展平
+    std::vector<float> X((size_t)n_patch * (size_t)in_dim);
+    for (int s = 0; s < nt; ++s) {
+        for (int py = 0; py < ph; ++py) {
+            for (int px = 0; px < pw; ++px) {
+                const size_t row =
+                    (size_t)((s * ph + py) * pw + px) * (size_t)in_dim;
+                for (int c = 0; c < 3; ++c) {
+                    for (int t = 0; t < vcfg_.temporal; ++t) {
+                        const float* src = chw[(size_t)(s * vcfg_.temporal + t)]
+                                .data() + (size_t)c * (size_t)(W * H);
+                        float* dst = X.data() + row +
+                                     (size_t)(c * vcfg_.temporal * pt * pt +
+                                              t * pt * pt);
+                        for (int dy = 0; dy < pt; ++dy) {
+                            const float* srow =
+                                src + (size_t)(py * pt + dy) * W +
+                                (size_t)(px * pt);
+                            std::memcpy(dst + (size_t)dy * pt, srow,
+                                        sizeof(float) * (size_t)pt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::vector<float> x((size_t)n_patch * (size_t)vcfg_.hidden);
+    wgemm(patch_w_, X.data(), n_patch, x.data());
+    parallel_for(n_patch, 64, [&](int64_t r0, int64_t r1) {
+        for (int64_t i = r0; i < r1; ++i) {
+            // Conv3d + bias，再加加性位置编码 pos_embed
+            //（patch 网格 row-major 索引；每个时间槽复用同一张表，
+            // 索引只取 (py*pw+px)）
+            const int g = (int)(i % (ph * pw));   // 槽内网格位置
+            const float* pe = pos_embed_.data() +
+                              (size_t)g * (size_t)vcfg_.hidden;
+            float* row = x.data() + (size_t)i * (size_t)vcfg_.hidden;
+            for (int j = 0; j < vcfg_.hidden; ++j)
+                row[j] += patch_b_[j] + pe[j];
+        }
+    });
+
+    // ---- 视觉塔 blocks（无 rope：位置信息全部在 pos_embed）-------------
+    const int  hidden = vcfg_.hidden;
+    const int  hd     = hidden / vcfg_.num_heads;
+    std::vector<float> normed((size_t)n_patch * (size_t)hidden);
+    std::vector<float> qkv((size_t)n_patch * (size_t)(3 * hidden));
+    std::vector<float> att((size_t)n_patch * (size_t)hidden);
+    std::vector<float> proj((size_t)n_patch * (size_t)hidden);
+    std::vector<float> f1((size_t)n_patch * (size_t)vcfg_.inter);
+    std::vector<float> f2((size_t)n_patch * (size_t)hidden);
+    // softmax 打分缓冲（每 head 一份，避免线程竞争）
+    std::vector<float> scores((size_t)n_patch * (size_t)vcfg_.num_heads);
+
+    for (int bi = 0; bi < vcfg_.depth; ++bi) {
+        const VBlock& b = vblocks_[(size_t)bi];
+        // norm1（LayerNorm，逐 patch）
+        parallel_for(n_patch, 64, [&](int64_t r0, int64_t r1) {
+            for (int64_t i = r0; i < r1; ++i)
+                layer_norm(x.data() + (size_t)i * hidden, b.norm1_w.data(),
+                           b.norm1_b.data(), hidden,
+                           normed.data() + (size_t)i * hidden);
+        });
+        // qkv 投影（批量 gemm：所有 patch 一次）+ bias
+        wgemm(b.qkv, normed.data(), n_patch, qkv.data());
+        parallel_for(n_patch, 256, [&](int64_t r0, int64_t r1) {
+            for (int64_t i = r0; i < r1; ++i) {
+                float* row = qkv.data() +
+                             (size_t)i * (size_t)(3 * hidden);
+                for (int j = 0; j < 3 * hidden; ++j) row[j] += b.qkv_b[j];
+            }
+        });
+        // 全注意力（scale = 1/sqrt(hd)；位置信息在 pos_embed，无 rope）
+        const float scale = 1.f / std::sqrt((float)hd);
+        parallel_for(vcfg_.num_heads, 1, [&](int64_t h0, int64_t h1) {
+            for (int64_t hh = h0; hh < h1; ++hh) {
+                float* sc = scores.data() + (size_t)hh * (size_t)n_patch;
+                for (int64_t i = 0; i < n_patch; ++i) {
+                    const float* q = qkv.data() +
+                                     (size_t)i * (size_t)(3 * hidden) +
+                                     (size_t)(hh * hd);
+                    for (int64_t j = 0; j < n_patch; ++j) {
+                        const float* k = qkv.data() +
+                                         (size_t)j * (size_t)(3 * hidden) +
+                                         (size_t)(hidden + hh * hd);
+                        sc[(size_t)j] = dot_f32(q, k, hd) * scale;
+                    }
+                    // softmax 走 L0 唯一实现；累加仍用 double（视觉塔
+                    // patch 数大，历史上就是 double 求和，保持零漂移）
+                    duma::ref::softmax_row<double>(sc, n_patch, sc);
+                    float* o = att.data() + (size_t)i * (size_t)hidden +
+                               (size_t)(hh * hd);
+                    for (int d = 0; d < hd; ++d) o[d] = 0;
+                    for (int64_t j = 0; j < n_patch; ++j) {
+                        const float  w  = sc[(size_t)j];
+                        const float* v  = qkv.data() +
+                                          (size_t)j * (size_t)(3 * hidden) +
+                                          (size_t)(2 * hidden + hh * hd);
+                        for (int d = 0; d < hd; ++d) o[d] += w * v[d];
+                    }
+                }
+            }
+        });
+        // proj + bias + 残差
+        wgemm(b.proj, att.data(), n_patch, proj.data());
+        parallel_for(n_patch, 64, [&](int64_t r0, int64_t r1) {
+            for (int64_t i = r0; i < r1; ++i) {
+                float* row = proj.data() + (size_t)i * (size_t)hidden;
+                for (int j = 0; j < hidden; ++j) row[j] += b.proj_b[j];
+            }
+        });
+        parallel_for(n_patch * (int64_t)hidden, 4096,
+                     [&](int64_t r0, int64_t r1) {
+                         for (int64_t r = r0; r < r1; ++r) x[(size_t)r] +=
+                             proj[(size_t)r];
+                     });
+        // norm2 + MLP（fc1 -> gelu_tanh -> fc2，均带 bias）+ 残差
+        parallel_for(n_patch, 64, [&](int64_t r0, int64_t r1) {
+            for (int64_t i = r0; i < r1; ++i)
+                layer_norm(x.data() + (size_t)i * hidden, b.norm2_w.data(),
+                           b.norm2_b.data(), hidden,
+                           normed.data() + (size_t)i * hidden);
+        });
+        wgemm(b.fc1, normed.data(), n_patch, f1.data());
+        parallel_for(n_patch, 256, [&](int64_t r0, int64_t r1) {
+            for (int64_t i = r0; i < r1; ++i) {
+                float* row = f1.data() + (size_t)i * (size_t)vcfg_.inter;
+                for (int j = 0; j < vcfg_.inter; ++j)
+                    row[j] = duma::ref::gelu_tanh(row[j] + b.fc1_b[j]);
+            }
+        });
+        wgemm(b.fc2, f1.data(), n_patch, f2.data());
+        parallel_for(n_patch, 64, [&](int64_t r0, int64_t r1) {
+            for (int64_t i = r0; i < r1; ++i) {
+                float* row = f2.data() + (size_t)i * (size_t)hidden;
+                for (int j = 0; j < hidden; ++j) row[j] += b.fc2_b[j];
+            }
+        });
+    }
+
+    // ---- merger：norm -> mg*mg 空间拼接 -> linear_fc1(+bias) -> gelu_tanh
+    //      -> linear_fc2(+bias) -> (tokens, out_hidden=文本 hidden) -------
+    const int mg  = vcfg_.merge;
+    const int oph = ph / mg, opw = pw / mg;
+    const int n_tok = nt * oph * opw;
+    const int oh  = vcfg_.out_hidden;
+    out.assign((size_t)n_tok * (size_t)oh, 0.f);
+    std::vector<float> merged((size_t)mg * mg * (size_t)hidden);
+    std::vector<float> lnout((size_t)hidden);
+    std::vector<float> h1((size_t)vcfg_.inter);
+    for (int s = 0; s < nt; ++s) {
+        for (int oy = 0; oy < oph; ++oy) {
+            for (int ox = 0; ox < opw; ++ox) {
+                float* dst = out.data() +
+                             (size_t)((s * oph + oy) * opw + ox) * oh;
+                // 每轮清零：不读未初始化内存（防御，mg=2 时全覆盖）
+                std::fill(merged.begin(), merged.end(), 0.f);
+                // mg*mg patch 拼接（行主序 (dy,dx)），逐 patch norm
+                for (int dy = 0; dy < mg; ++dy) {
+                    for (int dx = 0; dx < mg; ++dx) {
+                        const int pi = (s * ph + oy * mg + dy) * pw +
+                                       ox * mg + dx;
+                        layer_norm(x.data() + (size_t)pi * hidden,
+                                   m_norm_w_.data(), m_norm_b_.data(),
+                                   hidden, lnout.data());
+                        std::memcpy(merged.data() +
+                                        (size_t)((dy * mg + dx) * hidden),
+                                    lnout.data(), sizeof(float) * hidden);
+                    }
+                }
+                // linear_fc1 (inter, mg*mg*hidden) -> gelu_tanh
+                wgemv(m_fc1_, merged.data(), h1.data());
+                for (int j = 0; j < vcfg_.inter; ++j)
+                    h1[(size_t)j] =
+                        duma::ref::gelu_tanh(h1[(size_t)j] + m_fc1_b_[(size_t)j]);
+                // linear_fc2 (out_hidden, inter) -> 文本 hidden
+                wgemv(m_fc2_, h1.data(), dst);
+                for (int j = 0; j < oh; ++j)
+                    dst[(size_t)j] += m_fc2_b_[(size_t)j];
+            }
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 媒体 -> hidden embedding（Engine::chat(parts) 调用；vec[i] 与 parts[i]
+// 一一对应，token 数 = media_token_count(parts[i])）
+// ---------------------------------------------------------------------------
+bool Qwen35VL::encode_media(const std::vector<media::ContentPart>& parts,
+                            std::vector<std::vector<float>>& out) {
+    // 视觉塔未加载（-multimodal=false）：无编码路径（正常调用链
+    // 不会走到这里——media_token_count 已返回 -1，防御性兜底）
+    if (!mm_enabled_) return false;
+    out.assign(parts.size(), {});
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto& p = parts[i];
+        if (p.kind == media::ContentPart::Kind::Image) {
+            if (!encode_frames({p.image}, out[i],
+                               vcfg_.min_pixels, vcfg_.max_pixels))
+                return false;
+            continue;
+        }
+        if (p.kind == media::ContentPart::Kind::Video) {
+            const int vmin = vcfg_.v_min_pixels > 0 ? vcfg_.v_min_pixels
+                                                    : vcfg_.min_pixels;
+            const int vmax = vcfg_.v_max_pixels > 0 ? vcfg_.v_max_pixels
+                                                    : vcfg_.max_pixels;
+            if (!encode_frames(p.video.frames, out[i], vmin, vmax))
+                return false;
+            continue;
+        }
+        // audio 等：media_token_count 已在 Engine 层显式拒绝，这里
+        // 防御性报错（不静默产出空向量）
+        LHM_ERROR("qwen35_vl: encode_media: unsupported media kind");
+        return false;
+    }
+    // 形状校验：encode 输出 token 数必须与 media_token_count 一致
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const int want = media_token_count(parts[i]);
+        if ((int)out[i].size() != want * cfg_.hidden_size) {
+            LHM_ERROR("qwen35_vl: encode_media: part {} 输出 {} floats，"
+                      "期望 {} tokens x hidden {}",
+                      i, out[i].size(), want, cfg_.hidden_size);
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace lhm
