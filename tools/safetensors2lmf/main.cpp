@@ -191,8 +191,119 @@ int main(int argc, char** argv) {
     if (shard_paths.empty())
         die("no safetensors files found in " + model_dir);
 
-    // 张量不做全局索引：分片逐个打开、逐个张量流式转换，避免一次性
-    // 持有全部张量数据（大模型/多分片时内存不足）。重名在流式过程中检测。
+    // --- 分片 header 预扫（header 小，常驻内存可忽略）-------------------
+    // Qwen4 需要跨张量/跨分片的信息，流式过程中拿不到：
+    //   - FP8 权重的 per-tensor weight_scale / blockwise
+    //     weight_scale_inv（sibling 张量，转换时乘入，不单独落盘）；
+    //   - PLE 嵌入分片（ple_embedding.ngram_embedding.shard_*_of_*，
+    //     沿 dim 0 拼接为单表）。
+    // 权重数据本身仍然逐分片逐张量流式转换，内存占用不变。
+    struct Meta {
+        size_t      shard_idx = 0;
+        uint64_t    data_base = 0;
+        uint64_t    offset    = 0;
+        std::string dtype;
+        std::vector<int64_t> shape;
+    };
+    std::map<std::string, Meta> tindex;
+    {
+        for (size_t i = 0; i < shard_paths.size(); ++i) {
+            Shard s;
+            s.path = shard_paths[i];
+            open_shard(s);
+            for (auto it = s.header.begin(); it != s.header.end(); ++it) {
+                const std::string& nm = it.key();
+                if (nm == "__metadata__") continue;
+                Meta m;
+                m.shard_idx = i;
+                m.data_base = s.data_base;
+                m.dtype     = it.value().at("dtype").get<std::string>();
+                for (auto& d : it.value().at("shape"))
+                    m.shape.push_back(d.get<int64_t>());
+                m.offset =
+                    it.value().at("data_offsets")[0].get<uint64_t>();
+                if (!tindex.emplace(nm, m).second)
+                    die("duplicate tensor name across shards: " + nm);
+            }
+            s.file.close();
+        }
+    }
+
+    // 读小张量为 f32 向量（scale 等常量，独立 ifstream 不打断流式读）
+    const auto read_meta_f32 = [&](const Meta& m,
+                                   std::vector<float>& out) -> bool {
+        std::ifstream f(shard_paths[m.shard_idx], std::ios::binary);
+        if (!f) return false;
+        f.seekg((std::streamoff)(m.data_base + m.offset));
+        uint64_t elems = 1;
+        for (auto d : m.shape) elems *= (uint64_t)d;
+        if (elems == 0) return false;
+        const DtypeMap sdm = map_dtype(m.dtype);
+        std::vector<char> raw((size_t)(elems * sdm.esize));
+        f.read(raw.data(), (std::streamsize)raw.size());
+        if (!f) return false;
+        out.assign((size_t)elems, 0.f);
+        for (uint64_t i = 0; i < elems; ++i) {
+            switch (sdm.kind) {
+            case SrcKind::F32:
+                std::memcpy(&out[(size_t)i], &raw[(size_t)(i * 4)], 4);
+                break;
+            case SrcKind::F16:
+                out[(size_t)i] = lhm::f16_bits_to_f32(
+                    (uint16_t)(uint8_t)raw[(size_t)(i * 2)] |
+                    (uint16_t)((uint16_t)(uint8_t)raw[(size_t)(i * 2 + 1)]
+                               << 8));
+                break;
+            case SrcKind::BF16: {
+                // bf16 = f32 高 16 位（little-endian：低字节在前）
+                const uint32_t u =
+                    (uint32_t)(uint8_t)raw[(size_t)(i * 2)] |
+                    ((uint32_t)(uint8_t)raw[(size_t)(i * 2 + 1)] << 8);
+                const uint32_t x = u << 16;
+                std::memcpy(&out[(size_t)i], &x, 4);
+                break;
+            }
+            case SrcKind::FP8_E4M3:
+                out[(size_t)i] =
+                    fp8_e4m3_to_f32((uint8_t)raw[(size_t)i]);
+                break;
+            case SrcKind::FP8_E5M2:
+                out[(size_t)i] =
+                    fp8_e5m2_to_f32((uint8_t)raw[(size_t)i]);
+                break;
+            default:
+                return false;   // 整数类 scale 不支持（也不应出现）
+            }
+        }
+        return true;
+    };
+
+    const auto ends_with = [](const std::string& s, const std::string& suf) {
+        return s.size() >= suf.size() &&
+               s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    // FP8 scale sibling（HF 命名随版本漂移，多候选）
+    const auto is_scale_name = [&](const std::string& n) {
+        return ends_with(n, "weight_scale") ||
+               ends_with(n, "weight_scale_inv");
+    };
+
+    // PLE 嵌入分片合并计划（按 shard 序号排序）
+    std::vector<std::string> ple_shards;
+    {
+        std::map<int, std::string> by_idx;
+        static const std::string pfx =
+            "ple_embedding.ngram_embedding.shard_";
+        for (const auto& [nm, m] : tindex) {
+            if (nm.rfind(pfx, 0) != 0) continue;
+            const std::string rest = nm.substr(pfx.size());
+            const size_t       of  = rest.find("_of_");
+            if (of == std::string::npos || of == 0)
+                die("bad PLE shard tensor name: " + nm);
+            by_idx[std::atoi(rest.c_str())] = nm;
+        }
+        for (const auto& [i, nm] : by_idx) ple_shards.push_back(nm);
+    }
 
     // --- write lmf ---------------------------------------------------------
     lhm::LmfWriter w;
@@ -220,8 +331,12 @@ int main(int argc, char** argv) {
         std::string arch = "lhm";
         if (config.contains("architectures") && !config["architectures"].empty()) {
             std::string a = config["architectures"][0].get<std::string>();
-            if (a.find("Qwen3.5") != std::string::npos ||
-                a.find("Qwen3_5") != std::string::npos) {
+            if (a.find("Qwen4") != std::string::npos) {
+                // Qwen4ExpForConditionalGeneration / Qwen4ForCausalLM /
+                // Qwen4MoeFor*（Qwen3.8-Flash-Next，llama.cpp "qwen4exp"）
+                arch = "qwen4";
+            } else if (a.find("Qwen3.5") != std::string::npos ||
+                       a.find("Qwen3_5") != std::string::npos) {
                 arch = "qwen3.5";
             } else if (a.find("Gemma4") != std::string::npos) {
                 // Gemma4ForConditionalGeneration / Gemma4ForCausalLM
@@ -235,15 +350,33 @@ int main(int argc, char** argv) {
 
         // --- 内嵌资产：tokenizer.json / tokenizer_config.json ---------
         // 单文件自包含：本地部署不再需要散落的 tokenizer.json。
-        std::vector<std::pair<std::string, std::string>> embed_files = {
-            {"tokenizer.json",         model_dir + "/tokenizer.json"},
-            {"tokenizer_config.json",  model_dir + "/tokenizer_config.json"},
+        // Qwen4 FP8 checkpoint 的 tokenizer 在 tokenizer-compat/ 子目录
+        //（按 llama.cpp conversion/qwen4exp.py 的 fallback 顺序）。
+        const auto first_exists = [&](const std::vector<std::string>& paths,
+                                      std::string& out) {
+            namespace fs = std::filesystem;
+            for (const auto& p : paths) {
+                std::error_code ec;
+                if (fs::exists(p, ec) && !ec) {
+                    out = p;
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::vector<std::pair<std::string, std::vector<std::string>>>
+            embed_files = {
+                {"tokenizer.json",
+                 {model_dir + "/tokenizer.json",
+                  model_dir + "/tokenizer-compat/tokenizer.json"}},
+                {"tokenizer_config.json",
+                 {model_dir + "/tokenizer_config.json",
+                  model_dir + "/tokenizer-compat/tokenizer_config.json"}},
         };
         std::vector<std::string> components = {"text"};
-        for (auto& [key, path] : embed_files) {
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            if (!fs::exists(path, ec) || ec) continue;
+        for (auto& [key, paths] : embed_files) {
+            std::string path;
+            if (!first_exists(paths, path)) continue;
             const std::string content = read_file(path);
             w.add_asset(key, content.data(), content.size());
         }
@@ -303,6 +436,13 @@ int main(int argc, char** argv) {
         }
         for (auto it = flat.begin(); it != flat.end(); ++it) {
             const std::string& k = it.key();
+            // eos_token_id 列表（Qwen 风格 [151645, 151643]）：取首个
+            // 作为标量落盘（模型 PLE 哈希截断用）
+            if (it->is_array() && k == "eos_token_id" && !it->empty() &&
+                (*it)[0].is_number_integer()) {
+                add_int("model." + k, (*it)[0].get<int64_t>());
+                continue;
+            }
             if (it->is_boolean()) {
                 // bool 写成 INT 0/1：parse_config 走 get_int（如
                 // tie_word_embeddings 必须落盘，否则默认 false 导致
@@ -421,6 +561,13 @@ int main(int argc, char** argv) {
                 if (name.rfind(vis_prefix, 0) == 0)
                     name = "visual." + name.substr(vis_prefix.size());
 
+                // Qwen4：FP8 scale 张量不单独落盘（转换时乘入权重）
+                if (is_scale_name(name)) continue;
+                // PLE 分片：主循环后统一合并落盘
+                if (name.rfind("ple_embedding.ngram_embedding.shard_",
+                               0) == 0)
+                    continue;
+
                 const DtypeMap dm = map_dtype(e.dtype);
                 uint64_t elems = 1;
                 for (auto d : e.shape) elems *= (uint64_t)d;
@@ -428,6 +575,49 @@ int main(int argc, char** argv) {
                     die("bad tensor size for " + name + ": " +
                         std::to_string(e.nbytes) + " vs " +
                         std::to_string(elems * dm.esize));
+
+                // ---- Qwen4 FP8 scale（per-tensor / blockwise 128×128）----
+                // weight_scale（标量，乘全张量）或 weight_scale_inv
+                //（(rows/128, cols/128) 逐块）。sibling 命名多候选。
+                float              wscale     = 1.f;
+                std::vector<float> scale_inv;   // blockwise（行主序）
+                int64_t            si_stride  = 0;   // scale_inv 列数
+                int64_t            t_cols     =
+                    e.shape.empty() ? (int64_t)elems : e.shape.back();
+                if (dm.kind == SrcKind::FP8_E4M3 ||
+                    dm.kind == SrcKind::FP8_E5M2) {
+                    const Meta* sm = nullptr;
+                    for (const std::string& cand :
+                         {e.name + "_scale_inv", e.name + "_scale",
+                          e.name + ".weight_scale_inv",
+                          e.name + ".weight_scale"}) {
+                        const auto it2 = tindex.find(cand);
+                        if (it2 != tindex.end()) {
+                            sm = &it2->second;
+                            break;
+                        }
+                    }
+                    if (sm == nullptr) {
+                        LHM_WARN("FP8 张量 {} 无 scale sibling，按 scale=1 转换",
+                                 name);
+                    } else {
+                        std::vector<float> sv;
+                        if (!read_meta_f32(*sm, sv))
+                            die("无法读取 scale 张量: " + e.name);
+                        uint64_t sel = 1;
+                        for (auto d : sm->shape) sel *= (uint64_t)d;
+                        if (sel == 1) {
+                            wscale = sv[0];
+                        } else if (sel > 1 && sm->shape.size() == 2) {
+                            scale_inv = std::move(sv);
+                            si_stride = sm->shape[1];
+                            LHM_INFO("{}: blockwise scale_inv {}x{}",
+                                     name, sm->shape[0], sm->shape[1]);
+                        } else {
+                            die("不支持的 scale 形状: " + e.name);
+                        }
+                    }
+                }
 
                 // ---- 输出格式（整张量固定）----
                 // 浮点类源（F32/BF16/FP8）归一化到 f32 视图，再按 -dtype
@@ -486,13 +676,31 @@ int main(int argc, char** argv) {
                         data_bytes = n * 4;
                     } else if (dm.kind == SrcKind::FP8_E4M3 ||
                                dm.kind == SrcKind::FP8_E5M2) {
-                        // fp8 解码为 f32（lmf 无原生 fp8 dtype）
+                        // fp8 解码为 f32（lmf 无原生 fp8 dtype），
+                        // 乘入 Qwen4 scale（标量或 128×128 blockwise）
                         const uint8_t* src = (const uint8_t*)buf.data();
                         const bool     e4 = dm.kind == SrcKind::FP8_E4M3;
-                        for (uint64_t i = 0; i < n; ++i)
-                            f32buf[(size_t)i] =
-                                e4 ? fp8_e4m3_to_f32(src[i])
-                                   : fp8_e5m2_to_f32(src[i]);
+                        for (uint64_t i = 0; i < n; ++i) {
+                            float v = e4 ? fp8_e4m3_to_f32(src[i])
+                                         : fp8_e5m2_to_f32(src[i]);
+                            if (!scale_inv.empty()) {
+                                const uint64_t gidx = off + i;
+                                const int64_t  r =
+                                    t_cols > 0
+                                        ? (int64_t)(gidx / (uint64_t)t_cols)
+                                        : 0;
+                                const int64_t cc =
+                                    t_cols > 0
+                                        ? (int64_t)(gidx % (uint64_t)t_cols)
+                                        : (int64_t)gidx;
+                                v *= scale_inv[(size_t)(r / 128) *
+                                               (size_t)si_stride +
+                                               (size_t)(cc / 128)];
+                            } else {
+                                v *= wscale;
+                            }
+                            f32buf[(size_t)i] = v;
+                        }
                         data_ptr = f32buf.data();
                         data_bytes = n * 4;
                     }
@@ -510,6 +718,107 @@ int main(int argc, char** argv) {
                 ++n_tensors;
             }
             s.file.close();
+        }
+
+        // ---- Qwen4 PLE：n-gram 哈希嵌入分片合并为单表 -----------------
+        // ple_embedding.ngram_embedding.shard_XXXXX_of_YYYYY 沿 dim 0
+        //（行）拼接；可选 weight_scale（标量）乘入。逐行流式，内存占用
+        // 与行宽成正比。
+        if (!ple_shards.empty()) {
+            int64_t rows = 0, cols = -1;
+            for (const auto& nm : ple_shards) {
+                const Meta& m = tindex.at(nm);
+                if (m.shape.size() != 2)
+                    die("PLE 分片非 2D: " + nm);
+                if (cols < 0) cols = m.shape[1];
+                if (m.shape[1] != cols)
+                    die("PLE 分片列宽不一致: " + nm);
+                rows += m.shape[0];
+            }
+            float ple_scale = 1.f;
+            {
+                const auto it2 =
+                    tindex.find("ple_embedding.ngram_embedding.weight_scale");
+                std::vector<float> sv;
+                if (it2 != tindex.end() && read_meta_f32(it2->second, sv) &&
+                    sv.size() == 1)
+                    ple_scale = sv[0];
+            }
+            const uint64_t total = (uint64_t)rows * (uint64_t)cols;
+            std::vector<int64_t> mshape = {rows, cols};
+            w.begin_tensor("ple_embedding.ngram_embedding.weight", mshape,
+                           to_f16 ? 1u : 0u,
+                           (to_f16 ? 2u : 4u) * total);
+            std::vector<char>  rbuf;
+            std::vector<float> frow;
+            std::vector<uint16_t> hrow;
+            for (const auto& nm : ple_shards) {
+                const Meta&      m = tindex.at(nm);
+                const DtypeMap   pdm = map_dtype(m.dtype);
+                std::ifstream    f(shard_paths[m.shard_idx],
+                                std::ios::binary);
+                if (!f) die("cannot open PLE shard " + nm);
+                f.seekg((std::streamoff)(m.data_base + m.offset));
+                rbuf.resize((size_t)((uint64_t)cols * pdm.esize));
+                frow.resize((size_t)cols);
+                if (to_f16) hrow.resize((size_t)cols);
+                for (int64_t r = 0; r < m.shape[0]; ++r) {
+                    f.read(rbuf.data(), (std::streamsize)rbuf.size());
+                    if (!f) die("short read on PLE shard " + nm);
+                    for (int64_t j = 0; j < cols; ++j) {
+                        float v = 0.f;
+                        switch (pdm.kind) {
+                        case SrcKind::F32:
+                            std::memcpy(&v, &rbuf[(size_t)(j * 4)], 4);
+                            break;
+                        case SrcKind::F16: {
+                            const uint16_t u =
+                                (uint16_t)(uint8_t)rbuf[(size_t)(j * 2)] |
+                                (uint16_t)((uint16_t)(uint8_t)
+                                               rbuf[(size_t)(j * 2 + 1)]
+                                           << 8);
+                            v = lhm::f16_bits_to_f32(u);
+                            break;
+                        }
+                        case SrcKind::BF16: {
+                            const uint32_t u =
+                                (uint32_t)(uint8_t)rbuf[(size_t)(j * 2)] |
+                                ((uint32_t)(uint8_t)
+                                     rbuf[(size_t)(j * 2 + 1)]
+                                 << 8);
+                            const uint32_t x = u << 16;
+                            std::memcpy(&v, &x, 4);
+                            break;
+                        }
+                        case SrcKind::FP8_E4M3:
+                            v = fp8_e4m3_to_f32(
+                                (uint8_t)rbuf[(size_t)j]);
+                            break;
+                        case SrcKind::FP8_E5M2:
+                            v = fp8_e5m2_to_f32(
+                                (uint8_t)rbuf[(size_t)j]);
+                            break;
+                        default:
+                            die("PLE 分片 dtype 不支持: " + nm);
+                        }
+                        frow[(size_t)j] = v * ple_scale;
+                    }
+                    if (to_f16) {
+                        for (int64_t j = 0; j < cols; ++j)
+                            hrow[(size_t)j] =
+                                lhm::f32_to_f16_bits(frow[(size_t)j]);
+                        w.add_tensor_chunk(hrow.data(),
+                                           (size_t)cols * 2);
+                    } else {
+                        w.add_tensor_chunk(frow.data(),
+                                           (size_t)cols * 4);
+                    }
+                }
+            }
+            ++n_tensors;
+            LHM_INFO("ple_embedding.ngram_embedding: {} 分片合并为 {}x{}"
+                     "（scale={}）",
+                     ple_shards.size(), rows, cols, ple_scale);
         }
         w.close();
     } catch (const std::exception& e) {

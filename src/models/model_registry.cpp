@@ -7,6 +7,7 @@
 #include "models/model.h"
 #include "src/models/gemma/gemma4.h"
 #include "src/models/qwen/qwen35.h"
+#include "src/models/qwen/qwen4.h"
 
 namespace lhm {
 
@@ -73,6 +74,21 @@ struct RegisterGemma4 {
     }
 };
 static RegisterGemma4 g_register_gemma4;
+} // namespace
+
+// register qwen4 on first use（llama.cpp arch "qwen4exp"）
+namespace {
+struct RegisterQwen4 {
+    RegisterQwen4() {
+        auto make = [] {
+            return std::unique_ptr<Model>(new Qwen4());
+        };
+        auto& r = ModelRegistry::instance();
+        r.add("qwen4", make);
+        r.add("qwen4exp", make);
+    }
+};
+static RegisterQwen4 g_register_qwen4;
 } // namespace
 
 } // namespace lhm

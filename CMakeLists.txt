@@ -140,6 +140,8 @@ add_library(lhm_models OBJECT
     src/models/ops/ops.cpp
     src/models/gemma/gemma4.cpp
     src/models/qwen/qwen35.cpp
+    src/models/qwen/qwen4.cpp
+
     # 注册式 kernel 实现。放在 lhm_models OBJECT 库中，
     # 保证所有链接 lhm_models 的最终目标都带上静态注册器符号。
     src/kernels/kernels_host.cpp

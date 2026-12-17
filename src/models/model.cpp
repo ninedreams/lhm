@@ -18,6 +18,8 @@ ModelConfig Model::parse_config(const LmfReader& lmf) const {
     if (lmf.get_int("model.vocab_size", v))    c.vocab_size = (int)v;
     if (lmf.get_int("model.max_position_embeddings", v))
         c.max_ctx = (int)v;
+    if (lmf.get_int("model.eos_token_id", v))
+        c.eos_token_id_hint = (int)v;
     if (lmf.get_float("model.rope_theta", d))  c.rope_theta = d;
     if (lmf.get_float("model.rms_norm_eps", d)) c.rms_eps = d;
     if (lmf.get_int("model.tie_word_embeddings", v))

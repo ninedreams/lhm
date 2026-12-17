@@ -28,6 +28,7 @@ struct ModelConfig {
     double rot_factor     = 1.0; // partial RoPE: rotate head_dim*factor dims
     int vocab_size        = 0;
     int max_ctx           = 4096;
+    int eos_token_id_hint = -1;   // config.json eos_token_id（PLE 哈希截断用）
     double rope_theta     = 10000.0;
     double rms_eps        = 1e-6;
     bool tie_embeddings   = false;
@@ -69,6 +70,25 @@ struct ModelConfig {
     //   final_logit_softcapping 作用在输出 logits 上
     double attn_logit_softcapping  = 0.0;
     double final_logit_softcapping = 0.0;
+
+    // ---- Qwen4（Qwen3.8-Flash-Next / llama.cpp "qwen4exp"）-------------
+    // 超连接（hyper-connections）：hc_mult 个并行残差流取代层 norm 与
+    // final norm；每模块低秩 down/up 投影 + 块输出 scatter 权重。
+    int hc_mult     = 0;   // 并行残差流数（dsv4_hc_mult，须 > 1）
+    int hc_low_rank = 0;   // 低秩维度（hc_low_rank）
+    // QSA 稀疏注意力（full-attn 层的 lightning indexer top-k 选块）：
+    int indexer_n_heads  = 0;  // indexer 头数（0 = 无 QSA，走稠密注意力）
+    int indexer_head_dim = 0;  // indexer head dim
+    int indexer_top_k    = 0;  // 每层保留的 KV cell 预算
+    // MoE（0 = dense SwiGLU）：
+    int n_experts            = 0;
+    int n_experts_per_tok    = 0;  // 每 token 激活专家数
+    int moe_intermediate_size     = 0;
+    int shared_expert_intermediate_size = 0;
+    // PLE（per-layer n-gram 哈希嵌入，层索引由权重存在性决定）：
+    int ple_ngram_size        = 0;  // 0 = 无 PLE
+    int ple_heads_per_ngram   = 0;
+    int ple_conv_kernel       = 0;
 
     // ---- CPU 预算 --------------------------------------------------------
     // 预留给系统/本地进程的 CPU 数（cpu/metal 后端均适用）。模型计算只能
