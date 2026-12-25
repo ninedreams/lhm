@@ -17,8 +17,10 @@ target_include_directories(lhm-bench-cuda PRIVATE
     ${PROJECT_SOURCE_DIR}/duma/include)
 target_link_libraries(lhm-bench-cuda PRIVATE duma ${LHM_CUDA_LINK})
 
-# Metal 量化 gemv 微基准（内核迭代回路）
-add_executable(lhm-bench-metal-gemv bench_metal_gemv.cpp)
-target_include_directories(lhm-bench-metal-gemv PRIVATE
-    ${PROJECT_SOURCE_DIR}/duma/include)
-target_link_libraries(lhm-bench-metal-gemv PRIVATE duma ${LHM_CUDA_LINK})
+# Metal 量化 gemv 微基准（内核迭代回路）：仅 Metal 后端构建时编译
+if(LHM_BUILD_METAL)
+    add_executable(lhm-bench-metal-gemv bench_metal_gemv.cpp)
+    target_include_directories(lhm-bench-metal-gemv PRIVATE
+        ${PROJECT_SOURCE_DIR}/duma/include)
+    target_link_libraries(lhm-bench-metal-gemv PRIVATE duma ${LHM_CUDA_LINK})
+endif()

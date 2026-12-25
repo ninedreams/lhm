@@ -5,6 +5,48 @@
     "model_headroom_pct": 20
   },
   "ops": {
+    "cpu_arm64": {
+      "matmul_512_gflops": {
+        "direction": "at_least",
+        "limit": 4.2
+      },
+      "gemv_4096x2560_mflops": {
+        "direction": "at_least",
+        "limit": 1690.0
+      },
+      "matmul_512_mflops": {
+        "direction": "at_least",
+        "limit": 4200.0
+      },
+      "rmsnorm_4096x2560_melem_s": {
+        "direction": "at_least",
+        "limit": 497.0
+      },
+      "transpose_2d_1024_mb_s": {
+        "direction": "at_least",
+        "limit": 9940.0
+      },
+      "silu_1m_ms": {
+        "direction": "at_most",
+        "limit": 3.3
+      },
+      "softmax_1m_ms": {
+        "direction": "at_most",
+        "limit": 5.9
+      },
+      "add_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.8
+      },
+      "copy_f32_f16_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.4
+      },
+      "buffer_pool_256kb_ms": {
+        "direction": "at_most",
+        "limit": 0.9
+      }
+    },
     "cpu": {
       "matmul_512_gflops": {
         "direction": "at_least",

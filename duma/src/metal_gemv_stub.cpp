@@ -48,7 +48,7 @@ bool rmsnorm(const float*, const float*, float*, uint32_t, uint32_t, float,
 bool residual_add(float*, const float*, uint32_t) { return false; }
 bool swiglu(float*, uint32_t) { return false; }
 bool scale(float*, uint32_t, float) { return false; }
-bool geglu(const float*, const float*, const float*, uint32_t, uint32_t) {
+bool geglu(float*, const float*, const float*, uint32_t, uint32_t) {
     return false;
 }
 
