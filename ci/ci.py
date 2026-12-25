@@ -23,6 +23,7 @@ ci/baselines.json；结果写入 ci/out/report.json|report.md 与 $GITHUB_STEP_S
 import argparse
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -55,8 +56,9 @@ STAT_RE = re.compile(
 # ---------------------------------------------------------------------------
 
 class Report:
-    def __init__(self, profile):
+    def __init__(self, profile, arch=None):
         self.profile = profile
+        self.arch = arch or host_arch()
         self.items = []
 
     def add(self, group, name, status, detail="", metrics=None):
@@ -71,13 +73,15 @@ class Report:
         counts = {s: sum(1 for i in self.items if i["status"] == s)
                   for s in (PASS, FAIL, SKIP, WARN)}
         payload = {"generated_at": datetime.now(timezone.utc).isoformat(),
-                   "profile": self.profile, "backends": backends,
+                   "profile": self.profile, "arch": self.arch,
+                   "platform": platform.platform(), "backends": backends,
                    "summary": counts, "items": self.items}
         OUT.mkdir(parents=True, exist_ok=True)
         (OUT / "report.json").write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         lines = ["# lhm CI 报告", "",
-                 "profile=%s  backends=%s  " % (self.profile, ",".join(backends)) +
+                 "profile=%s  arch=%s  backends=%s  " %
+                 (self.profile, self.arch, ",".join(backends)) +
                  "PASS=%d FAIL=%d SKIP=%d WARN=%d" %
                  (counts[PASS], counts[FAIL], counts[SKIP], counts[WARN]), "",
                  "| 阶段 | 项目 | 结果 | 说明 |", "|---|---|---|---|"]
@@ -115,16 +119,47 @@ def safe_tag(tag):
     return re.sub(r"[^A-Za-z0-9_.-]", "_", tag)
 
 
+def host_arch():
+    """当前机器的 CPU 架构归一化：arm64 / x86_64（其余保留原名）。"""
+    m = platform.machine().lower()
+    if m in ("arm64", "aarch64"):
+        return "arm64"
+    if m in ("x86_64", "amd64"):
+        return "x86_64"
+    return m or "unknown"
+
+
+def ops_baseline_key(ops, backend, arch):
+    """ops 判据段中该后端在当前架构下应使用的键。
+
+    后端（metal/cpu/cuda）性能指标与架构相关，同一后端在不同架构下不通用，
+    因此优先用 `<backend>_<arch>`；仅当 ops 段里该后端尚无任何架构限定键时，
+    回退历史裸键 `<backend>`（兼容未迁移的 baselines.json）。
+    """
+    exact = "%s_%s" % (backend, arch)
+    if exact in ops:
+        return exact
+    prefix = backend + "_"
+    if any(k.startswith(prefix) for k in ops):
+        return None
+    if backend in ops:
+        return backend
+    return None
+
+
 def detect_backends(rep):
     rc, out = run_cmd([BIN / "lhm-duma-smoke"], timeout=60)
     m = re.search(r"backends:([^)]*)\)", out)
     names = m.group(1).split() if m else []
+    arch = host_arch()
     if rc != 0 or not names:
         rep.add("setup", "detect_backends", WARN,
-                "lhm-duma-smoke 未给出后端列表，回退 cpu: %s" % out.strip()[:120])
+                "arch=%s; lhm-duma-smoke 未给出后端列表，回退 cpu: %s" %
+                (arch, out.strip()[:120]))
         names = ["cpu"]
     else:
-        rep.add("setup", "detect_backends", PASS, ", ".join(names))
+        rep.add("setup", "detect_backends", PASS,
+                "arch=%s, %s" % (arch, ", ".join(names)))
     return names
 
 
@@ -866,33 +901,43 @@ def judge_ops(rep, baselines, backends, update, samples=3, model_names=None):
         values[k] = min(vs) if direction == "at_most" else max(vs)
     head = baselines["tolerance"]["ops_headroom_pct"] / 100.0
     ops = baselines["ops"]
+    arch = host_arch()
     pending = {}
     for (be, metric), val in sorted(values.items()):
-        spec = ops.get(be, {}).get(metric)
+        # 指标键 = 后端 + 当前机器架构，不同架构不与彼此比较
+        store_key = "%s_%s" % (be, arch)
+        base_key = ops_baseline_key(ops, be, arch)
+        spec = ops.get(base_key, {}).get(metric) if base_key else None
         if update:
             direction = "at_most" if metric.endswith("_ms") else "at_least"
             limit = val * (1 + head) if direction == "at_most" else val * (1 - head)
-            pending[(be, metric)] = {
+            pending[(store_key, metric)] = {
                 "direction": direction, "limit": round(limit, 3),
                 "measured": round(val, 3)}
-            rep.add("ops", "%s/%s" % (be, metric), PASS,
-                    "baseline <- %.3f (门槛 %.3f)" % (val, limit))
+            rep.add("ops", "%s/%s" % (store_key, metric), PASS,
+                    "baseline[%s] <- %.3f (门槛 %.3f)" % (store_key, val, limit))
             continue
         if spec is None or spec.get("limit") is None:
-            rep.add("ops", "%s/%s" % (be, metric), WARN,
-                    "无基线（%.3f），需 ops --update-baseline" % val, {"value": val})
+            rep.add("ops", "%s/%s" % (store_key, metric), WARN,
+                    "无 %s 基线（%.3f），需在当前架构执行 ops --update-baseline" %
+                    (store_key, val), {"value": val, "arch": arch})
             continue
         limit, direction = spec["limit"], spec["direction"]
         ok = val >= limit if direction == "at_least" else val <= limit
-        rep.add("ops", "%s/%s" % (be, metric), PASS if ok else FAIL,
-                "%.3f %s %.3f (best/%d)" %
-                (val, ">=" if direction == "at_least" else "<=", limit, samples),
-                {"value": val, "limit": limit})
+        rep.add("ops", "%s/%s" % (store_key, metric), PASS if ok else FAIL,
+                "%.3f %s %.3f (best/%d, 基线键=%s)" %
+                (val, ">=" if direction == "at_least" else "<=", limit, samples,
+                 base_key),
+                {"value": val, "limit": limit, "baseline_key": base_key})
     if not update:
-        for be, metrics in ops.items():
-            for metric, spec in metrics.items():
+        # 只提示当前架构 + 当前可用后端对应的基线，避免拿别的架构/后端刷 WARN
+        for be in backends:
+            base_key = ops_baseline_key(ops, be, arch)
+            if not base_key:
+                continue
+            for metric, spec in ops.get(base_key, {}).items():
                 if spec.get("limit") is not None and (be, metric) not in values:
-                    rep.add("ops", "%s/%s" % (be, metric), WARN,
+                    rep.add("ops", "%s/%s" % (base_key, metric), WARN,
                             "本次未采集到指标（后端不可用或 benchmark 跳过）")
     if update and pending:
         save_ops_baseline(baselines, model_names, pending)
@@ -1097,7 +1142,8 @@ def step_params(rep, cfg, backends):
 def print_matrix(cfg, backends):
     devs = resolve_devices(cfg, backends)
     qs = load_json(cfg["questions_file"])
-    print("tier=%s  stages=%s" % (cfg["_tier"], ",".join(cfg["stages"])))
+    print("arch=%s  tier=%s  stages=%s" %
+          (host_arch(), cfg["_tier"], ",".join(cfg["stages"])))
     print("models=%s" % ", ".join(
         "%s[hf=%s ms=%s quants=%s]" % (sp["name"], sp.get("hf_repo") or "-",
                                        sp.get("ms_repo") or "-",
@@ -1175,18 +1221,23 @@ def main():
     model_names = [sp["name"] for sp in cfg["models"]]
     baselines = normalize_baselines(baselines, model_names)
     rep = Report("%s/%s" % (args.profile, cfg["_tier"]))
-    backends = ([b.strip() for b in args.backends.split(",") if b.strip()]
-                if args.backends else detect_backends(rep))
-    if args.step == "backends":
-        print(" ".join(backends))
-        return 0
-    print_matrix(cfg, backends)
-    if args.step == "config" or args.dry_run:
-        return 0
-
     stages = ([] if args.step == "fetch" else
               cfg["stages"] if args.step in TIERS or args.step in COMPOSITE_STEPS
               else [args.step])
+    backends = ([b.strip() for b in args.backends.split(",") if b.strip()]
+                if args.backends else None)
+    # 初次编译前 build/bin 里还没有 lhm-duma-smoke，探测依赖该二进制；
+    # 本流程包含 build 时延后到编译完成后再探测，避免首次运行误报告警。
+    if backends is None and (BIN / "lhm-duma-smoke").exists():
+        backends = detect_backends(rep)
+    if args.step == "backends":
+        backends = backends or detect_backends(rep)
+        print(" ".join(backends))
+        return 0
+    print_matrix(cfg, backends or [])
+    if args.step == "config" or args.dry_run:
+        return 0
+
     if args.step == "fetch":
         for spec in cfg["models"]:
             for q in model_quants(cfg, spec):
@@ -1197,7 +1248,10 @@ def main():
         print("\n=== %s ===" % s, flush=True)
         if s == "build":
             step_build(rep)
-        elif s == "ops":
+            continue
+        if backends is None:
+            backends = detect_backends(rep)
+        if s == "ops":
             judge_ops(rep, baselines, backends, args.update_baseline,
                       args.ops_samples, model_names)
         elif s == "model":
@@ -1205,6 +1259,8 @@ def main():
                        model_names)
         elif s == "params":
             step_params(rep, cfg, backends)
+    if backends is None:
+        backends = detect_backends(rep)
     counts = rep.save(backends)
     print("\n汇总: PASS=%d FAIL=%d SKIP=%d WARN=%d  报告 %s" %
           (counts[PASS], counts[FAIL], counts[SKIP], counts[WARN], OUT / "report.md"))
