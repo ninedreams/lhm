@@ -55,3 +55,7 @@ bash tests/run_tests.sh              # 端到端（CLI + server API）
 | [Qwen3.5-VL 完整流程](docs/walkthrough/qwen35_vl_walkthrough.md) | Qwen3.5-VL（BLIND-PORT） | 多模态管线 + 视觉塔盲写核对清单 |
 
 其他模型不再示例。
+
+## 开源协议
+
+本项目采用 [Apache License 2.0](LICENSE) 开源；第三方依赖与参考实现的版权声明见 [NOTICE](NOTICE)。
