@@ -43,6 +43,9 @@ e2e
 ## 3. 快速开始
 
 ```sh
+# 常用：编译 + 单测 + e2e + cli 2 题
+python3 ci/ci.py base
+
 # 最常用：编译 + 单测 + e2e + cli/server 各 2 题
 python3 ci/ci.py fast
 
