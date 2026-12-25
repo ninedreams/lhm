@@ -12,7 +12,7 @@ git clone --recurse-submodules <repo>   # 新克隆时一并拉取子模块
 git submodule update --init --recursive
 ```
 
-子模块 URL 写在 `.gitmodules`；gitee 镜像不可达时可按需替换。
+子模块 URL 写在 `.gitmodules`（均为 GitHub 上游仓库），不可达时可按需替换镜像。
 
 ## 构建步骤
 
