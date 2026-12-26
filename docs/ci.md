@@ -212,7 +212,7 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 
 每题判据（任一不满足则该题不通过）：
 
-- `quality_issues` 内联三件套：`check_garbled`（U+FFFD / 控制字符 / mojibake）、`check_repetition`（同一行重复 ≥3 次、16 字片段循环 ≥4 次）、`check_truncation`（`finish_reason=length`，或达到 `max_tokens` 且结尾无收尾标点）。语义与原 `tests/scripts/run_model_test.py` 一致，**已内联，不依赖该脚本**。
+- `quality_issues` 内联三件套：`check_garbled`（U+FFFD / 控制字符 / mojibake）、`check_repetition`（同一行重复 ≥3 次、16 字片段循环 ≥4 次；Markdown 结构行与仅字段名的标签行如 `- **时间复杂度**：` 不计入同一行统计）、`check_truncation`（`finish_reason=length`，或达到 `max_tokens` 且结尾无收尾标点）。语义与原 `tests/scripts/run_model_test.py` 一致，**已内联，不依赖该脚本**。
 - 单题耗时 ≤ `max_question_secs`。
 
 组合判据：`median(tps) ≥ min_decode_tps`、`通过率 ≥ min_pass_ratio`；未校准的基线会在说明里标注「未校准基线」。限值来源见 §7.2。

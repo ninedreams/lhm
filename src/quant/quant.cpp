@@ -1,4 +1,4 @@
-// quant 集中量化标准实现：Q8_0 / Q4_0 块量化（block=32）+ F16。
+// quant 集中量化标准实现：Q8_0 / Q4_0 / FP8 块量化（block=32）+ F16。
 #include "quant/quant.h"
 
 #include "common/f16.h"
@@ -22,10 +22,55 @@ struct Q4Block {
 };
 static_assert(sizeof(Q4Block) == 18, "Q4_0 block must be 18 bytes");
 
+// FP8 块布局：fp16 scale + 32 x E4M3FN  -> 34 字节
+struct FP8Block {
+    uint16_t d;
+    uint8_t  q[kBlockSize];
+};
+static_assert(sizeof(FP8Block) == 34, "FP8 block must be 34 bytes");
+
+// FP8 E4M3FN -> f32：1 符号 / 4 指数(bias 7) / 3 尾数；无 inf，
+// S.1111.111 为 NaN，最大值 ±448。
+static inline float fp8_e4m3_to_f32(uint8_t b) {
+    const bool     neg = (b & 0x80) != 0;
+    const uint32_t e   = (b >> 3) & 0xF;
+    const uint32_t m   = b & 0x7;
+    if (e == 0xF && m == 0x7) return std::nanf("");
+    const float v = e == 0
+                        ? (float)m * std::ldexp(1.0f, -9)  // 次正规
+                        : (1.0f + (float)m / 8.0f) *
+                              std::ldexp(1.0f, (int)e - 7);
+    return neg ? -v : v;
+}
+
+// f32 -> FP8 E4M3FN（就近舍入，饱和到 ±448；NaN 保留为 0x7F）。
+static inline uint8_t f32_to_fp8_e4m3(float x) {
+    if (std::isnan(x)) return 0x7F;
+    const bool  neg  = std::signbit(x);
+    float       ax   = std::fabs(x);
+    const uint8_t sg = neg ? 0x80u : 0x00u;
+    if (ax > 448.f) ax = 448.f;
+    if (ax == 0.f) return sg;
+    if (ax < std::ldexp(1.0f, -6)) {  // 次正规区
+        long m = std::lround(ax * 512.0f);  // / 2^-9
+        if (m > 8) m = 8;
+        if (m == 8) return (uint8_t)(sg | 0x08u);  // 进位到最小正规数
+        return (uint8_t)(sg | (uint8_t)m);
+    }
+    int   e    = 0;
+    float mant = std::frexp(ax, &e);  // ax = mant * 2^e, mant ∈ [0.5, 1)
+    int   E    = e - 1 + 7;           // 偏置指数
+    long  m    = std::lround((mant * 2.f - 1.f) * 8.f);
+    if (m == 8) { m = 0; ++E; }
+    if (E > 15 || (E == 15 && m > 6)) { E = 15; m = 6; }  // 饱和到 448
+    return (uint8_t)(sg | (uint8_t)((E << 3) | m));
+}
+
 const char* name(Type t) {
-    switch (t) {
-        case Type::F16:  return "f16";
-        case Type::Q8_0: return "q8_0";
+        switch (t) {
+            case Type::F16:  return "f16";
+            case Type::BF16: return "bf16";
+            case Type::Q8_0: return "q8_0";
         case Type::Q4_0: return "q4_0";
         case Type::Q2_K: return "q2_k";
         case Type::Q3_K: return "q3_k";
@@ -33,12 +78,15 @@ const char* name(Type t) {
         case Type::Q5_K: return "q5_k";
         case Type::Q6_K: return "q6_k";
         case Type::Q8_K: return "q8_k";
+        case Type::FP8:  return "fp8";
     }
     return "?";
 }
 
 bool parse(const std::string& s, Type& out) {
-    if (s == "f16")  { out = Type::F16;  return true; }
+        if (s == "f16")  { out = Type::F16;  return true; }
+        if (s == "bf16") { out = Type::BF16; return true; }
+        if (s == "fp8")  { out = Type::FP8;  return true; }
     if (s == "q8_0") { out = Type::Q8_0; return true; }
     if (s == "q4_0") { out = Type::Q4_0; return true; }
     if (s == "q2_k") { out = Type::Q2_K; return true; }
@@ -61,9 +109,15 @@ static int rank_of(Type t) {
 }
 
 static bool is_sensitive(const std::string& tensor_name) {
-    // v_proj / down_proj 的输出直接进残差流，量化误差放大最明显
+    // MoE 专家权重数量巨大（如 Qwen4 40 层 × 256 专家 × 3 投影），逐个
+    // 提档会让 q4_k_m 产物体积暴涨数 GB（Qwen4-35B 从 29.4GiB 涨到
+    // 32.0GiB，超出本机内存/共享缓冲预算），因此专家权重统一保持基档，
+    // 仅 shared / dense 权重参与敏感层提档。
+    if (tensor_name.find(".mlp.experts.") != std::string::npos)
+        return false;
+    // v_proj / down_proj 的输出直接进残差流，量化误差放大最明显。
     if (tensor_name.find(".v_proj.") != std::string::npos ||
-        tensor_name.find(".down_proj.") != std::string::npos)
+        tensor_name.find(".down_proj") != std::string::npos)
         return true;
     // Gated DeltaNet（Qwen3.5 线性注意力层）递归链小张量：
     //   conv1d    —— 每通道仅 kernel 个元素（如 [8192,1,4]），256 元素
@@ -157,8 +211,9 @@ uint64_t nbytes(Type t, uint64_t n) {
     const uint64_t nblocks = (n + kBlockSize - 1) / kBlockSize;
     const uint64_t nqk     = (n + kQK_K - 1) / kQK_K;
     switch (t) {
-        case Type::F16:  return n * 2;
-        case Type::Q8_0: return nblocks * sizeof(Q8Block);
+                case Type::F16:  return n * 2;
+                case Type::BF16: return n * 2;
+                case Type::Q8_0: return nblocks * sizeof(Q8Block);
         case Type::Q4_0: return nblocks * sizeof(Q4Block);
         case Type::Q2_K: return nqk * (sizeof(KHead) + kQK_K * 2 / 8);
         case Type::Q3_K: return nqk * (sizeof(KHead) + kQK_K * 3 / 8);
@@ -166,6 +221,7 @@ uint64_t nbytes(Type t, uint64_t n) {
         case Type::Q5_K: return nqk * (sizeof(KHead) + kQK_K * 5 / 8);
         case Type::Q6_K: return nqk * (sizeof(KHead) + kQK_K * 6 / 8);
         case Type::Q8_K: return nqk * (2 + kQK_K);  // fp16 d + int8[256]
+        case Type::FP8:  return nblocks * sizeof(FP8Block);
     }
     return 0;
 }
@@ -181,6 +237,25 @@ uint16_t f32_to_f16_bits(float v) {
 
 float f16_bits_to_f32(uint16_t h) {
     return lhm::f16_bits_to_f32(h);
+}
+
+// ---- bf16 helpers ---------------------------------------------------------
+// f32 -> bf16：取高 16 位，round-to-nearest-even；NaN 保留为 quiet NaN。
+static uint16_t f32_to_bf16_bits(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u)  // NaN
+        return (uint16_t)((u >> 16) | 0x0040u);
+    const uint32_t rounding = 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)((u + rounding) >> 16);
+}
+
+// bf16 -> f32：低 16 位补零即可（bf16 是 f32 的高 16 位截断）。
+static float bf16_bits_to_f32(uint16_t b) {
+    const uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
 }
 
 // ---- quantize / dequantize -------------------------------------------------
@@ -243,11 +318,39 @@ void quantize_f32(Type t, const float* src, uint64_t n, void* dst) {
             }
             return;
         }
-        case Type::F16: {
-            auto* out = (uint16_t*)dst;
-            for (uint64_t i = 0; i < n; ++i) out[i] = f32_to_f16_bits(src[i]);
+        case Type::FP8: {
+            auto* out = (FP8Block*)dst;
+            for (uint64_t b = 0, off = 0; off < n; ++b) {
+                const uint64_t len = std::min<uint64_t>(kBlockSize, n - off);
+                float amax = 0.f;
+                for (uint64_t i = 0; i < len; ++i)
+                    amax = std::max(amax, std::fabs(src[off + i]));
+                FP8Block& blk = out[b];
+                float d = amax / 448.f;
+                d = f16_bits_to_f32(f32_to_f16_bits(d));
+                blk.d = f32_to_f16_bits(d == 0.f ? 0.f : d);
+                if (d == 0.f) {
+                    std::memset(blk.q, 0, sizeof(blk.q));
+                } else {
+                    for (uint64_t i = 0; i < len; ++i)
+                        blk.q[i] = f32_to_fp8_e4m3(src[off + i] / d);
+                    for (uint64_t i = len; i < kBlockSize; ++i) blk.q[i] = 0;
+                }
+                off += len;
+            }
             return;
         }
+                case Type::F16: {
+                    auto* out = (uint16_t*)dst;
+                    for (uint64_t i = 0; i < n; ++i) out[i] = f32_to_f16_bits(src[i]);
+                    return;
+                }
+                case Type::BF16: {
+                    auto* out = (uint16_t*)dst;
+                    for (uint64_t i = 0; i < n; ++i)
+                        out[i] = f32_to_bf16_bits(src[i]);
+                    return;
+                }
         case Type::Q2_K:
         case Type::Q3_K:
         case Type::Q4_K:
@@ -374,11 +477,28 @@ void dequant_f32(Type t, const void* src, uint64_t n, float* dst) {
             }
             return;
         }
-        case Type::F16: {
-            const auto* in = (const uint16_t*)src;
-            for (uint64_t i = 0; i < n; ++i) dst[i] = f16_bits_to_f32(in[i]);
+        case Type::FP8: {
+            const auto* in = (const FP8Block*)src;
+            for (uint64_t b = 0, off = 0; off < n; ++b) {
+                const uint64_t len = std::min<uint64_t>(kBlockSize, n - off);
+                const FP8Block& blk = in[b];
+                const float     d   = f16_bits_to_f32(blk.d);
+                for (uint64_t i = 0; i < len; ++i)
+                    dst[off + i] = fp8_e4m3_to_f32(blk.q[i]) * d;
+                off += len;
+            }
             return;
         }
+                case Type::F16: {
+                    const auto* in = (const uint16_t*)src;
+                    for (uint64_t i = 0; i < n; ++i) dst[i] = f16_bits_to_f32(in[i]);
+                    return;
+                }
+                case Type::BF16: {
+                    const auto* in = (const uint16_t*)src;
+                    for (uint64_t i = 0; i < n; ++i) dst[i] = bf16_bits_to_f32(in[i]);
+                    return;
+                }
         case Type::Q2_K:
         case Type::Q3_K:
         case Type::Q4_K:

@@ -38,17 +38,18 @@ void w_u64(FILE* f, uint64_t v) { fwrite(&v, 8, 1, f); }
 
 uint32_t lmf_dtype_size(uint32_t dtype) {
     switch (dtype) {
-        case 0: return 4;  // F32
-        case 1: return 2;  // F16
-        case 2: return 4;  // I32
-        case 3: return 8;  // I64
-        case 4: return 1;  // U8
+                case 0: return 4;  // F32
+                case 1: return 2;  // F16
+                case 2: return 4;  // I32
+                case 3: return 8;  // I64
+                case 4: return 1;  // U8
+                case 5: return 2;  // BF16
         default: return 0; // 块量化 dtype 无单元素大小
     }
 }
 
 // 块量化布局（与 src/quant/quant.cpp 的集中标准一致）：
-//   Q8_0: 34 字节/32 元素    Q4_0: 18 字节/32 元素
+//   Q8_0: 34 字节/32 元素    Q4_0: 18 字节/32 元素   FP8: 34 字节/32 元素
 uint64_t lmf_tensor_nbytes(uint32_t dtype, uint64_t numel) {
     constexpr uint64_t kBlock = 32;
     constexpr uint64_t kQK    = 256;  // K-quant 超块
@@ -62,6 +63,7 @@ uint64_t lmf_tensor_nbytes(uint32_t dtype, uint64_t numel) {
         case 13: return nqk * 170;  // Q5_K = 10+160
         case 14: return nqk * 202;  // Q6_K = 10+192
         case 15: return nqk * 258;  // Q8_K = 2(d fp16)+256(int8)
+        case 16: return ((numel + kBlock - 1) / kBlock) * 34;  // FP8
         default: return numel * lmf_dtype_size(dtype);
     }
 }
@@ -157,8 +159,8 @@ void LmfWriter::begin_tensor(const std::string& name,
     if (!f) fail("writer not open");
     if (impl_->tensor_bytes_left != 0)
         fail("previous streaming tensor not fully written");
-    // 8=Q8_0, 9=Q4_0, 10..15 = K-quant（块量化，无单元素大小）
-    if (lmf_dtype_size(dtype) == 0 && (dtype < 8 || dtype > 15))
+    // 8=Q8_0, 9=Q4_0, 10..15 = K-quant, 16 = FP8（块量化，无单元素大小）
+    if (lmf_dtype_size(dtype) == 0 && (dtype < 8 || dtype > 16))
         fail("bad dtype " + std::to_string(dtype));
     if (total_nbytes == 0) fail("empty tensor '" + name + "'");
 

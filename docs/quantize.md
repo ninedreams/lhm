@@ -194,6 +194,26 @@ embedding / lm_head 不提档时，Qwen3.5-4B q4_k_m 的 top-2 token logit 间�
 
 `f16` 不是 quantize 的合法 `-q` 值（会提示改用 `safetensors2lmf -dtype f16`）。
 
+### 5.1 直接从 safetensors 量化（一步到位）
+
+`lhm-safetensors-quantize` 在转换阶段直接量化：safetensors 源张量解码/归一化到
+f32 后立即按 `-q` 策略块量化写入 lmf，无需先落一份 f16/f32 中间文件，省一轮
+全量读写与磁盘占用。
+
+```sh
+./build/bin/lhm-safetensors-quantize <model_dir> out.lmf -q q4_k_m -min_elems 4096
+
+# 小内存机器流式量化；保留指定张量不量化；未量化张量统一落盘为 f16
+./build/bin/lhm-safetensors-quantize <model_dir> out.lmf -q q4_k_m \
+    -max_mem_mb 1024 -keep embed_tokens -dtype f16
+```
+
+参数含义与 `lhm-quantize` 一致（`-q / -min_elems / -keep / -strict / -max_mem_mb`），
+另有 `-dtype auto|f32|f16|bf16|fp8` 控制**未参与量化**的张量（1D、元素数不足、
+命中 `-keep`、行宽不对齐）的落盘类型，默认 `auto` 按源类型。产物语义与
+"先 `lhm-safetensors2lmf` 再 `lhm-quantize`" 等价，但源 BF16/FP8 直接进入量化，
+不经过中间 f16 舍入。
+
 输出形如（有跳过项时追加一行标注）：
 
 ```

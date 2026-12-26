@@ -409,4 +409,4 @@ node 405|SwiGLU|in=311|out=311|w=-|w2=-|n=9216|rows=0|cols=0|eps=9.99999975e-06|
 node 406|Gemv|in=311|out=312|w=2560x9216@14|w2=-|n=0|rows=2560|cols=9216|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
 node 407|ResidualAdd|in=0,312|out=0|w=-|w2=-|n=2560|rows=0|cols=0|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
 node 408|RMSNorm|in=0|out=313|w=-|w2=-|n=2560|rows=0|cols=0|eps=9.99999997e-07|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=p1=1,w=1
-node 409|LMHead|in=313|out=314|w=248320x2560@12|w2=-|n=0|rows=248320|cols=2560|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-
+node 409|LMHead|in=313|out=314|w=248320x2560@14|w2=-|n=0|rows=248320|cols=2560|eps=9.99999975e-06|scale=0|NH=0|NK=0|HD=0|half=0|fa=0|nk=0|nv=0|dk=0|dv=0|kw=0|dn=0|devmask=0|st=-|a=-

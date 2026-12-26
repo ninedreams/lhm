@@ -6,6 +6,9 @@
 // ============ 一、基础块量化（block = 32，ggml 兼容）============
 //   Q8_0: 34 字节/块  = [fp16 scale d | int8 q[32]]      q = round(x/d), d = amax/127
 //   Q4_0: 18 字节/块  = [fp16 scale d | u8 nibbles[16]]  q = round(x/d)+8 ∈ [0,15], d = amax/8
+//   FP8 : 34 字节/块  = [fp16 scale d | fp8_e4m3 q[32]]  d = amax/448, q = e4m3(x/d)；
+//         无 scale 的裸 fp8 无法表示权重级小值（±448 范围外/精度不足），
+//         因此与 Q8_0 同块结构、每 32 元素共享一个 fp16 scale（E4M3FN 编码）
 //   （Q4_0 nibble 打包：低 4 位 = 偶数下标元素，高 4 位 = 奇数下标元素）
 //
 // ============ 二、K-quant（super-block = 256，自研编码）============
@@ -50,6 +53,7 @@ namespace lhm::quant {
 // dtype 代码与 lmf 一致
 enum class Type : uint32_t {
     F16  = 1,
+    BF16 = 5,   // 原生 bfloat16（2 字节/元素，非块量化）
     Q8_0 = 8,
     Q4_0 = 9,
     Q2_K = 10,
@@ -58,13 +62,14 @@ enum class Type : uint32_t {
     Q5_K = 13,
     Q6_K = 14,
     Q8_K = 15,
+    FP8  = 16,  // 块缩放 FP8（E4M3FN）：[fp16 d | 32 × e4m3]
 };
 
 constexpr int kBlockSize = 32;   // 基础块量化（Q8_0/Q4_0）
 constexpr int kQK_K      = 256;  // K-quant 超块
 constexpr int kKSub      = 16;   // K-quant sub-block 大小（256/16）
 
-// 名称 <-> 类型："f16"/"q8_0"/"q4_0"/"q2_k".."q8_k"
+// 名称 <-> 类型："f16"/"fp8"/"q8_0"/"q4_0"/"q2_k".."q8_k"
 const char* name(Type t);
 bool        parse(const std::string& s, Type& out);
 

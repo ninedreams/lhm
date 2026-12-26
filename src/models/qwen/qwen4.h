@@ -56,6 +56,13 @@ public:
                                int pos) override;
     int vocab_size() const override { return cfg_.vocab_size; }
 
+    // chat 模板 / think（官方 Qwen4-35B-A3B 模板，含 Reasoning effort 系统段）
+    bool supports_think() const override { return true; }
+    void set_think_enabled(bool on) override { think_on_ = on; }
+    std::string build_chat_prompt(const std::string& user_text) const override;
+    // -think 关闭时过滤思考段，只输出最终答复
+    std::unique_ptr<StreamFilter> create_stream_filter() const override;
+
     // 递推状态（deltanet state/conv 历史 + PLE 卷积历史）快照/回退/
     // 清零：KV cache 按位置覆写无需处理。投机解码暂不支持（无
     // forward_all 批量 verify，supports_speculative 保持基类默认 false），
@@ -224,6 +231,9 @@ private:
 
     // token 历史（PLE n-gram 哈希用；按位置记录，reset 清 -1）
     std::vector<int> tok_hist_;
+
+    // RoPE 缓存
+    bool think_on_ = false;   // think 开关（Engine 经 set_think_enabled 下发）
 
     // RoPE 缓存
     int rope_p_ = -1;

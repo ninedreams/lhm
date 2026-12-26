@@ -30,7 +30,7 @@ cmake --build build -j
 | LHM_BUILD_METAL | ON | Apple Metal 后端（需要 OBJCXX） |
 | LHM_BUILD_TESTS | ON | googletest 单测（`ctest --test-dir build`） |
 | LHM_BUILD_BENCH | OFF | benchmark（`build/benchmark/lhm-bench-matmul`） |
-| LHM_BUILD_TOOLS | ON | lhm-safetensors2lmf / lhm-quantize / lhm-lmf-inspect |
+| LHM_BUILD_TOOLS | ON | lhm-safetensors2lmf / lhm-safetensors-quantize / lhm-quantize / lhm-lmf-inspect |
 | LHM_BUILD_SERVER | ON | lhm-server |
 
 ## 测试
@@ -50,6 +50,9 @@ bash tests/run_tests.sh                      # 端到端（CLI + server API/SSE�
 # 1) 转换 HuggingFace safetensors -> lmf
 ./build/bin/lhm-safetensors2lmf <model_dir> out.lmf -dtype f16
 ./build/bin/lhm-lmf-inspect out.lmf          # 检查超参与张量表（-kv / -tensors 选段）
+
+# 1b) 或直接从 safetensors 一步量化（免中间 lmf，见 docs/quantize.md 5.1）
+./build/bin/lhm-safetensors-quantize <model_dir> out-q4km.lmf -q q4_k_m
 
 # 2) 命令行对话
 ./build/bin/lhm-cli -m out.lmf -temp 0.7 -max_new_tokens 512
