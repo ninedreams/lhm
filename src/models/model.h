@@ -75,6 +75,14 @@ struct ModelConfig {
     //   vocab_size_per_layer_input   PLE 词表（embed_tokens_per_layer 行数）
     int    hidden_size_per_layer_input = 0;
     int    vocab_size_per_layer_input  = 0;
+    // full_attention 层 kv head 数（num_global_key_value_heads；0 = 与
+    // n_kv_heads 相同）。Gemma4 26B-A4B：sliding=8 / full=2。
+    int    num_global_key_value_heads  = 0;
+    // full 层省略 v_proj，V 直接复用 K 投影（attention_k_eq_v）
+    int    attention_k_eq_v            = 0;
+    // MoE 块（Gemma4 26B-A4B）：每层 = shared dense MLP + top-k 专家块
+    int    enable_moe_block            = 0;
+    int    moe_intermediate_size       = 0;   // 专家 FFN 宽度
     // ---- Qwen3.5-VL 视觉塔（vision_config 展平为 lmf KV "vision.*"，
     // 键名对齐 Qwen3.5-4B 实测 config.json）--------------------------
     int    vision_hidden      = 0;   // vision.hidden_size（0 = 无视觉塔）

@@ -131,6 +131,24 @@ void hc_combine(const HcParams& p, float* res, const float* block,
 // Qwen4 MoE FFN：softmax router → top-k（重归一）专家 SwiGLU 加权求和
 //   + shared expert（标量 sigmoid 门）
 // ---------------------------------------------------------------------------
+// 全 GPU MoE 路径参数（Metal；Gemma4 语义）：从原始 x 完成 router
+// norm+gemv+top-k、专家输入 norm、gate_up+GEGLU、down+加权累加，
+// out 覆盖写，全程不产生 flush/CPU 读回。
+struct MoeFullParams {
+    const WeightRef* router    = nullptr;
+    const WeightRef* gate_up   = nullptr;
+    const WeightRef* down      = nullptr;
+    const float* router_scale      = nullptr;  // (hidden,)
+    const float* pre_norm_w        = nullptr;  // (hidden,)
+    const float* per_expert_scale  = nullptr;  // (n_experts,)
+    const float* x                 = nullptr;
+    float*       out               = nullptr;
+    int          hidden = 0, inter = 0, n_experts = 0, top_k = 0;
+    float        eps = 1e-6f;
+    bool         gelu_gate = false;
+};
+using MoeFullFn = bool (*)(const void* ctx, const MoeFullParams& p);
+
 struct MoeParams {
     int hidden = 0, inter = 0, n_experts = 0, top_k = 0;
     const WeightRef* router    = nullptr;
@@ -143,6 +161,44 @@ struct MoeParams {
     const WeightRef* sh_up     = nullptr;
     const WeightRef* sh_down   = nullptr;
     const float* sh_gate_v     = nullptr;
+    // ---- Gemma4 MoE 变体（全默认 = Qwen4 语义）-------------------------
+    // router 输入 = rmsnorm_plain(x) * router_inv_sqrt * router_scale
+    // （nullptr = 直接用 x，Qwen4）
+    const float* router_scale      = nullptr;  // (H,)
+    float        router_inv_sqrt   = 0.f;      // 1/sqrt(H)
+    // 专家输入 = rmsnorm_plain_w(x, pre_norm_w)（nullptr = 直接用 x）
+    const float* pre_norm_w        = nullptr;  // (H,)
+    float        eps               = 1e-6f;
+    // 每个专家输出缩放（Gemma4 router.per_expert_scale，nullptr = 无）
+    const float* per_expert_scale  = nullptr;  // (E,)
+    // 门控激活：false = silu（Qwen4 SwiGLU），true = gelu_tanh（Gemma4）
+    bool         gelu_gate         = false;
+    // 可选后端 gemv 派发回调（k_moe 注入 gemv_dispatch，让专家投影走
+    // Metal/CUDA；nullptr = 走 host.host_gemv CPU 参考路径）。
+    // 回调异步语义：调用后结果可能尚未就绪，CPU 读结果前须 flush
+    // （moe_ffn 内部在有回调时按批调用 duma::metal::flush()）。
+    using GemvFn = void (*)(const void* ctx, const WeightRef& w,
+                            const float* x, float* y);
+    GemvFn       gemv_fn           = nullptr;
+    const void*  gemv_ctx          = nullptr;
+    // 可选设备端激活/加权累加回调（k_moe 在 Metal 后端注入）。返回 false
+    // 表示未执行（或部分未执行前即失败），调用方 flush 后走 CPU 路径。
+    using ActFn  = bool (*)(const void* ctx, float* gu, int inter, bool gelu);
+    using AxpyFn = bool (*)(const void* ctx, float* dst, const float* src,
+                            int n, float s, bool overwrite);
+    ActFn  act_fn  = nullptr;
+    AxpyFn axpy_fn = nullptr;
+    // 可选融合专家内核（Metal）：一次调用完成 top-k 专家的 gate_up +
+    // GELU + down + 加权累加（覆盖写 out）。返回 false 表示不支持/未执行，
+    // 调用方走通用批处理或 CPU 路径。weights 已含 per_expert_scale。
+    using ExpertFn = bool (*)(const void* ctx, const WeightRef& gate_up,
+                              const WeightRef& down, const float* x,
+                              int hidden, int inter, int K,
+                              const int* expert_ids, const float* weights,
+                              float* out);
+    ExpertFn expert_fn = nullptr;
+    // 可选全 GPU 路径（Metal）：成功后 ops::moe_ffn 直接返回。
+    MoeFullFn full_fn = nullptr;
 };
 void moe_ffn(const MoeParams& p, const float* x, float* out,
              const kernels::Host& host, ThreadPool& tp);

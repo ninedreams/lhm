@@ -363,6 +363,103 @@ bool k_hc_combine(void* v) {
                     c.host->host_pool());
     return true;
 }
+// MoE 设备端激活：Gemma4 gelu_gate 用 in-place geglu（gu 布局
+// [gate|up]），Qwen4 用 swiglu。仅 Metal 可用，未注册/无 GPU 返回 false。
+bool moe_act_metal(const void*, float* gu, int inter, bool gelu) {
+    if (gelu)
+        return duma::metal::geglu(gu, gu, gu, (uint32_t)inter,
+                                  (uint32_t)inter);
+    return duma::metal::swiglu(gu, (uint32_t)inter);
+}
+
+// MoE 设备端加权累加：overwrite ? out = s*src : out += s*src。
+bool moe_axpy_metal(const void*, float* dst, const float* src, int n,
+                    float s, bool overwrite) {
+    return duma::metal::axpy_scaled(dst, src, (uint32_t)n, s, overwrite);
+}
+
+// MoE 融合专家内核（Gemma4 q4_k gate_up + q4_0 down）：一次 gate_up+GEGLU
+// dispatch + 一次 down+加权累加 dispatch；dtype/维度不满足返回 false。
+bool moe_expert_metal(const void*, const WeightRef& gate_up,
+                      const WeightRef& down, const float* x, int hidden,
+                      int inter, int K, const int* ids, const float* weights,
+                      float* out) {
+    if (K < 1 || K > 16 || hidden <= 0 || inter <= 0) return false;
+    if (gate_up.dtype != 12 || down.dtype != 9) return false;  // q4_k/q4_0
+    if (gate_up.cols != hidden || down.cols != inter) return false;
+    uint32_t offs_gu[16], offs_dn[16];
+    for (int j = 0; j < K; ++j) {
+        const int64_t e = ids[j];
+        if (e < 0) return false;
+        const int64_t og = e * 2 * (int64_t)inter;
+        const int64_t od = e * (int64_t)hidden;
+        if (og + 2 * (int64_t)inter > gate_up.rows) return false;
+        if (od + (int64_t)hidden > down.rows) return false;
+        if (og > 0xffffffffll || od > 0xffffffffll) return false;
+        offs_gu[j] = (uint32_t)og;
+        offs_dn[j] = (uint32_t)od;
+    }
+    static thread_local FBuf gu;
+    gu.assign((size_t)K * (size_t)inter, 0.f);
+    if (!duma::metal::moe_gate_up_geglu_q4k(
+            gate_up.data, x, gu.data(), (uint32_t)inter,
+            (uint32_t)gate_up.cols, offs_gu, (uint32_t)K))
+        return false;
+    if (!duma::metal::moe_down_mix_q4_0(
+            down.data, gu.data(), out, (uint32_t)hidden,
+            (uint32_t)down.cols, offs_dn, weights, (uint32_t)K))
+        return false;
+    return true;
+}
+
+// 全 GPU MoE 路径（Metal）：router norm+gemv+top-k、专家 norm、gate_up+GEGLU、
+// down+加权累加全部编码进当前 GPU 批处理，无 flush。scratch 用 FBuf 注册
+// 共享内存并 thread_local 复用。
+bool moe_full_metal(const void*, const ops::MoeFullParams& p) {
+    if (!p.gelu_gate || p.hidden <= 0 || p.inter <= 0) return false;
+    if (p.n_experts <= 0 || p.n_experts > 1024 || p.top_k < 1 ||
+        p.top_k > 16)
+        return false;
+    if (p.router->dtype != 12 || p.gate_up->dtype != 12 ||
+        p.down->dtype != 9)
+        return false;   // router/gate_up=q4_k, down=q4_0
+    if (p.router->cols != p.hidden || p.router->rows != p.n_experts)
+        return false;
+    if (p.gate_up->cols != p.hidden || p.down->cols != p.inter) return false;
+    if ((int64_t)p.n_experts * 2 * (int64_t)p.inter > p.gate_up->rows)
+        return false;
+    if ((int64_t)p.n_experts * (int64_t)p.hidden > p.down->rows) return false;
+    static thread_local FBuf rtmp, logits, xin, gu, idx, wts;
+    rtmp.assign((size_t)p.hidden, 0.f);
+    logits.assign((size_t)p.n_experts, 0.f);
+    xin.assign((size_t)p.hidden, 0.f);
+    gu.assign((size_t)p.top_k * (size_t)p.inter, 0.f);
+    idx.assign(16, 0.f);
+    wts.assign(16, 0.f);
+    duma::metal::MoeArgs a;
+    a.router_w = p.router->data;
+    a.router_dtype = p.router->dtype;
+    a.router_scale = p.router_scale;
+    a.pre_norm_w = p.pre_norm_w;
+    a.per_expert_scale = p.per_expert_scale;
+    a.gate_up_w = p.gate_up->data;
+    a.down_w = p.down->data;
+    a.x = p.x;
+    a.out = p.out;
+    a.rtmp = rtmp.data();
+    a.logits = logits.data();
+    a.xin = xin.data();
+    a.gu = gu.data();
+    a.topk_idx = idx.data();
+    a.topk_w = wts.data();
+    a.hidden = (uint32_t)p.hidden;
+    a.inter = (uint32_t)p.inter;
+    a.n_experts = (uint32_t)p.n_experts;
+    a.top_k = (uint32_t)p.top_k;
+    a.eps = p.eps;
+    return duma::metal::moe_router_gate_up_down(a);
+}
+
 bool k_moe(void* v) {
     const Call& c = *static_cast<const Call*>(v);
     const auto& p = attrs<MoeAttrs>(c);
@@ -374,6 +471,25 @@ bool k_moe(void* v) {
     mp.sh_gate_up = p.sh_gate_up; mp.sh_gate = p.sh_gate;
     mp.sh_up = p.sh_up; mp.sh_down = p.sh_down;
     mp.sh_gate_v = p.sh_gate_v;
+    mp.router_scale = p.router_scale;
+    mp.router_inv_sqrt = p.router_inv_sqrt;
+    mp.pre_norm_w = p.pre_norm_w;
+    mp.eps = p.eps;
+    mp.per_expert_scale = p.per_expert_scale;
+    mp.gelu_gate = p.gelu_gate;
+    // 专家投影走与 k_gemv 相同的后端派发（Metal/CUDA，失败回落 CPU），
+    // 否则 MoE 权重（每 token 最大流量）全落 CPU 参考路径。
+    mp.gemv_fn = [](const void* ctx, const WeightRef& w, const float* x,
+                    float* y) {
+        gemv_dispatch(*static_cast<const Call*>(ctx), w, x, y);
+    };
+    mp.gemv_ctx = &c;
+    if (c.backend == duma::BackendKind::Metal) {
+        mp.act_fn = moe_act_metal;
+        mp.axpy_fn = moe_axpy_metal;
+        mp.expert_fn = moe_expert_metal;
+        mp.full_fn = moe_full_metal;
+    }
     ops::moe_ffn(mp, in(c, 0), out(c, 0), *c.host, c.host->host_pool());
     return true;
 }

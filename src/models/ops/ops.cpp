@@ -354,8 +354,49 @@ void moe_ffn(const MoeParams& p, const float* x, float* out,
     const int K = std::min(p.top_k, E);
     const int64_t I = p.inter;
 
-    std::vector<float> probs((size_t)E, 0.f);
-    host.host_gemv(*p.router, x, probs.data());
+    // 全 GPU 路径（Metal）：router+top-k+专家门控+down 加权累加一次编排，
+    // 无 CPU 往返/无 flush；成功后整层 MoE 结束（Gemma4 无 shared 分支）。
+    if (p.full_fn != nullptr && p.router != nullptr && p.gate_up != nullptr &&
+        p.down != nullptr && p.router_scale != nullptr &&
+        p.pre_norm_w != nullptr && p.per_expert_scale != nullptr &&
+        p.gelu_gate && p.sh_down == nullptr && K <= 16) {
+        MoeFullParams fp;
+        fp.router = p.router;
+        fp.gate_up = p.gate_up;
+        fp.down = p.down;
+        fp.router_scale = p.router_scale;
+        fp.pre_norm_w = p.pre_norm_w;
+        fp.per_expert_scale = p.per_expert_scale;
+        fp.x = x;
+        fp.out = out;
+        fp.hidden = p.hidden;
+        fp.inter = (int)I;
+        fp.n_experts = E;
+        fp.top_k = K;
+        fp.eps = p.eps;
+        fp.gelu_gate = p.gelu_gate;
+        if (p.full_fn(p.gemv_ctx, fp)) return;
+    }
+
+    // Gemma4：router 输入先过无权重 RMSNorm * 1/sqrt(H) * router.scale
+    //（Qwen4 router_scale == nullptr，直接用 x）。
+    // rtmp/probs 用 FBuf：注册 Metal 共享内存，router 投影可走后端 gemv。
+    static thread_local FBuf rtmp, probs;
+    const float* rinput = x;
+    if (p.router_scale != nullptr) {
+        rtmp.assign((size_t)p.hidden, 0.f);
+        duma::ref::rmsnorm_plain(x, p.hidden, p.eps, rtmp.data());
+        for (int i = 0; i < p.hidden; ++i)
+            rtmp[(size_t)i] *= p.router_inv_sqrt * p.router_scale[i];
+        rinput = rtmp.data();
+    }
+    probs.assign((size_t)E, 0.f);
+    if (p.gemv_fn != nullptr) {
+        p.gemv_fn(p.gemv_ctx, *p.router, rinput, probs.data());
+        duma::metal::flush();   // CPU 读 router 输出前等 GPU 完成
+    } else {
+        host.host_gemv(*p.router, rinput, probs.data());
+    }
     duma::ref::softmax_row(probs.data(), E, probs.data());
 
     std::vector<int> order((size_t)E);
@@ -368,50 +409,172 @@ void moe_ffn(const MoeParams& p, const float* x, float* out,
     for (int j = 0; j < K; ++j) wsum += probs[(size_t)order[(size_t)j]];
     if (wsum <= 0.f) wsum = 1.f;
 
-    std::fill(out, out + p.hidden, 0.f);
-    std::vector<float> gu((size_t)2 * I), eout((size_t)p.hidden);
-    for (int j = 0; j < K; ++j) {
-        const int e = order[(size_t)j];
-        const float w = probs[(size_t)e] / wsum;
-        std::fill(gu.begin(), gu.end(), 0.f);
-        if (p.gate_up != nullptr) {
-            host.host_gemv(
-                host.host_wmat_rows(*p.gate_up, (int64_t)e * 2 * I, 2 * I), x,
-                gu.data());
-        } else {
-            host.host_gemv2(host.host_wmat_rows(*p.gate, (int64_t)e * I, I),
-                            host.host_wmat_rows(*p.up, (int64_t)e * I, I), x,
-                            gu.data(), gu.data() + I);
+    // 专家输入先过 plain RMSNorm(x, pre_norm_w)（无 = 直接用 x）。
+    // xin 用 FBuf：页对齐并注册 Metal 共享内存，供 GPU gemv 直接读。
+    static thread_local FBuf xin;
+    const float* ex_in = x;
+    if (p.pre_norm_w != nullptr) {
+        xin.assign((size_t)p.hidden, 0.f);
+        duma::ref::rmsnorm_gated(x, p.pre_norm_w, p.hidden, p.eps, xin.data());
+        ex_in = xin.data();
+    }
+
+    // 专家 down_proj 每专家行数 = down.rows / n_experts（真实 HF 为 H，
+    // 即 (n_expert, H, ffn) 布局；不能按 ffn 切行）
+    const int64_t dn_rows = p.down->rows / E;
+    const bool batch_cb = p.gemv_fn != nullptr && p.gate_up != nullptr;
+
+    // 融合专家路径（Metal）：K <= 16 且 gelu_gate 时一次完成 gate_up +
+    // GELU + down + 加权累加，整层 MoE 只剩 router 处的 1 次 flush。
+    bool experts_done = false;
+    if (p.expert_fn != nullptr && p.gate_up != nullptr && p.down != nullptr &&
+        p.gelu_gate && K <= 16) {
+        int ids[16];
+        float wts[16];
+        for (int j = 0; j < K; ++j) {
+            const int e = order[(size_t)j];
+            ids[j] = e;
+            float w = probs[(size_t)e] / wsum;
+            if (p.per_expert_scale != nullptr)
+                w *= p.per_expert_scale[e];
+            wts[j] = w;
         }
-        duma::ref::swiglu_chunk(gu.data(), I, 0, I);
-        std::fill(eout.begin(), eout.end(), 0.f);
-        // 专家 down_proj 每专家行数 = down.rows / n_experts（真实 HF 为 H，
-        // 即 (n_expert, H, ffn) 布局；不能按 ffn 切行）
-        const int64_t dn_rows = p.down->rows / E;
-        host.host_gemv(host.host_wmat_rows(*p.down, (int64_t)e * dn_rows,
-                                           dn_rows),
-                       gu.data(), eout.data());
-        for (int i = 0; i < p.hidden; ++i) out[i] += w * eout[(size_t)i];
+        experts_done = p.expert_fn(p.gemv_ctx, *p.gate_up, *p.down, ex_in,
+                                   p.hidden, (int)I, K, ids, wts, out);
+    }
+
+    if (experts_done) {
+        // out 已由 GPU 融合内核覆盖写（挂起在批处理中，无需 flush）
+    } else if (batch_cb) {
+        // 后端批处理：K 个专家的 gate_up 投影连续编码，Metal 下激活与加权
+        // 累加也在 GPU 上完成（act_fn / axpy_fn），整层 MoE 无 CPU 往返、
+        // 不产生 flush；回调不可用时 flush 后回退 CPU 路径。
+        static thread_local FBuf gu_all, eo_all;
+        const size_t gu_e = (size_t)2 * I;
+        gu_all.assign((size_t)K * gu_e, 0.f);
+        for (int j = 0; j < K; ++j) {
+            const int e = order[(size_t)j];
+            const WeightRef ww =
+                host.host_wmat_rows(*p.gate_up, (int64_t)e * 2 * I, 2 * I);
+            p.gemv_fn(p.gemv_ctx, ww, ex_in,
+                      gu_all.data() + (size_t)j * gu_e);
+        }
+        bool act_gpu = false;
+        if (p.act_fn != nullptr) {
+            act_gpu = true;
+            for (int j = 0; j < K; ++j) {
+                if (!p.act_fn(p.gemv_ctx, gu_all.data() + (size_t)j * gu_e,
+                              (int)I, p.gelu_gate)) {
+                    act_gpu = false;
+                    break;
+                }
+            }
+        }
+        if (!act_gpu) {
+            duma::metal::flush();   // CPU 读 gate_up 结果前等 GPU 完成
+            for (int j = 0; j < K; ++j) {
+                float* gu = gu_all.data() + (size_t)j * gu_e;
+                if (p.gelu_gate) {
+                    for (int64_t i = 0; i < I; ++i)
+                        gu[i] = duma::ref::gelu_tanh(gu[i]) * gu[I + i];
+                } else {
+                    duma::ref::swiglu_chunk(gu, I, 0, I);
+                }
+            }
+        }
+        eo_all.assign((size_t)K * (size_t)p.hidden, 0.f);
+        for (int j = 0; j < K; ++j) {
+            const int e = order[(size_t)j];
+            const WeightRef ww =
+                host.host_wmat_rows(*p.down, (int64_t)e * dn_rows, dn_rows);
+            p.gemv_fn(p.gemv_ctx, ww, gu_all.data() + (size_t)j * gu_e,
+                      eo_all.data() + (size_t)j * (size_t)p.hidden);
+        }
+        bool acc_gpu = false;
+        if (p.axpy_fn != nullptr) {
+            acc_gpu = true;
+            for (int j = 0; j < K; ++j) {
+                const int e = order[(size_t)j];
+                float w = probs[(size_t)e] / wsum;
+                if (p.per_expert_scale != nullptr)
+                    w *= p.per_expert_scale[e];
+                if (!p.axpy_fn(p.gemv_ctx, out,
+                               eo_all.data() + (size_t)j * (size_t)p.hidden,
+                               p.hidden, w, j == 0)) {
+                    acc_gpu = false;
+                    break;
+                }
+            }
+        }
+        if (!acc_gpu) {
+            duma::metal::flush();   // CPU 读 down 结果前等 GPU 完成
+            std::fill(out, out + p.hidden, 0.f);
+            for (int j = 0; j < K; ++j) {
+                const int e = order[(size_t)j];
+                float w = probs[(size_t)e] / wsum;
+                if (p.per_expert_scale != nullptr)
+                    w *= p.per_expert_scale[e];
+                const float* eo =
+                    eo_all.data() + (size_t)j * (size_t)p.hidden;
+                for (int i = 0; i < p.hidden; ++i) out[i] += w * eo[i];
+            }
+        }
+    } else {
+        std::fill(out, out + p.hidden, 0.f);
+        std::vector<float> gu((size_t)2 * I), eout((size_t)p.hidden);
+        for (int j = 0; j < K; ++j) {
+            const int e = order[(size_t)j];
+            float w = probs[(size_t)e] / wsum;
+            if (p.per_expert_scale != nullptr)
+                w *= p.per_expert_scale[e];
+            std::fill(gu.begin(), gu.end(), 0.f);
+            if (p.gate_up != nullptr) {
+                host.host_gemv(
+                    host.host_wmat_rows(*p.gate_up, (int64_t)e * 2 * I, 2 * I),
+                    ex_in, gu.data());
+            } else {
+                host.host_gemv2(host.host_wmat_rows(*p.gate, (int64_t)e * I, I),
+                                host.host_wmat_rows(*p.up, (int64_t)e * I, I),
+                                ex_in, gu.data(), gu.data() + I);
+            }
+            if (p.gelu_gate) {
+                for (int64_t i = 0; i < I; ++i)
+                    gu[(size_t)i] =
+                        duma::ref::gelu_tanh(gu[(size_t)i]) * gu[(size_t)(I + i)];
+            } else {
+                duma::ref::swiglu_chunk(gu.data(), I, 0, I);
+            }
+            std::fill(eout.begin(), eout.end(), 0.f);
+            host.host_gemv(host.host_wmat_rows(*p.down, (int64_t)e * dn_rows,
+                                               dn_rows),
+                           gu.data(), eout.data());
+            for (int i = 0; i < p.hidden; ++i) out[i] += w * eout[(size_t)i];
+        }
     }
 
     // shared expert：SwiGLU 输出乘 sigmoid(shared_expert_gate · x)
-    const int64_t SH = p.sh_gate_up != nullptr ? p.sh_gate_up->rows / 2
-                                               : p.sh_gate->rows;
-    std::vector<float> sgu((size_t)2 * SH, 0.f);
-    if (p.sh_gate_up != nullptr) {
-        host.host_gemv(*p.sh_gate_up, x, sgu.data());
-    } else {
-        host.host_gemv2(*p.sh_gate, *p.sh_up, x, sgu.data(), sgu.data() + SH);
+    // （Gemma4 的共享分支是独立 dense MLP + 独立 norm，不走这里）
+    if (p.sh_down != nullptr) {
+        const int64_t SH = p.sh_gate_up != nullptr ? p.sh_gate_up->rows / 2
+                                                   : p.sh_gate->rows;
+        std::vector<float> sgu((size_t)2 * SH, 0.f);
+        if (p.sh_gate_up != nullptr) {
+            host.host_gemv(*p.sh_gate_up, x, sgu.data());
+        } else {
+            host.host_gemv2(*p.sh_gate, *p.sh_up, x, sgu.data(),
+                            sgu.data() + SH);
+        }
+        duma::ref::swiglu_chunk(sgu.data(), SH, 0, SH);
+        std::vector<float> sout((size_t)p.hidden, 0.f);
+        host.host_gemv(*p.sh_down, sgu.data(), sout.data());
+        float gsc = dot_f32(p.sh_gate_v, x, p.hidden);
+        gsc = duma::ref::sigmoid(gsc);
+        tp.parallel_chunks((int)std::min<int64_t>(tp.num_workers(), 8),
+                           p.hidden, [&](int64_t i0, int64_t i1) {
+                               for (int64_t i = i0; i < i1; ++i)
+                                   out[i] += sout[(size_t)i] * gsc;
+                           });
     }
-    duma::ref::swiglu_chunk(sgu.data(), SH, 0, SH);
-    std::vector<float> sout((size_t)p.hidden, 0.f);
-    host.host_gemv(*p.sh_down, sgu.data(), sout.data());
-    float gsc = dot_f32(p.sh_gate_v, x, p.hidden);
-    gsc = duma::ref::sigmoid(gsc);
-    tp.parallel_chunks((int)std::min<int64_t>(tp.num_workers(), 8), p.hidden,
-                       [&](int64_t i0, int64_t i1) {
-        for (int64_t i = i0; i < i1; ++i) out[i] += sout[(size_t)i] * gsc;
-    });
 }
 
 // ---------------------------------------------------------------------------

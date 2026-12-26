@@ -104,6 +104,9 @@ private:
         // attention（共享层只有 q/o 投影）
         WMat q_proj;              // (nh*hd, H)
         WMat k_proj, v_proj;      // (nk*hd, H)，仅 has_kv
+        // attention_k_eq_v：full 层无 v_proj，V 复用 K 投影（V 过无权重
+        // RMSNorm，K 过带权 k_norm + RoPE）
+        bool k_eq_v = false;
         WMat o_proj;              // (H, nh*hd)
         std::vector<float> q_norm;            // (hd,)
         std::vector<float> k_norm;            // (hd,)，仅 has_kv
@@ -114,6 +117,18 @@ private:
         // 四个层内 norm（plain w RMSNorm）
         std::vector<float> input_ln, post_attn_ln;
         std::vector<float> pre_ff_ln, post_ff_ln;
+        // MoE 块（Gemma4 26B-A4B）：额外三个 norm +
+        //   dense 分支 pre_ff_ln -> MLP -> post_ff_ln_1
+        //   moe   分支 pre_ff_ln_2 -> experts -> post_ff_ln_2
+        //   两支求和后 post_ff_ln -> 残差
+        std::vector<float> pre_ff_ln_2, post_ff_ln_1, post_ff_ln_2;
+        bool  has_moe  = false;
+        int   moe_inter = 0;
+        WMat  router_proj;                 // (E, H)
+        std::vector<float> router_scale;   // (H,)
+        std::vector<float> per_expert_scale; // (E,)
+        WMat  ex_gate_up;                  // (E*2*Ie, H) 行主序展平
+        WMat  ex_down;                     // (E*H, Ie)  行主序展平
         // PLE（per-layer embedding）
         WMat ple_gate;            // (ple_dim, H)
         WMat ple_proj;            // (H, ple_dim)

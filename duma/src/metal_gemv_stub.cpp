@@ -51,6 +51,18 @@ bool scale(float*, uint32_t, float) { return false; }
 bool geglu(float*, const float*, const float*, uint32_t, uint32_t) {
     return false;
 }
+bool axpy_scaled(float*, const float*, uint32_t, float, bool) {
+    return false;
+}
+bool moe_gate_up_geglu_q4k(const uint8_t*, const float*, float*, uint32_t,
+                           uint32_t, const uint32_t*, uint32_t) {
+    return false;
+}
+bool moe_down_mix_q4_0(const uint8_t*, const float*, float*, uint32_t,
+                       uint32_t, const uint32_t*, const float*, uint32_t) {
+    return false;
+}
+bool moe_router_gate_up_down(const MoeArgs&) { return false; }
 
 bool deltanet_step(const DeltaNetArgs&) { return false; }
 

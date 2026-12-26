@@ -37,8 +37,18 @@
 // 重解码时被覆写，快照/回退语义天然成立。
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "common/log.h"
 #include "duma/reference_ops.h"
@@ -48,6 +58,31 @@
 #include "src/models/gemma/gemma4.h"
 
 namespace lhm {
+
+// 3D 专家权重（[E, R, C]）按行主序展平为 (E*R, C) 的零拷贝 WMat：
+// 第 e 个专家占 [e*R, (e+1)*R) 行，每行宽 C（与 lhm 量化/反量化块对齐）。
+// 2D 张量照常返回 (rows, cols)。
+static ModelBase::WMat find_wmat_flat(const LmfReader& lmf,
+                                      const std::string& name) {
+    ModelBase::WMat w;
+    for (const auto& t : lmf.tensors()) {
+        if (t.name != name) continue;
+        if (t.dims.size() != 2 && t.dims.size() != 3) return w;
+        int64_t rows = t.dims[0];
+        if (t.dims.size() == 3) rows *= t.dims[1];
+        const int64_t cols = t.dims.back();
+        if (rows <= 0 || cols <= 0) return w;
+        uint64_t bytes = 0;
+        const void* data = lmf.tensor_data(name, &bytes);
+        if (!data) return w;
+        w.data  = (const uint8_t*)data;
+        w.dtype = t.dtype;
+        w.rows  = rows;
+        w.cols  = cols;
+        return w;
+    }
+    return w;
+}
 
 // ---------------------------------------------------------------------------
 // config 解析（Gemma4 特有键；通用键见 Model::parse_config）
@@ -80,6 +115,22 @@ ModelConfig Gemma4::parse_config(const LmfReader& lmf) const {
         c.hidden_size_per_layer_input = (int)v;
     if (lmf.get_int("model.vocab_size_per_layer_input", v))
         c.vocab_size_per_layer_input = (int)v;
+    // full_attention 层 kv heads / attention_k_eq_v
+    if (lmf.get_int("model.num_global_key_value_heads", v) && v > 0)
+        c.num_global_key_value_heads = (int)v;
+    if (lmf.get_int("model.attention_k_eq_v", v))
+        c.attention_k_eq_v = (int)v;
+    // MoE 块（26B-A4B）：num_experts / top_k_experts / moe_intermediate_size
+    if (lmf.get_int("model.num_experts", v))
+        c.n_experts = (int)v;
+    if (lmf.get_int("model.top_k_experts", v))
+        c.n_experts_per_tok = (int)v;
+    if (lmf.get_int("model.num_experts_per_tok", v) && c.n_experts_per_tok == 0)
+        c.n_experts_per_tok = (int)v;
+    if (lmf.get_int("model.enable_moe_block", v))
+        c.enable_moe_block = (int)v;
+    if (lmf.get_int("model.moe_intermediate_size", v))
+        c.moe_intermediate_size = (int)v;
     // softcapping（<= 0 关闭）
     if (lmf.get_float("model.attn_logit_softcapping", d))
         c.attn_logit_softcapping = d;
@@ -203,10 +254,19 @@ bool Gemma4::init(const ModelConfig& cfg, const std::string& backend) {
         // 逐层维度
         L.hd     = L.full_attn ? hd_f_ : hd_s_;
         L.nh     = nh;
-        L.nk     = nk;
-        L.kv_dim = nk * L.hd;
+        // full_attention 层可用更少 KV heads（num_global_key_value_heads）
+        L.nk     = (L.full_attn && cfg_.num_global_key_value_heads > 0)
+                       ? cfg_.num_global_key_value_heads : nk;
+        if (L.nk <= 0 || nh % L.nk != 0) {
+            LHM_ERROR("gemma4::init: 层 {} n_heads={} 不是 n_kv_heads={} 的"
+                      "整数倍", li, nh, L.nk);
+            return false;
+        }
+        L.kv_dim = L.nk * L.hd;
         L.inter  = cfg_.intermediate_size *
                    ((cfg_.use_double_wide_mlp && !L.has_kv) ? 2 : 1);
+        L.has_moe  = cfg_.enable_moe_block != 0 && cfg_.n_experts > 0;
+        L.moe_inter = cfg_.moe_intermediate_size;
         if (L.has_kv) {
             L.k_cache.assign((size_t)(ctx_len * L.kv_dim), 0.f);
             L.v_cache.assign((size_t)(ctx_len * L.kv_dim), 0.f);
@@ -219,6 +279,18 @@ bool Gemma4::init(const ModelConfig& cfg, const std::string& backend) {
                 LHM_ERROR("gemma4::init: 共享层 {} 找不到同类型源层", li);
                 return false;
             }
+        }
+    }
+
+    if (cfg_.enable_moe_block != 0 && cfg_.n_experts > 0) {
+        if (cfg_.n_experts_per_tok <= 0 ||
+            cfg_.n_experts_per_tok > cfg_.n_experts ||
+            cfg_.moe_intermediate_size <= 0) {
+            LHM_ERROR("gemma4::init: MoE 配置非法 "
+                      "(experts={} top_k={} moe_inter={})",
+                      cfg_.n_experts, cfg_.n_experts_per_tok,
+                      cfg_.moe_intermediate_size);
+            return false;
         }
     }
 
@@ -279,6 +351,39 @@ bool Gemma4::init_device_state() {
              ok ? "-" : state_.error());
     if (ok) rope_pos_ = -1;
     return ok;
+}
+
+// 顺序预读 lmf 文件填充页缓存：大模型 mmap 权重首次访问若逐页触发
+// major fault（GPU/CPU fault 路径），实测 1.6GB 有效权重也要数秒；
+// 顺序大块读可跑满磁盘带宽。仅在物理内存足以容纳整个文件（留 8GB
+// 余量）时启用，避免小内存机器用页缓存挤占系统内存；失败无副作用。
+static void prefetch_file_to_cache(const std::string& path, uint64_t size) {
+    if (size == 0) return;
+    uint64_t phys = 0;
+#if defined(__APPLE__)
+    size_t len = sizeof(phys);
+    if (sysctlbyname("hw.memsize", &phys, &len, nullptr, 0) != 0) phys = 0;
+#elif defined(_SC_PHYS_PAGES)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long psz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psz > 0) phys = (uint64_t)pages * (uint64_t)psz;
+#endif
+    if (phys != 0 && size + (8ull << 30) > phys) return;
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr size_t kChunk = 4u << 20;
+    std::vector<char> buf(kChunk);
+    uint64_t total = 0;
+    while (true) {
+        const ssize_t n = ::read(fd, buf.data(), kChunk);
+        if (n <= 0) break;
+        total += (uint64_t)n;
+    }
+    ::close(fd);
+    LHM_DEBUG("gemma4: prefetch {} MB in {:.1f} ms", total >> 20,
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t0).count());
 }
 
 bool Gemma4::load_weights(const LmfReader& lmf) {
@@ -362,13 +467,18 @@ bool Gemma4::load_weights(const LmfReader& lmf) {
             return false;
         if (L.has_kv) {
             L.k_proj = find_wmat(lmf, q + "k_proj.weight");
+            if (L.k_proj.rows != L.kv_dim || L.k_proj.cols != H) {
+                LHM_ERROR("gemma4: {} k_proj 尺寸不符 ({}x{}, 期望 {}x{})",
+                          p, L.k_proj.rows, L.k_proj.cols, L.kv_dim, H);
+                return false;
+            }
             L.v_proj = find_wmat(lmf, q + "v_proj.weight");
-            if (L.k_proj.rows != L.kv_dim || L.k_proj.cols != H ||
-                L.v_proj.rows != L.kv_dim || L.v_proj.cols != H) {
-                LHM_ERROR("gemma4: {} k/v_proj 尺寸不符 ({}x{}/{}x{}, 期望 "
-                          "{}x{})",
-                          p, L.k_proj.rows, L.k_proj.cols, L.v_proj.rows,
-                          L.v_proj.cols, L.kv_dim, H);
+            if (L.v_proj.rows == 0 && cfg_.attention_k_eq_v != 0) {
+                // attention_k_eq_v：该层省略 v_proj，V 复用 K 投影
+                L.k_eq_v = true;
+            } else if (L.v_proj.rows != L.kv_dim || L.v_proj.cols != H) {
+                LHM_ERROR("gemma4: {} v_proj 尺寸不符 ({}x{}, 期望 {}x{})",
+                          p, L.v_proj.rows, L.v_proj.cols, L.kv_dim, H);
                 return false;
             }
             if (!load_f32vec(lmf, q + "k_norm.weight", L.k_norm) ||
@@ -389,6 +499,60 @@ bool Gemma4::load_weights(const LmfReader& lmf) {
                       L.up_proj.cols, L.down_proj.rows, L.down_proj.cols,
                       L.inter);
             return false;
+        }
+
+        // ---- MoE 块（26B-A4B）-------------------------------------------
+        // 每层 = shared dense MLP（上面那套）+ top-k 专家块：
+        //   router：rmsnorm(attn_out) * H^-0.5 * router.scale → router.proj
+        //           → softmax 全专家 → top-k → top-k 内重归一
+        //   experts：pre_ff_ln_2 归一后的输入 → gate_up_proj（gelu_tanh 门控）
+        //           → down_proj * per_expert_scale[e] 加权求和
+        if (L.has_moe) {
+            const int E  = c.n_experts;
+            const int Ie = L.moe_inter;
+            L.router_proj = find_wmat(lmf, p + "router.proj.weight");
+            if (L.router_proj.rows != E || L.router_proj.cols != H) {
+                LHM_ERROR("gemma4: {} router.proj 尺寸不符 ({}x{}, 期望 {}x{})",
+                          p, L.router_proj.rows, L.router_proj.cols, E, H);
+                return false;
+            }
+            if (!load_f32vec(lmf, p + "router.scale", L.router_scale) ||
+                (int)L.router_scale.size() != H) {
+                LHM_ERROR("gemma4: {} router.scale 缺失或尺寸不符", p);
+                return false;
+            }
+            if (!load_f32vec(lmf, p + "router.per_expert_scale",
+                             L.per_expert_scale) ||
+                (int)L.per_expert_scale.size() != E) {
+                LHM_ERROR("gemma4: {} router.per_expert_scale 缺失或尺寸不符",
+                          p);
+                return false;
+            }
+            L.ex_gate_up = find_wmat_flat(lmf, p + "experts.gate_up_proj");
+            L.ex_down    = find_wmat_flat(lmf, p + "experts.down_proj");
+            if (L.ex_gate_up.rows != (int64_t)E * 2 * Ie ||
+                L.ex_gate_up.cols != H ||
+                L.ex_down.rows != (int64_t)E * H ||
+                L.ex_down.cols != Ie) {
+                LHM_ERROR("gemma4: {} 专家权重尺寸不符 "
+                          "(gate_up {}x{}, down {}x{}, 期望 {}x{} / {}x{})",
+                          p, L.ex_gate_up.rows, L.ex_gate_up.cols,
+                          L.ex_down.rows, L.ex_down.cols, (int64_t)E * 2 * Ie,
+                          H, (int64_t)E * H, Ie);
+                return false;
+            }
+            if (!load_f32vec(lmf, p + "pre_feedforward_layernorm_2.weight",
+                             L.pre_ff_ln_2) ||
+                !load_f32vec(lmf, p + "post_feedforward_layernorm_1.weight",
+                             L.post_ff_ln_1) ||
+                !load_f32vec(lmf, p + "post_feedforward_layernorm_2.weight",
+                             L.post_ff_ln_2) ||
+                (int)L.pre_ff_ln_2.size() != H ||
+                (int)L.post_ff_ln_1.size() != H ||
+                (int)L.post_ff_ln_2.size() != H) {
+                LHM_ERROR("gemma4: {} MoE 额外 norm 缺失或尺寸不符", p);
+                return false;
+            }
         }
 
         // ---- PLE 每层张量 -------------------------------------------------
@@ -424,9 +588,21 @@ bool Gemma4::load_weights(const LmfReader& lmf) {
 
     // CUDA 设备驻留状态（KV cache / 逐层 norm / 双 RoPE 表）。失败则
     // 整体回落 host 执行器（gemv 仍走 GPU），不出现状态分裂。
+    // CUDA 设备驻留路径当前仅覆盖 e2b 形态（无 MoE、统一 KV heads、
+    // 独立 v_proj）。26B-A4B 含 MoE 专家块 / full 层更少 KV heads /
+    // k_eq_v（无 v_proj），CUDA 设备 kernel 未覆盖 → 显式告警并回落
+    // host 执行器（输出正确，不静默算错）。
+    const bool device_eligible =
+        !(cfg_.enable_moe_block != 0 && cfg_.n_experts > 0) &&
+        cfg_.attention_k_eq_v == 0 && cfg_.num_global_key_value_heads == 0;
     if (kernels::gemv_active(duma::BackendKind::Cuda)) {
-        if (!init_device_state())
-            LHM_WARN("gemma4: L0 设备状态初始化失败，CUDA 设备图不可用");
+        if (device_eligible) {
+            if (!init_device_state())
+                LHM_WARN("gemma4: L0 设备状态初始化失败，CUDA 设备图不可用");
+        } else {
+            LHM_WARN("gemma4: 模型含 MoE / 异构 KV heads / k_eq_v，"
+                     "CUDA 设备图暂不支持，回落 host 执行器");
+        }
     }
     // 权重与持久状态就位后构建计算图（唯一执行路径）；finalize / 计划
     // 冻结失败即加载失败，绝不退化成手写 step。
@@ -458,6 +634,17 @@ bool Gemma4::load_weights(const LmfReader& lmf) {
                 return false;
             }
         }
+    }
+    if (host_kind_ == duma::BackendKind::Metal && graph_ready_) {
+        // 先顺序预读文件到页缓存（受内存余量保护），再 warmup forward
+        // 编译全部 Metal pipeline 并触页；把冷启动成本从首 prompt 前移，
+        // 之后每条 prompt 的 prefill 都保持满速。
+        prefetch_file_to_cache(lmf.path(), lmf.mmap_size());
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)forward(std::vector<int>{1}, 0);
+        LHM_INFO("gemma4: metal warmup forward {:.1f} ms",
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0).count());
     }
     return true;
 }
@@ -497,6 +684,9 @@ int64_t Gemma4::runtime_memory() const {
         bytes += f32bytes(L.pre_ff_ln) + f32bytes(L.post_ff_ln);
         bytes += f32bytes(L.q_norm) + f32bytes(L.k_norm);
         bytes += f32bytes(L.post_ple_norm);
+        bytes += f32bytes(L.pre_ff_ln_2) + f32bytes(L.post_ff_ln_1) +
+                 f32bytes(L.post_ff_ln_2);
+        bytes += f32bytes(L.router_scale) + f32bytes(L.per_expert_scale);
         bytes += f32bytes(L.k_cache) + f32bytes(L.v_cache);
     }
     // 激活缓冲由计算图 MemoryPlane 承担：按图槽位总量计入运行期内存。
@@ -526,8 +716,10 @@ int64_t Gemma4::ctx_kv_bytes_per_token(const ModelConfig& c) const {
         else
             full = ((li + 1) % 5) == 0;
         const int hd = full ? hd_f : hd_s;
-        bytes += 2 * (int64_t)c.n_kv_heads * (int64_t)hd *
-                 (int64_t)sizeof(float);
+        const int nk = (full && c.num_global_key_value_heads > 0)
+                           ? c.num_global_key_value_heads
+                           : c.n_kv_heads;
+        bytes += 2 * (int64_t)nk * (int64_t)hd * (int64_t)sizeof(float);
     }
     return bytes;
 }
@@ -668,9 +860,15 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         int k = -1, v = -1;
         if (L.has_kv) {
             k = b.alloc((size_t)kv_dim);
-            v = b.alloc((size_t)kv_dim);
             emit(OpType::Gemv, {h}, {k}, mat(L.k_proj));
-            emit(OpType::Gemv, {h}, {v}, mat(L.v_proj));
+            if (L.k_eq_v) {
+                // attention_k_eq_v：无 v_proj，V 输入直接复用 K 投影槽
+                //（kernel 内 K 走带权 k_norm+RoPE，V 走无权重 RMSNorm）
+                v = k;
+            } else {
+                v = b.alloc((size_t)kv_dim);
+                emit(OpType::Gemv, {h}, {v}, mat(L.v_proj));
+            }
             kv_slots[(size_t)li] = {k, v};
         } else {
             k = kv_slots[(size_t)L.kv_src].first;
@@ -733,27 +931,67 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         }
         emit(OpType::ResidualAdd, {x, ob}, {x}, ElemAttrs{H});
 
-        // ---- GeGLU MLP --------------------------------------------------
-        int h2 = b.alloc(H);
-        {
-            kernels::DeviceView v;
-            if (dev) v.norm_w = state_.l_pre_ff_ln(li);
-            emit(OpType::RMSNorm, {x}, {h2}, norm_attrs(L.pre_ff_ln, H),
-                 {}, v);
+        // ---- FFN：dense GeGLU / MoE 块（shared MLP + top-k 专家）--------
+        if (L.has_moe) {
+            // shared dense 分支：pre_ff_ln → GeGLU MLP → post_ff_ln_1
+            int h2 = b.alloc(H);
+            emit(OpType::RMSNorm, {x}, {h2}, norm_attrs(L.pre_ff_ln, H));
+            int gu = b.alloc((size_t)2 * I);
+            emit(OpType::Gemv2, {h2}, {gu}, mat(L.gate_proj, &L.up_proj));
+            emit(OpType::GeGLU, {gu, gu}, {gu}, GluAttrs{I, I});
+            int ob2 = b.alloc(H);
+            emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
+            emit(OpType::RMSNorm, {ob2}, {ob2},
+                 norm_attrs(L.post_ff_ln_1, H));
+
+            // MoE 分支：router 作用在 attn_out(x) 上；专家输入在 kernel 内
+            // 过 pre_ff_ln_2（plain w RMSNorm），专家激活 gelu_tanh
+            int ob3 = b.alloc(H);
+            MoeAttrs mp;
+            mp.hidden    = H;
+            mp.inter     = L.moe_inter;
+            mp.n_experts = c.n_experts;
+            mp.top_k     = std::min(c.n_experts_per_tok, c.n_experts);
+            mp.router    = &L.router_proj;
+            mp.gate_up   = &L.ex_gate_up;
+            mp.down      = &L.ex_down;
+            mp.router_scale     = L.router_scale.data();
+            mp.router_inv_sqrt  = 1.f / std::sqrt((float)H);
+            mp.pre_norm_w       = L.pre_ff_ln_2.data();
+            mp.eps              = eps;
+            mp.per_expert_scale = L.per_expert_scale.data();
+            mp.gelu_gate        = true;
+            emit(OpType::MoeFfn, {x}, {ob3}, mp);
+            emit(OpType::RMSNorm, {ob3}, {ob3},
+                 norm_attrs(L.post_ff_ln_2, H));
+
+            // 两支求和 → post_ff_ln → 残差
+            emit(OpType::ResidualAdd, {ob2, ob3}, {ob2}, ElemAttrs{H});
+            emit(OpType::RMSNorm, {ob2}, {ob2},
+                 norm_attrs(L.post_ff_ln, H));
+            emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H});
+        } else {
+            int h2 = b.alloc(H);
+            {
+                kernels::DeviceView v;
+                if (dev) v.norm_w = state_.l_pre_ff_ln(li);
+                emit(OpType::RMSNorm, {x}, {h2}, norm_attrs(L.pre_ff_ln, H),
+                     {}, v);
+            }
+            int gu = b.alloc((size_t)2 * I);
+            emit(OpType::Gemv2, {h2}, {gu}, mat(L.gate_proj, &L.up_proj));
+            // 原地：gate 段 = gelu(gate) * up（up 在槽内偏移 I 处）
+            emit(OpType::GeGLU, {gu, gu}, {gu}, GluAttrs{I, I});
+            int ob2 = b.alloc(H);
+            emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
+            {
+                kernels::DeviceView v;
+                if (dev) v.norm_w = state_.l_post_ff_ln(li);
+                emit(OpType::RMSNorm, {ob2}, {ob2},
+                     norm_attrs(L.post_ff_ln, H), {}, v);
+            }
+            emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H});
         }
-        int gu = b.alloc((size_t)2 * I);
-        emit(OpType::Gemv2, {h2}, {gu}, mat(L.gate_proj, &L.up_proj));
-        // 原地：gate 段 = gelu(gate) * up（up 在槽内偏移 I 处）
-        emit(OpType::GeGLU, {gu, gu}, {gu}, GluAttrs{I, I});
-        int ob2 = b.alloc(H);
-        emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
-        {
-            kernels::DeviceView v;
-            if (dev) v.norm_w = state_.l_post_ff_ln(li);
-            emit(OpType::RMSNorm, {ob2}, {ob2}, norm_attrs(L.post_ff_ln, H),
-                 {}, v);
-        }
-        emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H});
 
         // ---- PLE（per-layer embedding）----------------------------------
         if (ple_dim_ > 0) {
@@ -1179,11 +1417,15 @@ Gemma4::~Gemma4() = default;
 // chat 模板
 // ---------------------------------------------------------------------------
 std::string Gemma4::build_chat_prompt(const std::string& user_text) const {
-    // Gemma4 canonical chat template（简化：无 system/tools/thinking）：
+    // Gemma4 canonical chat template（简化：无 system/tools）：
     //   <bos><|turn>user\n{text}<turn|>\n<|turn>model\n
+    //   <|channel>thought\n<channel|>
     //（<bos> 为特殊 token，由 tokenizer 特殊符号匹配转为 id 2）
+    // enable_thinking=false（默认）时官方模板会在 model 段预填空的
+    // thought 通道（闭合），模型视思考已结束直接输出正文；缺少这段
+    // 预填会让模型自己生成 <|channel>thought\n<channel|> 标签。
     return "<bos><|turn>user\n" + user_text +
-           "<turn|>\n<|turn>model\n";
+           "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
 }
 
 } // namespace lhm
