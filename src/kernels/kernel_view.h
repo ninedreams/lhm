@@ -23,6 +23,9 @@ struct DeviceView {
     float* v_cache         = nullptr;
     float* dn_state        = nullptr;
     float* dn_conv_hist    = nullptr;
+    // 节点专属 RoPE 表（Gemma4 full/sliding 双表；nullptr = 用 ExecContext）
+    const float* rope_cos  = nullptr;
+    const float* rope_sin  = nullptr;
 };
 
 // 与原 dump() 的 devmask 位序一致（诊断位，不含地址）。
@@ -30,6 +33,7 @@ inline unsigned dev_mask(const DeviceView& v) {
     const void* const p[] = {
         v.norm_w, v.q_norm_w, v.k_norm_w, v.conv_w, v.a_log, v.dt_bias,
         v.gnorm, v.k_cache, v.v_cache, v.dn_state, v.dn_conv_hist,
+        v.rope_cos, v.rope_sin,
     };
     unsigned m = 0;
     for (size_t i = 0; i < sizeof(p) / sizeof(p[0]); ++i)

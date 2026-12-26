@@ -109,17 +109,11 @@ bool Gemma4::init(const ModelConfig& cfg, const std::string& backend) {
              "dtypes={:#x}", backend, (int)kind,
              cap.available ? "true" : "false",
              cap.device_resident ? "true" : "false", cap.gemv_dtypes);
-    // 后端契约：Gemma4 只有 host 内核（Metal 统一内存可直读权重），
-    // 没有设备执行器。设备驻留后端（CUDA）的权重/状态在显存、主机侧
-    // 读不到 → 必须显式失败，不允许「用户要 GPU、实际悄悄跑 CPU」。
+    // 后端契约：Gemma4 与 Qwen3.5 一样提供设备执行器（CUDA 设备驻留
+    // 路径：图算子全部下沉到设备 kernel、持久状态驻显存、decode 图整图
+    // 录制回放）；Metal 统一内存走 host 执行器 + GPU gemv。
     if (!cap.available) {
         LHM_ERROR("gemma4::init: 后端 '{}' 不可用", backend);
-        return false;
-    }
-    if (cap.device_resident) {
-        LHM_ERROR("gemma4::init: 后端 '{}' 是设备驻留路径，Gemma4 尚未提供"
-                  "设备执行器（host 内核无法读显存权重）；请改用 "
-                  "-device cpu 或 -device metal", backend);
         return false;
     }
 
@@ -179,6 +173,13 @@ bool Gemma4::init(const ModelConfig& cfg, const std::string& backend) {
         LHM_ERROR("gemma4::init: head_dim 必须为偶数（rotate_half RoPE）");
         return false;
     }
+    // CUDA 设备 attention kernel 每线程至多负责 4 个输出维（256 线程 ->
+    // head_dim <= 1024）；超出时设备内核无法覆盖，加载期显式拒绝。
+    if (cap.device_resident && (hd_f_ > 1024 || hd_s_ > 1024)) {
+        LHM_ERROR("gemma4::init: head_dim 超过 CUDA kernel 上限 1024 "
+                  "(full={}, sliding={})", hd_f_, hd_s_);
+        return false;
+    }
     // 注：gemma4 不走 ops 的 fused attention kernel
     //（float[kMaxHeadDim] 定长栈约束只作用于该 kernel），
     // wgemv / rmsnorm / rope 均为无定长缓冲实现，hd 可超 kMaxHeadDim。
@@ -231,6 +232,53 @@ bool Gemma4::init(const ModelConfig& cfg, const std::string& backend) {
     rope_sin_s_.assign((size_t)(hd_s_ / 2), 0.f);
     rope_pos_ = -1;
     return true;
+}
+
+// L0 设备持久状态初始化（Gemma4 异构分层布局）：KV cache（逐层异构
+// head_dim，YOCO 共享层不占 KV 槽）、逐层 norm / QK norm / PLE norm、
+// 双 RoPE 表与位置变量全部驻显存。失败即整体不可用（调用方回落 host
+// 执行器），绝不留下「部分状态在设备」的残局。
+bool Gemma4::init_device_state() {
+    const ModelConfig& c = cfg_;
+    const int nL = c.n_layers;
+    std::vector<duma::LayeredLayerSource> src((size_t)nL);
+    int n_kv = 0;
+    for (int li = 0; li < nL; ++li) {
+        const Layer& L = layers_[(size_t)li];
+        auto& o = src[(size_t)li];
+        o.full_attn = L.full_attn;
+        o.has_kv    = L.has_kv;
+        o.head_dim  = L.hd;
+        o.kv_src    = L.kv_src;
+        if (L.has_kv) o.kv_index = n_kv++;
+        o.input_ln     = L.input_ln.data();
+        o.post_attn_ln = L.post_attn_ln.data();
+        o.pre_ff_ln    = L.pre_ff_ln.data();
+        o.post_ff_ln   = L.post_ff_ln.data();
+        o.q_norm       = L.q_norm.data();
+        o.k_norm       = L.has_kv ? L.k_norm.data() : nullptr;
+        o.post_ple_norm =
+            ple_dim_ > 0 ? L.post_ple_norm.data() : nullptr;
+    }
+    duma::LayeredStateSpec spec;
+    spec.n_layers    = nL;
+    spec.hidden      = c.hidden_size;
+    spec.max_ctx     = c.max_ctx;
+    spec.n_kv_heads  = c.n_kv_heads;
+    spec.n_kv_layers = n_kv;
+    spec.ple_dim     = ple_dim_;
+    spec.half_full   = hd_f_ / 2;
+    spec.half_slide  = hd_s_ / 2;
+    spec.final_norm  = final_norm_.data();
+    spec.ple_proj_norm =
+        ple_dim_ > 0 ? ple_proj_norm_.data() : nullptr;
+    spec.layers = src.data();
+    const bool ok = state_.init_layered(spec);
+    LHM_INFO("gemma4 state_manager: ready={} bytes={}MB err={}",
+             ok ? "yes" : "no", (long long)(state_.bytes() >> 20),
+             ok ? "-" : state_.error());
+    if (ok) rope_pos_ = -1;
+    return ok;
 }
 
 bool Gemma4::load_weights(const LmfReader& lmf) {
@@ -374,14 +422,66 @@ bool Gemma4::load_weights(const LmfReader& lmf) {
              "{} KV-shared), ple_dim={}",
              layers_.size(), n_full, n_swa, n_shared, ple_dim_);
 
-    // 权重就位后构建计算图（唯一执行路径）；finalize / 计划冻结失败即
-    // 加载失败，绝不退化成手写 step。
+    // CUDA 设备驻留状态（KV cache / 逐层 norm / 双 RoPE 表）。失败则
+    // 整体回落 host 执行器（gemv 仍走 GPU），不出现状态分裂。
+    if (kernels::gemv_active(duma::BackendKind::Cuda)) {
+        if (!init_device_state())
+            LHM_WARN("gemma4: L0 设备状态初始化失败，CUDA 设备图不可用");
+    }
+    // 权重与持久状态就位后构建计算图（唯一执行路径）；finalize / 计划
+    // 冻结失败即加载失败，绝不退化成手写 step。
     build_compute_graph();
     if (!graph_ready_) {
         LHM_ERROR("gemma4::load_weights: 计算图构建失败");
         return false;
     }
+    // CUDA 设备执行器：decode / body 两张图共用 L0 持久状态；decode 在
+    // 加载期录制整图（状态全零），录完清零试运行副作用。
+    if (graph_cuda_ready_) {
+        if (!kernels::device_graph_active(duma::BackendKind::Cuda)) {
+            LHM_WARN("gemma4: 设备镜像就绪但能力位 "
+                     "device_resident/graph_capture 不全，走 host 执行器");
+            graph_cuda_ready_ = false;
+        } else {
+            decode_cuda_exec_ =
+                std::make_unique<kernels::DeviceGraphExecutor>(
+                    state_, &decode_dev_views_, &graph_dev_failed_,
+                    decode_x_slot_, decode_logits_slot_, cfg_.max_ctx,
+                    cfg_.vocab_size, decode_pe_slot_);
+            body_cuda_exec_ =
+                std::make_unique<kernels::DeviceGraphExecutor>(
+                    state_, &body_dev_views_, &graph_dev_failed_,
+                    body_x_slot_, body_fnorm_slot_, cfg_.max_ctx,
+                    cfg_.hidden_size, body_pe_slot_);
+            if (!freeze_executor_plans()) {
+                LHM_ERROR("gemma4: CUDA 设备执行计划冻结失败");
+                return false;
+            }
+        }
+    }
     return true;
+}
+
+// load 期一次性冻结设备执行计划并按需录制 decode 整图（capture 内只跑
+// 已冻结的 plan，不查表）。body 图逐节点设备执行，不参与录制。
+bool Gemma4::freeze_executor_plans() {
+    if (!decode_cuda_exec_ || !body_cuda_exec_) return false;
+    if (!decode_cuda_exec_->freeze_plan(decode_graph_)) return false;
+    if (!body_cuda_exec_->freeze_plan(body_graph_)) return false;
+    if (!capture_decode_graph())
+        LHM_WARN("gemma4: decode 整图录制失败，改走逐节点设备执行");
+    return true;
+}
+
+bool Gemma4::capture_decode_graph() {
+    LHM_INFO("gemma4 capture_decode_graph: starting capture ({} nodes)",
+             decode_graph_.num_nodes());
+    const bool recorded = decode_cuda_exec_->capture(decode_graph_);
+    // 录制会真实执行一次 kernel：清零 KV 第 0 行，丢弃试运行副作用。
+    state_.discard_trial();
+    LHM_INFO("gemma4 capture_decode_graph: recorded={}",
+             recorded ? "yes" : "no");
+    return recorded;
 }
 
 // ---------------------------------------------------------------------------
@@ -481,17 +581,28 @@ void Gemma4::ensure_rope(int pos) {
 // ---------------------------------------------------------------------------
 void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                         int& u_slot, int& pe_slot, int& fnorm_slot,
-                        int& logits_slot) {
+                        int& logits_slot, bool record_dev,
+                        std::vector<kernels::DeviceView>* views) {
     const ModelConfig& c = cfg_;
     const int H    = c.hidden_size;
     const int nL   = c.n_layers;
     const int half = 0;   // 逐层自算（head_dim 异构）
     const float eps = (float)c.rms_eps;
     const float attn_cap = (float)c.attn_logit_softcapping;   // <=0 关闭
+    // 设备侧镜像（L0 状态管理器就绪时）：节点参数绑定设备上的 norm /
+    // QK norm / KV cache / 节点专属 RoPE 表指针；视图随执行计划冻结。
+    const bool dev = state_.ready();
 
     auto emit = [&](OpType op, std::vector<int> in, std::vector<int> out,
-                    Attrs a, StateRef st = {}) {
-        b.add_node(op, std::move(in), std::move(out), std::move(a), st);
+                    Attrs a, StateRef st = {},
+                    kernels::DeviceView view = {}) {
+        const size_t idx = b.add_node(op, std::move(in), std::move(out),
+                                      std::move(a), st);
+        if (record_dev && views) {
+            if (views->size() < idx + 1) views->resize(idx + 1);
+            (*views)[idx] = view;
+        }
+        b.set_dev_mask(idx, kernels::dev_mask(view));
     };
     auto mat = [](const WeightRef& w, const WeightRef* w2 = nullptr) {
         return MatAttrs{&w, w2, (uint32_t)w.rows, (uint32_t)w.cols, 0};
@@ -524,7 +635,9 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         pp.inv_sqrt_h  = 1.f / embed_scale_;
         pp.norm_w      = ple_proj_norm_.data();
         pp.proj        = &ple_model_proj_;
-        emit(OpType::PlePrepare, {x, pe}, {u}, pp);
+        kernels::DeviceView v;
+        if (dev) v.norm_w = state_.l_ple_proj_norm();
+        emit(OpType::PlePrepare, {x, pe}, {u}, pp, {}, v);
     }
     u_slot = u;
     pe_slot = pe;
@@ -544,7 +657,11 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
 
         // ---- attention --------------------------------------------------
         int h = b.alloc(H);
-        emit(OpType::RMSNorm, {x}, {h}, norm_attrs(L.input_ln, H));
+        {
+            kernels::DeviceView v;
+            if (dev) v.norm_w = state_.l_input_ln(li);
+            emit(OpType::RMSNorm, {x}, {h}, norm_attrs(L.input_ln, H), {}, v);
+        }
 
         int q = b.alloc((size_t)nh * hd);
         emit(OpType::Gemv, {h}, {q}, mat(L.q_proj));
@@ -583,6 +700,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             ap.write_kv = L.has_kv;
             // YOCO：共享层读取源层的 KV cache（同 kind 状态复用，
             // 不新增 state id）
+            const int kv_id = L.has_kv ? kv_idx : L.kv_src;
             StateRef st;
             if (L.has_kv) {
                 st = StateRef{(uint32_t)kv_idx, StateKind::KVCache,
@@ -592,23 +710,49 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                 st = StateRef{(uint32_t)L.kv_src, StateKind::KVCache,
                               (int64_t)c.max_ctx * kv_dim, L.kv_src};
             }
-            emit(OpType::AttentionDecode, {q, k, v}, {attn_o}, ap, st);
+            kernels::DeviceView dv;
+            if (dev) {
+                dv.q_norm_w = state_.l_q_norm(li);
+                dv.k_norm_w = L.has_kv ? state_.l_k_norm(li) : nullptr;
+                dv.k_cache  = state_.l_kv_k(kv_id);
+                dv.v_cache  = state_.l_kv_v(kv_id);
+                dv.rope_cos = L.full_attn ? state_.l_rope_cos_full()
+                                          : state_.l_rope_cos_slide();
+                dv.rope_sin = L.full_attn ? state_.l_rope_sin_full()
+                                          : state_.l_rope_sin_slide();
+            }
+            emit(OpType::AttentionDecode, {q, k, v}, {attn_o}, ap, st, dv);
         }
         int ob = b.alloc(H);
         emit(OpType::Gemv, {attn_o}, {ob}, mat(L.o_proj));
-        emit(OpType::RMSNorm, {ob}, {ob}, norm_attrs(L.post_attn_ln, H));
+        {
+            kernels::DeviceView v;
+            if (dev) v.norm_w = state_.l_post_attn_ln(li);
+            emit(OpType::RMSNorm, {ob}, {ob}, norm_attrs(L.post_attn_ln, H),
+                 {}, v);
+        }
         emit(OpType::ResidualAdd, {x, ob}, {x}, ElemAttrs{H});
 
         // ---- GeGLU MLP --------------------------------------------------
         int h2 = b.alloc(H);
-        emit(OpType::RMSNorm, {x}, {h2}, norm_attrs(L.pre_ff_ln, H));
+        {
+            kernels::DeviceView v;
+            if (dev) v.norm_w = state_.l_pre_ff_ln(li);
+            emit(OpType::RMSNorm, {x}, {h2}, norm_attrs(L.pre_ff_ln, H),
+                 {}, v);
+        }
         int gu = b.alloc((size_t)2 * I);
         emit(OpType::Gemv2, {h2}, {gu}, mat(L.gate_proj, &L.up_proj));
         // 原地：gate 段 = gelu(gate) * up（up 在槽内偏移 I 处）
         emit(OpType::GeGLU, {gu, gu}, {gu}, GluAttrs{I, I});
         int ob2 = b.alloc(H);
         emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
-        emit(OpType::RMSNorm, {ob2}, {ob2}, norm_attrs(L.post_ff_ln, H));
+        {
+            kernels::DeviceView v;
+            if (dev) v.norm_w = state_.l_post_ff_ln(li);
+            emit(OpType::RMSNorm, {ob2}, {ob2}, norm_attrs(L.post_ff_ln, H),
+                 {}, v);
+        }
         emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H});
 
         // ---- PLE（per-layer embedding）----------------------------------
@@ -620,7 +764,12 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                  GluAttrs{ple_dim_, (int64_t)li * ple_dim_});
             int ob3 = b.alloc(H);
             emit(OpType::Gemv, {g}, {ob3}, mat(L.ple_proj));
-            emit(OpType::RMSNorm, {ob3}, {ob3}, norm_attrs(L.post_ple_norm, H));
+            {
+                kernels::DeviceView v;
+                if (dev) v.norm_w = state_.l_post_ple_norm(li);
+                emit(OpType::RMSNorm, {ob3}, {ob3},
+                     norm_attrs(L.post_ple_norm, H), {}, v);
+            }
             emit(OpType::ResidualAdd, {x, ob3}, {x}, ElemAttrs{H});
         }
 
@@ -630,7 +779,12 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
 
     // ---- final norm（+ LMHead）------------------------------------------
     int fnorm = b.alloc(H);
-    emit(OpType::RMSNorm, {x}, {fnorm}, norm_attrs(final_norm_, H));
+    {
+        kernels::DeviceView v;
+        if (dev) v.norm_w = state_.l_final_norm();
+        emit(OpType::RMSNorm, {x}, {fnorm}, norm_attrs(final_norm_, H), {},
+             v);
+    }
     fnorm_slot = fnorm;
     logits_slot = -1;
     if (with_lmhead) {
@@ -648,14 +802,19 @@ void Gemma4::build_compute_graph() {
     if (ple_dim_ <= 0)
         LHM_WARN("gemma4: 无 PLE（hidden_size_per_layer_input=0），"
                  "图退化为纯层堆栈");
+    const bool dev = state_.ready();
+    graph_cuda_ready_ = false;
 
     // decode 图
     {
         ComputeGraph& g = decode_graph_;
         g.clear();
+        decode_dev_views_.clear();
+        if (dev) g.pool().set_device_mirror(true);
         GraphBuilder b(g);
         int x = -1, u = -1, pe = -1, fn = -1, lg = -1;
-        emit_stack(b, /*with_lmhead=*/true, x, u, pe, fn, lg);
+        emit_stack(b, /*with_lmhead=*/true, x, u, pe, fn, lg, dev,
+                   &decode_dev_views_);
         if (!b.finalize(false)) {
             LHM_ERROR("gemma4: decode 图 finalize 失败: {}", b.error());
             graph_ready_ = false;
@@ -671,9 +830,12 @@ void Gemma4::build_compute_graph() {
     {
         ComputeGraph& g = body_graph_;
         g.clear();
+        body_dev_views_.clear();
+        if (dev) g.pool().set_device_mirror(true);
         GraphBuilder b(g);
         int x = -1, u = -1, pe = -1, fn = -1, lg = -1;
-        emit_stack(b, /*with_lmhead=*/false, x, u, pe, fn, lg);
+        emit_stack(b, /*with_lmhead=*/false, x, u, pe, fn, lg, dev,
+                   &body_dev_views_);
         if (!b.finalize(false)) {
             LHM_ERROR("gemma4: body 图 finalize 失败: {}", b.error());
             graph_ready_ = false;
@@ -685,6 +847,11 @@ void Gemma4::build_compute_graph() {
         LHM_INFO("gemma4: body 图 {} 节点 / {} 槽", g.num_nodes(),
                  g.pool().num_slots());
     }
+    // 设备镜像可用 → decode/body 走 CUDA 设备执行器；否则 host 执行器。
+    graph_cuda_ready_ = dev && decode_graph_.pool().device_mirror() &&
+                        body_graph_.pool().device_mirror();
+    if (dev && !graph_cuda_ready_)
+        LHM_WARN("gemma4: 设备镜像分配失败，CUDA 设备图执行不可用");
 
     host_kind_ = kernels::gemv_active(duma::BackendKind::Metal)
                      ? duma::BackendKind::Metal
@@ -703,6 +870,10 @@ void Gemma4::build_compute_graph() {
         return;
     }
     graph_ready_ = decode_graph_.num_nodes() > 0;
+    LHM_INFO("gemma4: 执行后端={}",
+             graph_cuda_ready_ ? "cuda"
+                               : (host_kind_ == duma::BackendKind::Metal
+                                      ? "metal" : "cpu"));
 }
 
 // 批量 LMHead 尾图：n 行 fnorm → (n, vocab) logits（Gemm + softcap）。
@@ -780,6 +951,78 @@ bool Gemma4::graph_forward(int token, int pos, float* logits,
     return true;
 }
 
+// 按图执行一次单 token 前向（CUDA 设备驻留）：
+//   embedding/PLE H2D → 双 RoPE 表 + pos 上传 → 设备图（或录制整图
+//   launch）→ logits / final-norm 回拷。KV cache 与 norm 权重驻显存，
+//   主机副本不参与计算。
+bool Gemma4::graph_forward_cuda(int token, int pos, float* logits,
+                                float* fnorm_out) {
+    const ModelConfig& c = cfg_;
+    if (!cuda_decode_active() || !body_cuda_exec_) return false;
+    if (token < 0 || token >= c.vocab_size || pos < 0 || pos >= c.max_ctx)
+        return false;
+    const bool with_lm = logits != nullptr;
+    ComputeGraph& g = with_lm ? decode_graph_ : body_graph_;
+    kernels::DeviceGraphExecutor& exec =
+        with_lm ? *decode_cuda_exec_ : *body_cuda_exec_;
+    const int x_slot  = with_lm ? decode_x_slot_ : body_x_slot_;
+    const int pe_slot = with_lm ? decode_pe_slot_ : body_pe_slot_;
+    if (x_slot < 0) return false;
+
+    // 输入槽：embedding 行 / PLE embedding 行（host 槽位，prepare 内上传）
+    dequant_row(embed_, token, g.pool().ptr(x_slot));
+    if (ple_dim_ > 0 && pe_slot >= 0) {
+        const int pe_tok = token < c.vocab_size_per_layer_input ? token : 0;
+        dequant_row(ple_embed_, pe_tok, g.pool().ptr(pe_slot));
+    }
+    ensure_rope(pos);
+    if (!state_.begin_step_layered(pos, rope_cos_f_.data(),
+                                   rope_sin_f_.data(), hd_f_ / 2,
+                                   rope_cos_s_.data(), rope_sin_s_.data(),
+                                   hd_s_ / 2))
+        return false;
+
+    ExecContext ctx;
+    ctx.token         = token;
+    ctx.pos           = pos;
+    ctx.rope_cos      = rope_cos_f_.data();
+    ctx.rope_sin      = rope_sin_f_.data();
+    ctx.rope_cos_dev  = state_.rope_cos();
+    ctx.rope_sin_dev  = state_.rope_sin();
+    ctx.pos_dev       = state_.position();
+    if (with_lm) {
+        ctx.logits     = logits;
+        ctx.vocab_size = c.vocab_size;
+    } else if (fnorm_out) {
+        // body 图输出槽即 final-norm 行：按 hidden 长度回拷到 fnorm_out
+        ctx.logits     = fnorm_out;
+        ctx.vocab_size = c.hidden_size;
+    } else {
+        ctx.logits     = nullptr;
+        ctx.vocab_size = 0;
+    }
+
+    graph_dev_failed_ = false;
+    bool ok = true;
+    if (with_lm && decode_cuda_exec_->recorded()) {
+        ok = decode_cuda_exec_->prepare(g, ctx);
+        if (ok) g.launch(*decode_cuda_exec_);
+        if (ok) ok = decode_cuda_exec_->finish(ctx);
+    } else {
+        ok = g.execute(exec, ctx);
+    }
+    if (graph_dev_failed_) {
+        graph_dev_failed_ = false;
+        LHM_ERROR("gemma4: 设备 kernel 执行失败");
+        return false;
+    }
+    if (!ok) {
+        LHM_ERROR("gemma4: CUDA 设备图执行/回拷失败");
+        return false;
+    }
+    return true;
+}
+
 bool Gemma4::graph_lm_head_batch(const float* X, int n, float* Y) {
     const ModelConfig& c = cfg_;
     if (n <= 0 || !Y) return false;
@@ -814,8 +1057,11 @@ std::vector<float> Gemma4::forward(const std::vector<int>& tokens, int pos) {
         LHM_ERROR("gemma4::forward: 计算图未构建，无法执行");
         return logits;
     }
+    const bool use_cuda = cuda_decode_active();
     LHM_TRACE("gemma4::forward: {} tokens @ pos {} (path={})", tokens.size(),
-              pos, host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
+              pos, use_cuda ? "cuda"
+                            : (host_kind_ == duma::BackendKind::Metal
+                                   ? "metal" : "cpu"));
 
     // 唯一执行路径：按计算图逐 token 递推（prefill 与 decode 同构）。
     // 前缀 token 走 body 图（只推进 KV cache），最后一个 token 走
@@ -824,7 +1070,10 @@ std::vector<float> Gemma4::forward(const std::vector<int>& tokens, int pos) {
     for (size_t ti = 0; ti + 1 < tokens.size(); ++ti) {
         const int tok = tokens[ti];
         const int p   = pos + (int)ti;
-        if (!graph_forward(tok, p, nullptr, nullptr)) {
+        const bool ok = use_cuda
+                            ? graph_forward_cuda(tok, p, nullptr, nullptr)
+                            : graph_forward(tok, p, nullptr, nullptr);
+        if (!ok) {
             LHM_ERROR("gemma4::forward: 前缀 token {} @pos {} 图执行失败",
                       tok, p);
             return {};
@@ -832,7 +1081,10 @@ std::vector<float> Gemma4::forward(const std::vector<int>& tokens, int pos) {
     }
     const int last = tokens.back();
     const int lp   = pos + (int)tokens.size() - 1;
-    if (!graph_forward(last, lp, logits.data(), nullptr)) {
+    const bool ok = use_cuda
+                        ? graph_forward_cuda(last, lp, logits.data(), nullptr)
+                        : graph_forward(last, lp, logits.data(), nullptr);
+    if (!ok) {
         LHM_ERROR("gemma4::forward: token {} @pos {} 图执行失败", last, lp);
         return {};
     }
@@ -840,8 +1092,8 @@ std::vector<float> Gemma4::forward(const std::vector<int>& tokens, int pos) {
 }
 
 bool Gemma4::supports_speculative() const {
-    // 前提 1：执行路径必须是主机侧（init 已拒绝设备驻留后端，这里再断言
-    // 一次：设备态驻显存时主机侧 save/restore 无法回滚）。
+    // 前提 1：执行路径必须是主机侧（设备驻留后端下持久状态驻显存，
+    // 主机侧 save/restore 无法回滚，投机自动关闭）。
     if (kernels::device_resident(kernels::selected())) return false;
     // 前提 2：body 图（forward_all 逐 token 走它）已构建且计划冻结。
     // 批量 LMHead 尾图按 n 懒建（build_gemm_tail），不在 load 期冻结，
@@ -872,6 +1124,7 @@ std::vector<float> Gemma4::forward_all(const std::vector<int>& tokens,
 
     // 每个 token 走 body 图推进 KV cache；尾部 n_last 个 token 的
     // final-norm 行攒成 (n_last, H) 后由批量尾图一次投影（摊薄反量化）。
+    const bool use_cuda = cuda_decode_active();
     const int first = n - n_last;
     std::vector<float> fnorms((size_t)n_last * c.hidden_size);
     for (int t = 0; t < n; ++t) {
@@ -879,7 +1132,12 @@ std::vector<float> Gemma4::forward_all(const std::vector<int>& tokens,
         float* row = rel >= 0
                          ? fnorms.data() + (size_t)rel * c.hidden_size
                          : nullptr;
-        if (!graph_forward(tokens[(size_t)t], pos + t, nullptr, row)) {
+        const bool ok = use_cuda
+                            ? graph_forward_cuda(tokens[(size_t)t], pos + t,
+                                                 nullptr, row)
+                            : graph_forward(tokens[(size_t)t], pos + t,
+                                            nullptr, row);
+        if (!ok) {
             LHM_ERROR("gemma4::forward_all: token {} @pos {} 图执行失败",
                       tokens[(size_t)t], pos + t);
             return {};

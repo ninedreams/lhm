@@ -38,11 +38,13 @@ python3 "$ROOT/tests/test_server_api.py" "$BUILD/lhm-server" "$FIX/tiny.lmf"
 echo "== 5/6 speculative decoding must be lossless (greedy: spec on/off byte-identical)"
 # prompt 内自我重复 -> prompt-lookup 草稿必命中，从而真正走进 verify/accept 分支。
 # spec 默认被 repeat_penalty>1 关掉，这里显式设 1.0 强制开启。
+# 投机解码依赖主机侧状态快照：CUDA 设备驻留状态下自动关闭，因此显式
+# 指定 -device cpu，保证本用例在 CUDA 主机上同样验证 CPU 计算流程。
 REP='hello hello hello hello hello hello hello hello'
 for mx in 1 2 3 5 9 40; do
-    A=$(printf '%s\nexit\n' "$REP" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" \
+    A=$(printf '%s\nexit\n' "$REP" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
         --temp 0 --max_new_tokens "$mx" --spec true --repeat_penalty 1.0 2>/dev/null || true)
-    B=$(printf '%s\nexit\n' "$REP" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" \
+    B=$(printf '%s\nexit\n' "$REP" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
         --temp 0 --max_new_tokens "$mx" --spec false --repeat_penalty 1.0 2>/dev/null || true)
     if [ "$A" != "$B" ]; then
         echo "FAIL: spec on/off differ at max=$mx"
@@ -60,7 +62,7 @@ done
 rm -f "$BUILD_DIR"/spec_trace*.log
 # REP（hello x8）在 tiny 上生成的尾 gram 无更早出现（draft 不命中）；
 # "hello world" 的贪心输出自成重复模式，draft/verify 逐轮命中。
-printf '%s\nexit\n' "hello world" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" \
+printf '%s\nexit\n' "hello world" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
     --temp 0 --max_new_tokens 40 --spec true --repeat_penalty 1.0 \
     --log_level trace --log_file "$BUILD_DIR/spec_trace.log" >/dev/null 2>&1 || true
 TRACE_LOG=$(ls "$BUILD_DIR"/spec_trace*.log 2>/dev/null | head -1)

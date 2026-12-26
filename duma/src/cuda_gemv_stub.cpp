@@ -58,6 +58,20 @@ bool attention_prepare(int) { return false; }
 
 void rmsnorm_dev(const float*, const float*, float*, int, float) {}
 
+void rmsnorm_plain_dev(const float*, const float*, float*, int, float) {}
+
+void scale_dev(float*, int, float) {}
+
+void geglu_dev(const float*, const float*, float*, int, int64_t) {}
+
+void softcap_dev(float*, int, float) {}
+
+bool ple_prepare_dev(uint32_t, const uint8_t*, const float*, const float*,
+                     float*, const float*, int, int, int, float, float,
+                     float) {
+    return false;
+}
+
 void swiglu_dev(const float*, const float*, float*, int) {}
 
 void residual_add_dev(float*, const float*, int) {}

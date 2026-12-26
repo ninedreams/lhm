@@ -29,9 +29,13 @@
 #include <vector>
 
 #include "duma/kernel_table.h"
+#include "duma/state_manager.h"
 #include "graph/graph_ir.h"
 #include "kernels/graph_exec.h"
+#include "kernels/graph_exec_cuda.h"
+#include "kernels/kernel_caps.h"
 #include "kernels/kernel_host.h"
+#include "kernels/kernel_view.h"
 #include "models/model_base.h"
 
 namespace lhm {
@@ -57,6 +61,9 @@ public:
     std::vector<float> forward_all(const std::vector<int>& tokens,
                                    int pos, int n_last) override;
     int vocab_size() const override { return cfg_.vocab_size; }
+    // Gemma4 提供设备执行器（CUDA 设备驻留路径），允许 Engine 在 auto
+    // 下选择 cuda、显式 -device cuda 时正常加载执行。
+    bool has_device_executor() const override { return true; }
 
     // 投机解码支持判定（与 Qwen3.5 同一套推导，不写死 true）：
     //   1. 持久状态必须在主机（设备态驻显存时主机侧快照无法回滚）；
@@ -131,11 +138,21 @@ private:
     //（止于 final RMSNorm，供 forward_all 攒批后走 Gemm 批量尾图）共用。
     void emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                     int& u_slot, int& pe_slot, int& fnorm_slot,
-                    int& logits_slot);
+                    int& logits_slot, bool record_dev,
+                    std::vector<kernels::DeviceView>* views);
     void build_compute_graph();
+    // CUDA 设备驻留：持久状态初始化、设备图执行器装配、整图录制。
+    bool init_device_state();
+    bool capture_decode_graph();
+    bool freeze_executor_plans();
+    bool cuda_decode_active() const {
+        return graph_cuda_ready_ && decode_cuda_exec_ != nullptr;
+    }
     void build_gemm_tail(int n);
     // 按图执行一次单 token 前向；logits 为空指针时只写到 fnorm 槽
     bool graph_forward(int token, int pos, float* logits, float* fnorm_out);
+    // 设备驻留路径：embedding/PLE H2D → RoPE/pos 上传 → 设备图执行 → 回拷。
+    bool graph_forward_cuda(int token, int pos, float* logits, float* fnorm_out);
     // 批量 LMHead 尾图：X (n,H) 行主序 → Y (n,vocab)（含 softcap）
     bool graph_lm_head_batch(const float* X, int n, float* Y);
 
@@ -159,8 +176,15 @@ private:
     std::unique_ptr<kernels::HostGraphExecutor> decode_exec_;
     std::unique_ptr<kernels::HostGraphExecutor> body_exec_;
     std::unique_ptr<kernels::HostGraphExecutor> tail_exec_;
+    // CUDA 设备驻留状态与设备执行器（decode 录制整图；body 逐节点执行）
+    duma::StateManager state_;
+    std::vector<kernels::DeviceView> decode_dev_views_;
+    std::vector<kernels::DeviceView> body_dev_views_;
+    std::unique_ptr<kernels::DeviceGraphExecutor> decode_cuda_exec_;
+    std::unique_ptr<kernels::DeviceGraphExecutor> body_cuda_exec_;
     duma::BackendKind host_kind_ = duma::BackendKind::Cpu;
     bool graph_ready_ = false;
+    bool graph_cuda_ready_ = false;
     bool graph_dev_failed_ = false;
     int  decode_x_slot_ = -1, decode_pe_slot_ = -1, decode_logits_slot_ = -1;
     int  body_x_slot_ = -1, body_pe_slot_ = -1, body_fnorm_slot_ = -1;

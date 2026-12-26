@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "duma/cuda_gemv.h"
 #include "duma/duma.h"
 #include "duma/kernel_table.h"
 #include "duma/metal_gemv.h"
@@ -182,6 +183,23 @@ std::vector<float> run_sequence(Model& m, Qwen35& q) {
     return a;
 }
 
+struct AnyLoaded {
+    std::unique_ptr<LmfReader> lmf;
+    std::unique_ptr<Model> model;
+};
+
+AnyLoaded load_any(const std::string& path, const char* backend) {
+    AnyLoaded r;
+    r.lmf = std::make_unique<LmfReader>();
+    r.lmf->open(path);
+    r.model = ModelRegistry::instance().create(parse_arch(*r.lmf));
+    if (!r.model) return r;
+    const ModelConfig cfg = r.model->parse_config(*r.lmf);
+    if (!r.model->init(cfg, backend)) { r.model.reset(); return r; }
+    if (!r.model->load_weights(*r.lmf)) { r.model.reset(); return r; }
+    return r;
+}
+
 void expect_close(const std::vector<float>& ref,
                   const std::vector<float>& got, float rel) {
     ASSERT_EQ(ref.size(), got.size());
@@ -291,6 +309,136 @@ TEST(BackendGolden, MetalGemvKernelMatchesCpu) {
     std::free(base);
 }
 
+// 直接给 CUDA gemv/gemv2/gemm kernel 一个 CPU golden（覆盖 f16 + 全部
+// 量化 dtype）：CUDA 设备端量化投影必须与 CPU 参考逐行数值一致。
+TEST(BackendGolden, CudaGemvKernelMatchesCpu) {
+    if (!cuda::gemv_supported()) GTEST_SKIP() << "cuda backend 不可用";
+    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t cols = 256, rows = 2;
+    // w1 / w2 / x(gemm X) / y1(gemm Y) / y2 各占独立页，整块一次注册上传。
+    const size_t total = 5 * ps;
+    void* base = nullptr;
+    ASSERT_EQ(0, posix_memalign(&base, ps, total));
+    uint8_t* w1buf = (uint8_t*)base;
+    uint8_t* w2buf = (uint8_t*)base + ps;
+    float* x  = (float*)((uint8_t*)base + 2 * ps);
+    float* y1 = (float*)((uint8_t*)base + 3 * ps);
+    float* y2 = (float*)((uint8_t*)base + 4 * ps);
+
+    // gemm 批量（n=3）：X 复用 x 页（3*cols*4B = 3KB < 4KB）。
+    constexpr int kN = 3;
+    std::vector<float> X(kN * cols);
+    for (auto& v : X) v = rnd();
+    std::vector<float> src(cols * rows), src2(cols * rows);
+    for (auto& v : src)  v = rnd();
+    for (auto& v : src2) v = rnd();
+
+    for (Type t : {Type::F16, Type::Q8_0, Type::Q4_0, Type::Q2_K,
+                   Type::Q3_K, Type::Q4_K, Type::Q5_K, Type::Q6_K,
+                   Type::Q8_K}) {
+        std::memset(w1buf, 0, ps);
+        std::memset(w2buf, 0, ps);
+        quant::quantize_f32(t, src.data(), cols * rows, w1buf);
+        quant::quantize_f32(t, src2.data(), cols * rows, w2buf);
+        std::vector<float> deq(cols * rows), deq2(cols * rows);
+        quant::dequant_f32(t, w1buf, cols * rows, deq.data());
+        quant::dequant_f32(t, w2buf, cols * rows, deq2.data());
+        // 每轮重新上传（寄存的是注册时刻的权重副本，量化数据变了必须重传）。
+        ASSERT_TRUE(cuda::register_weights(base, total))
+            << quant::name(t) << " CUDA 权重上传失败";
+        const uint32_t dt = (uint32_t)t;
+        // gemv（x 前 cols 个元素）
+        ASSERT_TRUE(cuda::gemv(dt, w1buf, X.data(), y1,
+                               (uint32_t)rows, (uint32_t)cols))
+            << quant::name(t) << " cuda gemv 未执行";
+        for (size_t r = 0; r < rows; ++r) {
+            float ref1 = 0.f;
+            for (size_t i = 0; i < cols; ++i) ref1 += deq[r * cols + i] * X[i];
+            const float tol = 2e-2f * std::max(1.f, std::fabs(ref1));
+            EXPECT_NEAR(ref1, y1[r], tol) << quant::name(t) << " row " << r;
+        }
+        // gemv2（融合双矩阵）
+        ASSERT_TRUE(cuda::gemv2(dt, w1buf, w2buf, X.data(), y1, y2,
+                                (uint32_t)rows, (uint32_t)cols))
+            << quant::name(t) << " cuda gemv2 未执行";
+        for (size_t r = 0; r < rows; ++r) {
+            float ref1 = 0.f, ref2 = 0.f;
+            for (size_t i = 0; i < cols; ++i) {
+                ref1 += deq[r * cols + i] * X[i];
+                ref2 += deq2[r * cols + i] * X[i];
+            }
+            const float tol1 = 2e-2f * std::max(1.f, std::fabs(ref1));
+            const float tol2 = 2e-2f * std::max(1.f, std::fabs(ref2));
+            EXPECT_NEAR(ref1, y1[r], tol1) << quant::name(t) << " gemv2-1 row " << r;
+            EXPECT_NEAR(ref2, y2[r], tol2) << quant::name(t) << " gemv2-2 row " << r;
+        }
+        // gemm（批量 n=3，一次反量化服务多 token）
+        std::vector<float> Y(kN * rows, 0.f);
+        ASSERT_TRUE(cuda::gemm(dt, w1buf, X.data(), kN, Y.data(),
+                               (uint32_t)rows, (uint32_t)cols))
+            << quant::name(t) << " cuda gemm 未执行";
+        for (int n = 0; n < kN; ++n) {
+            for (size_t r = 0; r < rows; ++r) {
+                float ref = 0.f;
+                for (size_t i = 0; i < cols; ++i)
+                    ref += deq[r * cols + i] * X[(size_t)n * cols + i];
+                const float tol = 2e-2f * std::max(1.f, std::fabs(ref));
+                EXPECT_NEAR(ref, Y[(size_t)n * rows + r], tol)
+                    << quant::name(t) << " gemm token " << n << " row " << r;
+            }
+        }
+        cuda::unregister_weights(base);
+    }
+    std::free(base);
+}
+
+// 跨后端数值一致性（CUDA）：Qwen3.5 设备图执行（CUDA 9 个设备 kernel +
+// 状态驻显存 + 整图 capture/launch）与 CPU golden 对比。
+TEST(BackendGolden, CudaGraphMatchesCpu) {
+    if (!cuda::gemv_supported()) GTEST_SKIP() << "cuda backend 不可用";
+    const std::string path = fixture_path();
+    if (!std::ifstream(path).good()) write_quant_tiny(path);
+    Loaded cpu = load(path, "cpu");
+    Loaded cud = load(path, "cuda");
+    ASSERT_TRUE(cpu.q != nullptr);
+    ASSERT_TRUE(cud.q != nullptr) << "CUDA 设备图加载失败";
+    ASSERT_TRUE(cud.q->cuda_graph_active()) << "CUDA 设备执行器未就绪（落回 host？）";
+    const auto ref = run_sequence(*cpu.model, *cpu.q);
+    const auto got = run_sequence(*cud.model, *cud.q);
+    ASSERT_EQ(ref.size(), (size_t)2 * kV);
+    for (float x : got) ASSERT_TRUE(std::isfinite(x));
+    expect_close(ref, got, 2e-2f);
+    cpu.lmf->close();
+    cud.lmf->close();
+}
+
+// 跨后端数值一致性（CUDA）：Gemma4 设备图（混合 sliding/full +
+// 异构 head_dim + YOCO 共享 KV + PLE + GeGLU + softcap）与 CPU golden 对比。
+TEST(BackendGolden, CudaGemma4MatchesCpu) {
+    if (!cuda::gemv_supported()) GTEST_SKIP() << "cuda backend 不可用";
+    const std::string path =
+        std::string(LHM_TEST_FIXTURE_DIR) + "/tiny_gemma4.lmf";
+    AnyLoaded cpu = load_any(path, "cpu");
+    AnyLoaded cud = load_any(path, "cuda");
+    ASSERT_TRUE(cpu.model != nullptr);
+    ASSERT_TRUE(cud.model != nullptr) << "Gemma4 CUDA 设备图加载失败";
+    ASSERT_TRUE(cud.model->has_device_executor());
+    auto run = [](Model& m) {
+        m.reset_state();
+        (void)m.forward({1, 2, 3}, 0);
+        auto a = m.forward({5}, 3);
+        auto b = m.forward({7}, 4);
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    const auto ref = run(*cpu.model);
+    const auto got = run(*cud.model);
+    ASSERT_FALSE(ref.empty());
+    expect_close(ref, got, 2e-2f);
+    cpu.lmf->close();
+    cud.lmf->close();
+}
+
 // KernelTable 是唯一派发源：Cpu/Metal 必须覆盖全部 OpType；Cuda 只覆盖
 // 已下沉到设备端的算子（其余 8 个图化专用算子在 CUDA 上无 kernel，
 // 计划生成期显式失败，绝不静默回退 host）。
@@ -299,7 +447,8 @@ TEST(KernelTable, CoversAllOpsAndBackends) {
     const OpType cuda_ops[] = {
         OpType::RMSNorm, OpType::ResidualAdd, OpType::Gemv, OpType::Gemv2,
         OpType::Gemm, OpType::AttentionDecode, OpType::DeltaNetStep,
-        OpType::SwiGLU, OpType::LMHead,
+        OpType::SwiGLU, OpType::LMHead, OpType::GeGLU, OpType::Scale,
+        OpType::PlePrepare,
     };
     int registered = 0;
     for (int i = 0; i < (int)lhm::kOpTypeCount; ++i) {
@@ -323,7 +472,9 @@ TEST(KernelTable, CoversAllOpsAndBackends) {
         ASSERT_NE(e->fn, nullptr);
         ++cuda_registered;
     }
-    EXPECT_EQ(cuda_registered, 9) << "设备端已下沉的 9 个算子";
+    EXPECT_EQ(cuda_registered, 12) << "设备端已下沉的 12 个算子"
+                                   << "（Qwen3.5 9 个 + Gemma4 GeGLU/Scale/"
+                                      "PlePrepare）";
     EXPECT_EQ(t.get(63, duma::BackendKind::Cpu), nullptr)
         << "未注册 op 不得静默兜底";
 }
