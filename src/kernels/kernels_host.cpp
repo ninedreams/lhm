@@ -48,7 +48,8 @@ const char* backend_name(duma::BackendKind bk) {
 std::string dtype_name(uint32_t dt) {
     if (dt == 0) return "f32";
     if (dt == 1) return "f16";
-    if (dt >= 8 && dt <= 15)
+    if (dt == 5) return "bf16";
+    if ((dt >= 8 && dt <= 15) || dt == 16)
         return lhm::quant::name(static_cast<lhm::quant::Type>(dt));
     return "dtype" + std::to_string(dt);
 }
@@ -403,8 +404,11 @@ bool k_qsa(void* v) {
     qp.nih = p.nih; qp.idm = p.idm; qp.top_k = p.top_k; qp.ratio = p.ratio;
     const float* rc = p.rope_cos ? p.rope_cos : c.ctx->rope_cos;
     const float* rs = p.rope_sin ? p.rope_sin : c.ctx->rope_sin;
+    // 图构建期 rope 表还没生成，属性里的指针为空：回落到执行上下文
+    const float* irc = p.idx_rope_cos ? p.idx_rope_cos : c.ctx->idx_rope_cos;
+    const float* irs = p.idx_rope_sin ? p.idx_rope_sin : c.ctx->idx_rope_sin;
     ops::qsa_attn(qp, in(c, 0), in(c, 1), in(c, 2), in(c, 3), out(c, 0),
-                  c.ctx->pos, rc, rs, p.idx_rope_cos, p.idx_rope_sin,
+                  c.ctx->pos, rc, rs, irc, irs,
                   *c.host, c.host->host_pool());
     return true;
 }

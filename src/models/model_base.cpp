@@ -23,6 +23,7 @@ namespace {
 bool dtype_to_type(uint32_t dt, Type& out) {
     switch (dt) {
         case 1:  out = Type::F16;  return true;
+        case 5:  out = Type::BF16; return true;
         case 8:  out = Type::Q8_0; return true;
         case 9:  out = Type::Q4_0; return true;
         case 10: out = Type::Q2_K; return true;
@@ -31,6 +32,7 @@ bool dtype_to_type(uint32_t dt, Type& out) {
         case 13: out = Type::Q5_K; return true;
         case 14: out = Type::Q6_K; return true;
         case 15: out = Type::Q8_K; return true;
+        case 16: out = Type::FP8;  return true;
         default: return false;
     }
 }
@@ -136,10 +138,11 @@ ModelBase::WMat ModelBase::find_wmat(const LmfReader& lmf,
             LHM_ERROR("find_wmat: {} dtype 码 {} 非法", name, (int)t.dtype);
             return w;
         }
-        // 块量化要求行宽是块大小整数倍：dequant_row 按 row*cols 定位块，
-        // 行宽不对齐时整行反量化会跨块错位。f32/f16 无块约束。
-        if (t.dtype != 0 && t.dtype != 1) {
-            const int bs = (t.dtype == 8 || t.dtype == 9) ? 32 : 256;
+                // 块量化要求行宽是块大小整数倍：dequant_row 按 row*cols 定位块，
+                // 行宽不对齐时整行反量化会跨块错位。f32/f16/bf16 无块约束。
+                        if (t.dtype != 0 && t.dtype != 1 && t.dtype != 5) {
+                            const int bs =
+                                (t.dtype == 8 || t.dtype == 9 || t.dtype == 16) ? 32 : 256;
             if ((cols % bs) != 0) {
                 LHM_ERROR("find_wmat: {} 行宽 {} 不是量化块 {} 的整数倍"
                           "（hidden_size/vocab_size 与量化类型不匹配）",
@@ -214,7 +217,7 @@ bool ModelBase::load_f32vec(const LmfReader& lmf, const std::string& name,
 // ---------------------------------------------------------------------------
 
 // 反量化 W 的连续 span（start_elem 起共 n 个元素，要求与块边界对齐或
-// f32/f16）。F16 走 quant::dequant_f32（其中含原生 __fp16 转换）。
+// f32/f16/bf16）。F16/BF16 无块结构，走 quant::dequant_f32。
 void ModelBase::dequant_span(const WMat& w, int64_t start_elem, int64_t n,
                              float* out) const {
     const uint8_t* base = w.data;
@@ -233,8 +236,15 @@ void ModelBase::dequant_span(const WMat& w, int64_t start_elem, int64_t n,
     const uint8_t* src = base;
     int64_t skip = 0;
     if (start_elem != 0) {
-        // 块量化：块大小 32/256，要求 start_elem 对齐块边界
-        const int bs = (t == Type::Q8_0 || t == Type::Q4_0) ? 32 : 256;
+                if (t == Type::F16 || t == Type::BF16) {
+                    // f16/bf16 无块结构：任意对齐的 span 直接按 2 字节/元素偏移
+                    lhm::quant::dequant_f32(t, src + (size_t)start_elem * 2,
+                                            (uint64_t)n, out);
+                    return;
+                }
+                // 块量化：块大小 32/256，要求 start_elem 对齐块边界
+                const int bs =
+                    (t == Type::Q8_0 || t == Type::Q4_0 || t == Type::FP8) ? 32 : 256;
         if (start_elem % bs != 0) {
             // 对齐由配置决定（hidden/vocab 必须是块大小整数倍），加载期
             // find_wmat 已按 cols%bs 拦截；此处仅防御：不走错误偏移、

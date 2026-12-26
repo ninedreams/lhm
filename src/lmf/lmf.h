@@ -128,10 +128,13 @@ private:
     std::unique_ptr<LmfReaderImpl> impl_;
 };
 
-// dtype 代码：F32=0 F16=1 I32=2 I64=3 U8=4，
-// 块量化（集中量化标准，见 src/quant/quant.h）：Q8_0=8，Q4_0=9。
+// dtype 代码：F32=0 F16=1 I32=2 I64=3 U8=4 BF16=5，
+// 块量化（集中量化标准，见 src/quant/quant.h）：Q8_0=8，Q4_0=9，
+// K-quant=10..15，FP8（块缩放 E4M3FN）=16。
+constexpr uint32_t kLmfDtypeBF16 = 5;
 constexpr uint32_t kLmfDtypeQ8_0 = 8;
 constexpr uint32_t kLmfDtypeQ4_0 = 9;
+constexpr uint32_t kLmfDtypeFP8  = 16;
 
 // 单元素字节大小（块量化 dtype 无意义，返回 0）。
 uint32_t lmf_dtype_size(uint32_t dtype);

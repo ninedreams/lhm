@@ -258,8 +258,11 @@ if(LHM_BUILD_TOOLS)
     target_link_libraries(lhm-graph-dump PRIVATE duma ${LHM_CUDA_LINK} lhm_common)
 
     if(LHM_HAS_NJSON)
-        add_executable(lhm-safetensors2lmf tools/safetensors2lmf/main.cpp
-            $<TARGET_OBJECTS:lhm_lmf>)
+        add_executable(lhm-safetensors2lmf
+            tools/safetensors2lmf/main.cpp
+            tools/safetensors2lmf/convert.cpp
+            $<TARGET_OBJECTS:lhm_lmf>
+            $<TARGET_OBJECTS:lhm_quant>)
         target_include_directories(lhm-safetensors2lmf PRIVATE
             ${PROJECT_SOURCE_DIR}/src
             ${LHM_THIRDPARTY_DIR}/json/include)
@@ -268,8 +271,23 @@ if(LHM_BUILD_TOOLS)
             target_link_libraries(lhm-safetensors2lmf PRIVATE gflags::gflags)
             target_compile_definitions(lhm-safetensors2lmf PRIVATE LHM_HAVE_GFLAGS=1)
         endif()
+
+        # lhm-safetensors-quantize（safetensors -> 直接量化 lmf，一步到位）
+        add_executable(lhm-safetensors-quantize
+            tools/safetensors_quantize/main.cpp
+            tools/safetensors2lmf/convert.cpp
+            $<TARGET_OBJECTS:lhm_lmf>
+            $<TARGET_OBJECTS:lhm_quant>)
+        target_include_directories(lhm-safetensors-quantize PRIVATE
+            ${PROJECT_SOURCE_DIR}/src
+            ${LHM_THIRDPARTY_DIR}/json/include)
+        target_link_libraries(lhm-safetensors-quantize PRIVATE lhm_common)
+        if(LHM_HAS_GFLAGS)
+            target_link_libraries(lhm-safetensors-quantize PRIVATE gflags::gflags)
+            target_compile_definitions(lhm-safetensors-quantize PRIVATE LHM_HAVE_GFLAGS=1)
+        endif()
     else()
-        message(STATUS "lhm: thirdparty/json missing - lhm-safetensors2lmf disabled")
+        message(STATUS "lhm: thirdparty/json missing - lhm-safetensors2lmf/lhm-safetensors-quantize disabled")
     endif()
 
     # lhm-quantize（lmf 模型量化：Q8_0 / Q4_0）--------------------------------

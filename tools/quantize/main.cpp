@@ -32,6 +32,18 @@ DEFINE_uint64(max_mem_mb, 4096,
 DEFINE_string(keep, "",
               "逗号分隔子串列表：张量名包含任一子串则保持原 dtype 不量化"
               "（对照实验用，如 conv1d）");
+DEFINE_string(src, "",
+              "可选 f32/f16 源 lmf：输入文件里张量已是量化 dtype、而本次策略"
+              "要求不同 dtype（如把 1D norm 恢复 f16，或把某类张量升档）时，"
+              "从源文件取 f32/f16 同名张量重新编码；其余张量直接拷贝。用于"
+              "快速补丁式再量化，避免从 f16 全量重跑");
+DEFINE_string(type_override, "",
+              "逗号分隔 <子串>:<类型> 列表：张量名含该子串时强制指定类型"
+              "（如 .experts.down_proj:q5_k；类型 f16 表示保持原精度）。"
+              "优先于 -q 混合策略的自动提档");
+DEFINE_string(drop, "",
+              "逗号分隔子串列表：张量名包含任一子串则整张量不写入产物"
+              "（如 mtp.,visual.；用于剥离本实现不使用的权重，源文件不受影响）");
 DEFINE_bool(strict, false,
             "行宽与量化块不对齐的张量报错退出（默认跳过并告警：跳过的张量"
             "保持原 dtype，产物仍可加载）");
@@ -66,12 +78,42 @@ const char* dtype_str(uint32_t dt) {
     switch (dt) {
         case 0: return "f32";
         case 1: return "f16";
+        case 5: return "bf16";
         default:
-            if (dt >= 8 && dt <= 15)
+            if (dt >= 8 && dt <= 16)
                 return lhm::quant::name(static_cast<Type>(dt));
             return "?";
     }
 }
+
+std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        const size_t comma = s.find(',', pos);
+        std::string sub = s.substr(pos, comma == std::string::npos
+                                           ? std::string::npos
+                                           : comma - pos);
+        if (!sub.empty()) out.push_back(sub);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+// 名字是否包含 drop 列表任一子串
+bool name_dropped(const std::string& name,
+                  const std::vector<std::string>& drops) {
+    for (const auto& d : drops)
+        if (name.find(d) != std::string::npos) return true;
+    return false;
+}
+
+struct TypeOverride {
+    std::string substr;
+    Type        type = Type::F16;
+    bool        to_f16 = false;
+};
 
 } // namespace
 
@@ -88,9 +130,29 @@ int main(int argc, char** argv) {
     if (!lhm::quant::mix_valid(FLAGS_q))
         die("-q 非法: " + FLAGS_q + "（可用: f16 q8_0 q4_0 q2_k q3_k q4_k "
             "q5_k q6_k q8_k 及 qX_k_s/qX_k_m 混合策略）");
-    if (FLAGS_q == "f16") die("-q f16 请使用 lhm-safetensors2lmf -dtype f16");
+        if (FLAGS_q == "f16" || FLAGS_q == "bf16")
+            die("-q " + FLAGS_q +
+                " 请使用 lhm-safetensors2lmf -dtype " + FLAGS_q);
     Type qtype;
     lhm::quant::parse(FLAGS_q, qtype);  // 纯策略时有效；混合策略逐张量取
+
+    std::vector<TypeOverride> overrides;
+    for (const auto& item : split_csv(FLAGS_type_override)) {
+        const size_t colon = item.rfind(':');
+        if (colon == std::string::npos || colon == 0 ||
+            colon + 1 >= item.size())
+            die("-type_override 项格式应为 <子串>:<类型>，收到: " + item);
+        TypeOverride ov;
+        ov.substr = item.substr(0, colon);
+        const std::string ts = item.substr(colon + 1);
+        if (ts == "f16") {
+            ov.to_f16 = true;
+        } else if (!lhm::quant::parse(ts, ov.type)) {
+            die("-type_override 类型非法: " + ts + "（项: " + item + "）");
+        }
+        overrides.push_back(std::move(ov));
+    }
+    const std::vector<std::string> drops = split_csv(FLAGS_drop);
 
     LmfReader in;
     try {
@@ -105,18 +167,31 @@ int main(int argc, char** argv) {
     {
         int n_q = 0;
         std::string sample;
-        for (const auto& t : in.tensors()) {
-            if (t.dtype < 8 || t.dtype > 15) continue;
+                for (const auto& t : in.tensors()) {
+                    if (t.dtype < 8 || t.dtype > 16) continue;
             if (n_q < 3)
                 sample += (sample.empty() ? "" : ", ") + t.name + " (" +
                           dtype_str(t.dtype) + ")";
             ++n_q;
         }
-        if (n_q > 0)
+        if (n_q > 0 && FLAGS_src.empty())
             die("输入已是量化文件：" + std::to_string(n_q) +
                 " 个张量已是量化 dtype（如 " + sample +
-                "）。lhm-quantize 只量化 f32/f16 张量，请从 f32/f16 源 lmf "
-                "重新量化（lhm-safetensors2lmf 输出）");
+                "）。lhm-quantize 只从 f32/f16 源张量编码；若要补丁式再量化"
+                "（例如把 1D norm 恢复 f16 / 换档），加 -src <f16.lmf>");
+        if (n_q > 0)
+            LHM_INFO("输入含 {} 个已量化张量（如 {}）：除策略目标 dtype 与现 "
+                     "dtype 不同的张量从 -src 重编码外，其余直接透传",
+                     n_q, sample);
+    }
+
+    LmfReader src;
+    if (!FLAGS_src.empty()) {
+        try {
+            src.open(FLAGS_src);
+        } catch (const std::exception& e) {
+            die(std::string("打开源文件 ") + FLAGS_src + " 失败: " + e.what());
+        }
     }
 
     LmfWriter out;
@@ -142,14 +217,19 @@ int main(int argc, char** argv) {
         }
 
         // 2) 逐张量：够大的 f32/f16 -> 量化；其余原样拷贝
-        uint64_t bytes_in = 0, bytes_out = 0;
-        int n_quant = 0, n_keep = 0, n_unaligned = 0;
+        uint64_t bytes_in = 0, bytes_out = 0, bytes_dropped = 0;
+        int n_quant = 0, n_keep = 0, n_unaligned = 0, n_dropped = 0;
         std::string unaligned_sample;
         std::vector<float> f32buf;
         std::vector<uint8_t> qbuf;
         for (const auto& t : in.tensors()) {
             uint64_t tb = 0;
             const void* data = in.tensor_data(t.name, &tb);
+            if (name_dropped(t.name, drops)) {
+                bytes_dropped += tb;
+                ++n_dropped;
+                continue;
+            }
             uint64_t elems = 1;
             for (auto d : t.dims) elems *= (uint64_t)d;
             bytes_in += tb;
@@ -175,9 +255,24 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // -type_override：按子串强制指定类型（f16 等价 keep）
+            bool has_forced = false;
+            Type forced_t = Type::F16;
+            for (const auto& ov : overrides) {
+                if (t.name.find(ov.substr) == std::string::npos) continue;
+                if (ov.to_f16) keep_it = true;
+                else { has_forced = true; forced_t = ov.type; }
+                break;
+            }
+
+            // 量化资格只由形状/大小/名称决定，与输入文件当前 dtype 无关：
+            // 带 -src 的补丁式再量化因此能把已量化张量恢复 f16 或换档位。
+            // 1D 张量（norm / bias 等）一律不量化：q4_k 在 8192 长度向量
+            // 上按 256 超块共享 scale，遇离群值时相对误差可到 ~19%（Qwen4
+            // hc_norm 实测），参考实现（llama.cpp）也保持它们高精度。
             const bool quantizable =
                 !keep_it &&
-                (t.dtype == 0 || t.dtype == 1) &&   // f32 / f16
+                t.dims.size() >= 2 &&
                 elems >= (uint64_t)FLAGS_min_elems;
 
             // 混合策略：按张量名选择类型（v_proj/down_proj 提档）。
@@ -185,6 +280,7 @@ int main(int argc, char** argv) {
             bool  quant_it = quantizable;
             if (quantizable) {
                 qt = lhm::quant::mix_pick(FLAGS_q, t.name);
+                if (has_forced) qt = forced_t;
                 // 行宽块对齐预检：cols' 不是块大小整数倍时，dequant_row 按
                 // row*cols 定位块会跨块错位，文件写得出来但加载期
                 // find_wmat 必然拒绝（整个模型加载失败）。必须在写盘前拦住。
@@ -192,7 +288,18 @@ int main(int argc, char** argv) {
                 int64_t       cols = 1;
                 for (size_t d = 1; d < t.dims.size(); ++d) cols *= t.dims[d];
                 if (!vector_only(t) && (cols % bs) != 0) {
-                    if (FLAGS_strict)
+                    // 降级：K-quant 超块 256 不整除行宽时，若基础块 32
+                    // 整除行宽，则改用 Q4_0 量化（如 Qwen4 PLE 表
+                    // 160003584x128：q4_k 放不下，Q4_0 可量化且体积
+                    // 与 q4_k 相当，避免大表回落 f16 撑爆模型体积）。
+                    if (bs == lhm::quant::kQK_K &&
+                        (cols % lhm::quant::kBlockSize) == 0) {
+                        LHM_INFO("{}: 行宽 {} 不整除超块 {}，降级为 Q4_0"
+                                 "（基础块 {}）量化",
+                                 t.name, cols, bs,
+                                 lhm::quant::kBlockSize);
+                        qt = Type::Q4_0;
+                    } else if (FLAGS_strict) {
                         die(t.name + " 行宽 " + std::to_string(cols) +
                             " 不是量化块 " + std::to_string(bs) +
                             " 的整数倍（hidden_size/intermediate_size 与 " +
@@ -200,16 +307,50 @@ int main(int argc, char** argv) {
                             " 不匹配）：该权重会被 find_wmat 拒绝，整个模型"
                             "加载失败。请改用 f16/f32，或去掉 -strict 让它"
                             "保持原 dtype");
-                    LHM_WARN("{}: 行宽 {} 不是量化块 {} 的整数倍（{}），"
-                             "跳过量化保持原 dtype（否则加载期必失败）",
-                             t.name, cols, bs, lhm::quant::name(qt));
-                    quant_it = false;
-                    ++n_unaligned;
-                    if (n_unaligned <= 3)
-                        unaligned_sample +=
-                            (unaligned_sample.empty() ? "" : ", ") +
-                            t.name + "(" + std::to_string(cols) + "/" +
-                            std::to_string(bs) + ")";
+                    } else {
+                        LHM_WARN("{}: 行宽 {} 不是量化块 {} 的整数倍（{}），"
+                                 "跳过量化保持原 dtype（否则加载期必失败）",
+                                 t.name, cols, bs, lhm::quant::name(qt));
+                        quant_it = false;
+                        ++n_unaligned;
+                        if (n_unaligned <= 3)
+                            unaligned_sample +=
+                                (unaligned_sample.empty() ? "" : ", ") +
+                                t.name + "(" + std::to_string(cols) + "/" +
+                                std::to_string(bs) + ")";
+                    }
+                }
+            }
+            // 输入张量已是量化 dtype 时：目标 dtype 与现 dtype 一致就原样
+            // 透传；不同则必须从 -src 的 f32/f16 同名张量重新编码。
+            const void* sdata  = data;
+            uint32_t    sdtype = t.dtype;
+            uint64_t    sbytes = tb;
+                        const bool  in_quant = (t.dtype >= 8 && t.dtype <= 16);
+            if (in_quant) {
+                if (quant_it && (uint32_t)qt == t.dtype) {
+                    quant_it = false;   // 目标一致：按原量化数据直接拷贝
+                } else {
+                    const LmfTensorInfo* st = nullptr;
+                    for (const auto& x : src.tensors())
+                        if (x.name == t.name) { st = &x; break; }
+                    uint64_t sb = 0;
+                    const void* sp = st ? src.tensor_data(t.name, &sb) : nullptr;
+                                        if (!st || !sp || (st->dtype != 0 && st->dtype != 1 &&
+                                                           st->dtype != 5)) {
+                        if (quant_it)
+                            die(t.name + " 需要重新编码为 " +
+                                lhm::quant::name(qt) + "（现有 dtype " +
+                                dtype_str(t.dtype) + "），但 -src 中没有可用的 "
+                                "f32/f16 同名张量");
+                        LHM_WARN("{}: 策略要求保持原 dtype，但 -src 中无同名 "
+                                 "f32/f16 张量，保留输入 dtype {}", t.name,
+                                 dtype_str(t.dtype));
+                    } else {
+                        sdata  = sp;
+                        sdtype = st->dtype;
+                        sbytes = sb;
+                    }
                 }
             }
             if (quant_it) {
@@ -234,15 +375,17 @@ int main(int argc, char** argv) {
                 out.begin_tensor(t.name, t.dims, (uint32_t)qt, qbytes);
                 for (uint64_t off = 0; off < elems; off += chunk) {
                     const uint64_t n = std::min<uint64_t>(chunk, elems - off);
-                    // f32 视图（源是 mmap 零拷贝，按元素段取）
-                    if (t.dtype == 0) {
-                        std::memcpy(f32buf.data(),
-                                    (const char*)data + off * 4, (size_t)n * 4);
-                    } else {
-                        lhm::quant::dequant_f32(Type::F16,
-                                                (const char*)data + off * 2, n,
-                                                f32buf.data());
-                    }
+                    // f32 视图（源是 mmap 零拷贝，按元素段取）；数据可能
+                    // 来自输入文件（f16 源）或 -src（补丁式再量化）
+                                        if (sdtype == 0) {
+                                            std::memcpy(f32buf.data(),
+                                                        (const char*)sdata + off * 4,
+                                                        (size_t)n * 4);
+                                        } else {
+                                            const Type st = sdtype == 5 ? Type::BF16 : Type::F16;
+                                            lhm::quant::dequant_f32(
+                                                st, (const char*)sdata + off * 2, n, f32buf.data());
+                                        }
                     lhm::quant::quantize_f32(qt, f32buf.data(), n,
                                              qbuf.data());
                     out.add_tensor_chunk(qbuf.data(),
@@ -251,8 +394,8 @@ int main(int argc, char** argv) {
                 bytes_out += qbytes;
                 ++n_quant;
             } else {
-                out.add_tensor(t.name, t.dims, t.dtype, data, tb);
-                bytes_out += tb;
+                out.add_tensor(t.name, t.dims, sdtype, sdata, sbytes);
+                bytes_out += sbytes;
                 ++n_keep;
             }
         }

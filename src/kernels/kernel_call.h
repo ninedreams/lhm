@@ -24,6 +24,9 @@ struct ExecContext {
     int pos   = 0;
     const float* rope_cos = nullptr;
     const float* rope_sin = nullptr;
+    // QSA indexer 的 RoPE 表（dim 与主 attention 不同）
+    const float* idx_rope_cos = nullptr;
+    const float* idx_rope_sin = nullptr;
     float* k_cache = nullptr;
     float* v_cache = nullptr;
     float* dn_state = nullptr;

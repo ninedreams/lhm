@@ -99,6 +99,7 @@ ModelConfig Qwen4::parse_config(const LmfReader& lmf) const {
     if (lmf.get_int("model.attention_indexer_head_dim", v))
         c.indexer_head_dim = (int)v;
     if (lmf.get_int("model.indexer_top_k", v)) c.indexer_top_k = (int)v;
+    if (lmf.get_int("model.indexer_budget", v)) c.indexer_top_k = (int)v;
     if (lmf.get_int("model.attention_indexer_top_k", v))
         c.indexer_top_k = (int)v;
 
@@ -145,8 +146,13 @@ ModelConfig Qwen4::parse_config(const LmfReader& lmf) const {
         c.hc_mult = 4;
     }
     if (c.hc_low_rank <= 0) {
-        LHM_WARN("qwen4: 缺 hyper_connection_low_rank，按 hidden/2 推导");
-        c.hc_low_rank = std::max(1, c.hidden_size / 2);
+        // 真实 HF config 用 hc_lowrank（text_config 内），优先读取
+        if (lmf.get_int("model.hc_lowrank", v)) {
+            c.hc_low_rank = (int)v;
+        } else {
+            LHM_WARN("qwen4: 缺 hyper_connection_low_rank/hc_lowrank，按 hidden/2 推导");
+            c.hc_low_rank = std::max(1, c.hidden_size / 2);
+        }
     }
     return c;
 }
@@ -349,15 +355,24 @@ bool Qwen4::load_hc(const LmfReader& lmf, const std::string& p,
     const int hc = c.hc_mult;
     // grouped gamma：(H, hc) 展平。rmsnorm_eps 语义为 (1+w)，加载保持
     // 原始 w（运行期统一走 rmsnorm_eps）。
-    if (!load_f32vec(lmf, p + "hc_norm", h.norm) ||
-        (int)h.norm.size() != H * hc) {
+    // 真实 HF 权重带 .weight 后缀，tiny fixture 无后缀：两者兼容。
+    auto load_vec = [&](const char* sfx, std::vector<float>& out) {
+        return load_f32vec(lmf, p + sfx + ".weight", out) ||
+               load_f32vec(lmf, p + sfx, out);
+    };
+    auto find_mat = [&](const char* sfx) {
+        WMat w = find_wmat(lmf, p + sfx + ".weight");
+        if (w.rows == 0) w = find_wmat(lmf, p + sfx);
+        return w;
+    };
+    if (!load_vec("hc_norm", h.norm) || (int)h.norm.size() != H * hc) {
         LHM_ERROR("qwen4: {}hc_norm 缺失或形状不符 (got {} want {})", p,
                   h.norm.size(), (size_t)H * hc);
         return false;
     }
-    h.down = find_wmat(lmf, p + "input_mix_weight_down");
-    h.up   = find_wmat(lmf, p + "input_mix_weight_up");
-    h.inject = find_wmat(lmf, p + "block_inject_weight");
+    h.down = find_mat("input_mix_weight_down");
+    h.up   = find_mat("input_mix_weight_up");
+    h.inject = find_mat("block_inject_weight");
     if (h.down.rows != c.hc_low_rank || h.down.cols != (int64_t)H * hc ||
         h.up.rows != (int64_t)H * hc || h.up.cols != c.hc_low_rank) {
         LHM_ERROR("qwen4: {} hyper-connection down/up 形状不符 "
@@ -589,41 +604,74 @@ bool Qwen4::load_moe(const LmfReader& lmf, const std::string& p, Layer& L) {
         return false;
     }
     // 专家权重（3D：(n_expert, 2ffn, H) / (n_expert, ffn, H)）
-    M.gate_up_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_up_proj.weight");
+    // 真实 HF 权重无 .weight 后缀，兼容两种命名
+    M.gate_up_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_up_proj");
+    if (M.gate_up_exps.rows == 0)
+        M.gate_up_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_up_proj.weight");
     if (M.gate_up_exps.rows != 0) {
-        M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj.weight");
-        M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj.weight");
+        M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj");
+        if (M.gate_exps.rows == 0)
+            M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj.weight");
+        M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj");
+        if (M.up_exps.rows == 0)
+            M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj.weight");
         if (M.gate_exps.rows != 0) {
             LHM_ERROR("qwen4: {} 同时存在 fused 与分离专家权重", p);
             return false;
         }
     } else {
-        M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj.weight");
-        M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj.weight");
+        M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj");
+        if (M.gate_exps.rows == 0)
+            M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj.weight");
+        M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj");
+        if (M.up_exps.rows == 0)
+            M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj.weight");
         if (M.gate_exps.rows == 0) {
             LHM_ERROR("qwen4: {} 专家权重缺失（无 gate_up_proj 也无 "
                       "gate/up_proj）", p);
             return false;
         }
     }
-    M.down_exps = find_wmat_flat(lmf, p + "mlp.experts.down_proj.weight");
+    M.down_exps = find_wmat_flat(lmf, p + "mlp.experts.down_proj");
+    if (M.down_exps.rows == 0)
+        M.down_exps = find_wmat_flat(lmf, p + "mlp.experts.down_proj.weight");
+    // 形状检查：gate_up 是 [n_expert, 2*ffn, H]，down 可能是 [n_expert, ffn, H]
+    // 或 [n_expert, H, ffn]（转置）。兼容两种布局。
     const int64_t rows_per =
         M.gate_up_exps.rows != 0
             ? M.gate_up_exps.rows / c.n_experts
             : M.gate_exps.rows / c.n_experts;
-    if (rows_per <= 0 || M.down_exps.rows % c.n_experts != 0 ||
-        M.down_exps.rows / c.n_experts * 2 != rows_per) {
+    const int64_t down_rows_per = M.down_exps.rows / c.n_experts;
+    // 期望 down_rows_per == ffn（即 rows_per/2）或 down_rows_per == H（转置布局）
+    const int64_t ffn = rows_per / 2;
+    if (rows_per <= 0 || M.down_exps.rows % c.n_experts != 0) {
         LHM_ERROR("qwen4: {} 专家形状不一致 (gate_up={} gate={} down={})",
                   p, M.gate_up_exps.rows, M.gate_exps.rows, M.down_exps.rows);
         return false;
     }
-    // shared expert（fused 或分离）
-    M.sh_gate_up = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_up_proj.weight");
-    if (M.sh_gate_up.rows == 0) {
-        M.sh_gate = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_proj.weight");
-        M.sh_up   = find_wmat_flat(lmf, p + "mlp.shared_expert.up_proj.weight");
+    // 检查 down 是 [n_expert, ffn, H] 还是 [n_expert, H, ffn]
+    // 如果是 [n_expert, ffn, H]，则 down_rows_per == ffn == rows_per/2
+    // 如果是 [n_expert, H, ffn]，则 down_rows_per == H（与 cols 有关）
+    if (down_rows_per != ffn && down_rows_per != c.hidden_size) {
+        LHM_ERROR("qwen4: {} down_proj 形状异常 (rows_per={} ffn={} H={})",
+                  p, down_rows_per, ffn, c.hidden_size);
+        return false;
     }
-    M.sh_down = find_wmat_flat(lmf, p + "mlp.shared_expert.down_proj.weight");
+    // shared expert（fused 或分离）
+    M.sh_gate_up = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_up_proj");
+    if (M.sh_gate_up.rows == 0)
+        M.sh_gate_up = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_up_proj.weight");
+    if (M.sh_gate_up.rows == 0) {
+        M.sh_gate = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_proj");
+        if (M.sh_gate.rows == 0)
+            M.sh_gate = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_proj.weight");
+        M.sh_up   = find_wmat_flat(lmf, p + "mlp.shared_expert.up_proj");
+        if (M.sh_up.rows == 0)
+            M.sh_up   = find_wmat_flat(lmf, p + "mlp.shared_expert.up_proj.weight");
+    }
+    M.sh_down = find_wmat_flat(lmf, p + "mlp.shared_expert.down_proj");
+    if (M.sh_down.rows == 0)
+        M.sh_down = find_wmat_flat(lmf, p + "mlp.shared_expert.down_proj.weight");
     // shared_expert_gate 是 1D (H,) 张量，find_wmat 只收 2D——加载期反量化。
     if (!load_f32vec(lmf, p + "mlp.shared_expert_gate.weight", M.sh_gate_v)) {
         LHM_ERROR("qwen4: {} shared_expert_gate 缺失", p);
@@ -652,17 +700,32 @@ bool Qwen4::load_dense_ffn(const LmfReader& lmf, const std::string& p,
 
 // PLE 全局表（per-layer embedding）与哈希常量
 void Qwen4::load_ple_global(const LmfReader& lmf) {
+    // 真实 HF 权重在 model.layers.1.ple.ple_embedding.* 下，兼容顶层命名
     ple_embd_ = find_wmat(lmf, "ple_embedding.ngram_embedding.weight");
     if (ple_embd_.rows == 0)
         ple_embd_ = find_wmat(lmf, "ple_embedding.ngram_embedding");
+    if (ple_embd_.rows == 0)
+        ple_embd_ = find_wmat(lmf, "model.layers.1.ple.ple_embedding.ngram_embedding.weight");
+    if (ple_embd_.rows == 0)
+        ple_embd_ = find_wmat(lmf, "model.layers.1.ple.ple_embedding.ngram_embedding");
     const bool has_table = ple_embd_.rows != 0;
-    const bool has_const =
+    bool has_const =
         load_i64vec(lmf, "ple_embedding.layer_multipliers",
                     ple_multipliers_) &&
         load_i64vec(lmf, "ple_embedding.ngram_heads_offsets",
                     ple_head_offsets_) &&
         load_i64vec(lmf, "ple_embedding.ngram_heads_vocab_sizes",
                     ple_head_vocab_sizes_);
+    // 兼容真实 HF 权重路径
+    if (!has_const) {
+        has_const =
+            load_i64vec(lmf, "model.layers.1.ple.ple_embedding.layer_multipliers",
+                        ple_multipliers_) &&
+            load_i64vec(lmf, "model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+                        ple_head_offsets_) &&
+            load_i64vec(lmf, "model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+                        ple_head_vocab_sizes_);
+    }
     if (!has_table || !has_const) {
         if (has_table != has_const)
             LHM_WARN("qwen4: PLE 表与哈希常量不齐（table={} const={}），"
@@ -709,6 +772,10 @@ void Qwen4::apply_layer_types(const LmfReader& lmf) {
             layers_[(size_t)li].fa.compress_ratio = (int)r;
         } else if (lmf.get_int("model.attention_compress_ratio", r)) {
             layers_[(size_t)li].fa.compress_ratio = (int)r;
+        } else if (lmf.get_int("model.indexer_compress_ratio", r)) {
+            // HF config：QSA 只作用于 full-attention 层，其余层为 Linear Attention
+            if (layers_[(size_t)li].full_attn)
+                layers_[(size_t)li].fa.compress_ratio = (int)r;
         }
     }
 }
@@ -717,7 +784,7 @@ void Qwen4::apply_layer_types(const LmfReader& lmf) {
 // 前向：hyper-connection
 // ---------------------------------------------------------------------------
 // hc_mix：grouped RMSNorm（逐流，(1+w) gamma）+ 低秩 down/up 门控混合。
-//   res (H*hc)：流 s 的 hidden 段为 res[i*hc + s]（gamma 同布局）。
+//   res (H*hc)：流 s 的 hidden 段为 res[s*H + i]（gamma 同布局，llama.cpp [n_embd, hc]）。
 //   mixed (H)：所有流 sigmoid 门控后的均值（llama.cpp hc_mixed）。
 //   inject_w (hc)：scatter 权重 2*sigmoid(inject)。
 // ---------------------------------------------------------------------------
@@ -837,8 +904,9 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
                 qp.index_q_norm  = A.index_q_norm.data();
                 qp.index_k_norm  = A.index_k_norm.data();
                 qp.idx_k_cache   = A.idx_k_cache.data();
-                qp.idx_rope_cos  = idx_cos_.data();
-                qp.idx_rope_sin  = idx_sin_.data();
+                // rope 表在执行期按 pos 生成，图属性留空，走 ExecContext
+                qp.idx_rope_cos  = nullptr;
+                qp.idx_rope_sin  = nullptr;
                 qp.nih = c.indexer_n_heads;
                 qp.idm = c.indexer_head_dim;
                 qp.top_k = c.indexer_top_k;
@@ -1023,7 +1091,7 @@ void Qwen4::build_compute_graph() {
 }
 
 // PLE n-gram 哈希行 gather（llama.cpp llm_graph_input_qwen4exp_ple 语义）：
-//   n ∈ [2, ngram]，hash_n = Σ_{j<n} ctx[j]*multipliers[j]（u64 回绕）；
+//   n ∈ [2, ngram]，hash_n = ctx[0]*m[0] ^ ... ^ ctx[n-1]*m[n-1]（u64 回绕）；
 //   每个 n 组 per_gram 个头，行 = head_offsets[h] + hash % vocab_sizes[h]；
 //   ctx[0] = 当前 token，ctx[j>0] 为前 j 个 token（EOS 截断）。
 void Qwen4::fill_ple_emb(int token, int pos, float* emb) const {
@@ -1046,9 +1114,9 @@ void Qwen4::fill_ple_emb(int token, int pos, float* emb) const {
         ctx[s] = cut ? (int64_t)eos : t;
     }
     for (int n = 2; n <= ngram; ++n) {
-        uint64_t hash = 0;
-        for (int j = 0; j < n; ++j)
-            hash += (uint64_t)ctx[j] * (uint64_t)ple_multipliers_[(size_t)j];
+        uint64_t hash = (uint64_t)ctx[0] * (uint64_t)ple_multipliers_[0];
+        for (int j = 1; j < n; ++j)
+            hash ^= (uint64_t)ctx[j] * (uint64_t)ple_multipliers_[(size_t)j];
         for (int h = 0; h < per_gram; ++h) {
             const int hi = (n - 2) * per_gram + h;
             const uint64_t vocab =
@@ -1087,9 +1155,10 @@ bool Qwen4::graph_forward(int token, int pos, float* logits, float* out) {
         std::vector<float> row((size_t)H);
         dequant_row(embed_, token, row.data());
         float* res = g.pool().ptr(res_slot);
-        for (int i = 0; i < H; ++i)
-            for (int s2 = 0; s2 < hc; ++s2)
-                res[(size_t)i * hc + s2] = row[(size_t)i];
+        // 流块布局：流 s 占 [s*H, (s+1)*H)
+        for (int s2 = 0; s2 < hc; ++s2)
+            std::memcpy(res + (size_t)s2 * H, row.data(),
+                        sizeof(float) * (size_t)H);
     }
     if (emb_slot >= 0) fill_ple_emb(token, pos, g.pool().ptr(emb_slot));
 
@@ -1097,10 +1166,12 @@ bool Qwen4::graph_forward(int token, int pos, float* logits, float* out) {
     if (c.indexer_head_dim > 0) ensure_idx_rope(pos);
 
     ExecContext ctx;
-    ctx.token      = token;
-    ctx.pos        = pos;
-    ctx.rope_cos   = rope_cos_.data();
-    ctx.rope_sin   = rope_sin_.data();
+    ctx.token        = token;
+    ctx.pos          = pos;
+    ctx.rope_cos     = rope_cos_.data();
+    ctx.rope_sin     = rope_sin_.data();
+    ctx.idx_rope_cos = idx_cos_.data();
+    ctx.idx_rope_sin = idx_sin_.data();
     ctx.logits     = logits;
     ctx.vocab_size = c.vocab_size;
 
@@ -1277,6 +1348,83 @@ void Qwen4::ensure_idx_rope(int p) {
     idx_sin_.assign((size_t)half, 0.f);
     ops::rope_tables(p, half, idm, (float)c.rope_theta, idx_cos_.data(),
                      idx_sin_.data());
+}
+
+// ---------------------------------------------------------------------------
+// chat 模板（官方 models/templates/Qwen4-35B-A3B.jinja 简化版）
+//   system: "Reasoning effort is set to high."，assistant 预填 ""。
+//   官方模板未指定 enable_thinking 时默认 effort=high（开思考）；而
+//   effort=off + "" 预填下该模型会退化成长串自言自语且难以收敛
+//   （max_tokens 内不发 EOS），因此这里始终按官方默认 high 发送；
+//   -think 仅决定是否原样输出思考段（见 create_stream_filter）。
+// ---------------------------------------------------------------------------
+std::string Qwen4::build_chat_prompt(const std::string& user_text) const {
+    std::string p = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n";
+    p += "<|im_start|>user\n";
+    p += user_text;
+    p += "<|im_end|>\n<|im_start|>assistant\n" + std::string("<") + "think" + ">";
+    return p;
+}
+
+namespace {
+
+// think 段流式过滤器（-think 关闭时使用）：与 Qwen35 同语义，
+// 缓冲整段思考内容，闭合则丢弃；未闭合（截断）在 flush 时回吐。
+class ThinkTagFilter final : public Model::StreamFilter {
+public:
+    std::string feed(const std::string& piece) override {
+        buf_ += piece;
+        std::string out;
+        size_t pos = 0;
+        for (;;) {
+            const size_t p = in_think_ ? buf_.find(kThinkClose, pos)
+                                       : buf_.find(kThinkOpen, pos);
+            if (p == std::string::npos) break;
+            if (!in_think_) {
+                out += buf_.substr(pos, p - pos);
+            } else {
+                think_buf_.clear();  // think 闭合：缓冲内容整体丢弃
+            }
+            pos       = p + (in_think_ ? kThinkCloseLen : kThinkOpenLen);
+            in_think_ = !in_think_;
+            if (!in_think_) think_buf_.clear();
+        }
+        constexpr size_t kTailKeep = 8;  // 最长标签 8 字节，跨 piece 匹配
+        if (!in_think_) {
+            const size_t safe = buf_.size() - pos > kTailKeep
+                                    ? buf_.size() - pos - kTailKeep
+                                    : 0;
+            if (safe > 0) out += buf_.substr(pos, safe);
+            buf_ = buf_.substr(pos + safe);
+        } else {
+            think_buf_ += buf_.substr(pos);
+            buf_.clear();
+        }
+        return out;
+    }
+
+    std::string flush() override {
+        if (!in_think_) return std::move(buf_);
+        buf_.clear();
+        return std::move(think_buf_);
+    }
+
+private:
+    static constexpr const char* kThinkOpen  = "<" "think" ">";
+    static constexpr const char* kThinkClose = "<" "/think" ">";
+    static constexpr size_t kThinkOpenLen  = 7;  // sizeof("" + "think" + ">")
+    static constexpr size_t kThinkCloseLen = 8;  // sizeof("" + "/think" + ">")
+    std::string buf_;
+    std::string think_buf_;
+    bool        in_think_ = true;  // prompt 已预填 think 开标签，输出从 think 段内开始
+};
+
+} // namespace
+
+std::unique_ptr<Model::StreamFilter>
+Qwen4::create_stream_filter() const {
+    if (think_on_) return Model::create_stream_filter();
+    return std::make_unique<ThinkTagFilter>();
 }
 
 } // namespace lhm

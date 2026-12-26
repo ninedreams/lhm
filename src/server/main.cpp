@@ -241,10 +241,10 @@ bool parse_content(const json& content,
                    std::vector<lhm::media::ContentPart>& parts,
                    std::string& err) {
     using K = lhm::media::ContentPart::Kind;
-    if (content.is_string()) {   // 纯文本（现状语义：加换行拼接）
+    if (content.is_string()) {   // 纯文本：与数组 text 形态及 cli 输入保持一致，不追加换行
         lhm::media::ContentPart p;
         p.kind = K::Text;
-        p.text = content.get<std::string>() + "\n";
+        p.text = content.get<std::string>();
         parts.push_back(std::move(p));
         return true;
     }
@@ -352,17 +352,24 @@ bool flatten_messages(const json& body, std::string& prompt,
                       std::vector<lhm::media::ContentPart>& parts,
                       bool& has_media, std::string& err) {
     has_media = false;
+    bool have_text = false;   // 多消息间以换行分隔，单条消息不追加尾换行
     for (const auto& m : body["messages"]) {
         if (!m.contains("content")) continue;
         std::vector<lhm::media::ContentPart> chunk;
         if (!parse_content(m["content"], chunk, err)) return false;
+        std::string msg_text;
         for (auto& p : chunk) {
             if (p.kind == lhm::media::ContentPart::Kind::Text && !has_media)
-                prompt += p.text;
+                msg_text += p.text;
             else {
                 has_media = true;
                 parts.push_back(std::move(p));
             }
+        }
+        if (!msg_text.empty()) {
+            if (have_text) prompt += "\n";
+            prompt += msg_text;
+            have_text = true;
         }
     }
     // has_media 时把此前的纯文本前移为首个 text part

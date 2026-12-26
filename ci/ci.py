@@ -185,6 +185,12 @@ def check_garbled(text):
 # 不参与「同一行重复」判定，避免把多代码块回答误判为复读。
 MD_STRUCT_RE = re.compile(r"^(```.*|~~~.*|[-*_]{3,}|\|?[\s:|-]+\|?)$")
 MD_FENCE_RE = re.compile(r"^(```|~~~)")
+# 仅字段名的 Markdown 标签行（如 "- **时间复杂度**："、"* **时间复杂度：**"）：
+# 在「比较多个对象」类回答里每个对象各出现一次，属于结构而非复读内容，
+# 与分隔线同理不参与同一行统计。
+MD_LABEL_RE = re.compile(
+    r"^(?:(?:[-*+]|\d+[.)])\s+)?\*\*[^*\n]{1,30}\*\*\s*[:：]?\s*$"
+    r"|^(?:[-*+]|\d+[.)])\s+[^:：\n]{1,20}[:：]\s*$")
 
 
 def check_repetition(text):
@@ -201,7 +207,7 @@ def check_repetition(text):
             in_code = not in_code
             prev, run = None, 0
             continue
-        if MD_STRUCT_RE.match(l):
+        if MD_STRUCT_RE.match(l) or MD_LABEL_RE.match(l):
             continue
         if in_code:
             run = run + 1 if l == prev else 1

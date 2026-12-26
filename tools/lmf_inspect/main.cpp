@@ -19,6 +19,7 @@ const char* dtype_name(uint32_t dt) {
         case 2: return "i32";
         case 3: return "i64";
         case 4: return "u8";
+        case 5: return "bf16";
         case 8: return "q8_0";
         case 9: return "q4_0";
         case 10: return "q2_k";
@@ -27,6 +28,7 @@ const char* dtype_name(uint32_t dt) {
         case 13: return "q5_k";
         case 14: return "q6_k";
         case 15: return "q8_k";
+        case 16: return "fp8";
         default: return "?";
     }
 }

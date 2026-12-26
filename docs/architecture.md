@@ -32,7 +32,7 @@ src/       头文件与实现同目录存放（-I src 后按 lmf/lmf.h 形式引
   server/      lhm-server：HTTP/JSON + SSE，OpenAI 兼容 /v1/chat/completions
 media/     L1 媒体解码与预处理（自研 png/jpeg/gif/wav，零外部依赖）
 web/       浏览器前端（静态页面，调用 server API）
-tools/     lhm-safetensors2lmf（模型转换）、lhm-lmf-inspect（容器查看）、lhm-quantize（量化）
+tools/     lhm-safetensors2lmf（模型转换）、lhm-safetensors-quantize（直接量化）、lhm-lmf-inspect（容器查看）、lhm-quantize（量化）
 unittests/ ctest 套件；tests/ 端到端脚本（run_tests.sh）
 ```
 

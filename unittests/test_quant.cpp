@@ -42,6 +42,8 @@ TEST(Quant, NbytesLayout) {
     EXPECT_EQ(quant::nbytes(Type::Q4_0, kBlock), 18u);
     EXPECT_EQ(quant::nbytes(Type::Q4_0, kBlock + 1), 36u);
     EXPECT_EQ(quant::nbytes(Type::F16, 100), 200u);
+    EXPECT_EQ(quant::nbytes(Type::BF16, 100), 200u);
+    EXPECT_EQ(lmf_tensor_nbytes(kLmfDtypeBF16, 100), 200u);
     // 与 lmf 的张量字节数计算保持一致
     EXPECT_EQ(quant::nbytes(Type::Q8_0, 33),
               lmf_tensor_nbytes(kLmfDtypeQ8_0, 33));
@@ -97,6 +99,36 @@ TEST(Quant, F16RoundTrip) {
     for (int i = 0; i < n; ++i)
         e = std::max(e, std::fabs((double)src[i] - (double)back[i]));
     EXPECT_LE(e, 1e-3);
+}
+
+TEST(Quant, BF16RoundTrip) {
+    // bf16 是 f32 高 16 位（round-to-nearest-even），相对精度 ~2^-8
+    const int n = 1000;
+    const auto src = make_data(n, 99);
+    std::vector<uint8_t> buf((size_t)quant::nbytes(Type::BF16, n));
+    quant::quantize_f32(Type::BF16, src.data(), n, buf.data());
+    std::vector<float> back((size_t)n);
+    quant::dequant_f32(Type::BF16, buf.data(), n, back.data());
+    double e = 0;
+    for (int i = 0; i < n; ++i)
+        e = std::max(e, std::fabs((double)src[i] - (double)back[i]));
+    EXPECT_LE(e, 4e-3);
+    // 精确值：1.0 -> 0x3F80，-2.5 -> 0xC020，0.0 -> 0x0000
+    const float exact[3] = {1.0f, -2.5f, 0.0f};
+    const uint16_t want[3] = {0x3F80, 0xC020, 0x0000};
+    std::vector<uint16_t> hb(3);
+    quant::quantize_f32(Type::BF16, exact, 3, hb.data());
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(hb[(size_t)i], want[i]);
+    float rb[3];
+    quant::dequant_f32(Type::BF16, want, 3, rb);
+    EXPECT_EQ(rb[0], 1.0f);
+    EXPECT_EQ(rb[1], -2.5f);
+    EXPECT_EQ(rb[2], 0.0f);
+    // parse/name 映射
+    Type t;
+    EXPECT_TRUE(quant::parse("bf16", t));
+    EXPECT_EQ(t, Type::BF16);
+    EXPECT_STREQ(quant::name(Type::BF16), "bf16");
 }
 
 TEST(Quant, PartialBlockAndZero) {

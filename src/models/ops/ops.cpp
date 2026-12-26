@@ -285,10 +285,21 @@ void ple_prepare(const PlePrepParams& p, const float* x, const float* pe,
 
 void hc_mix(const HcParams& p, const float* res, float* mixed,
             float* inject_w, const kernels::Host& host, ThreadPool& tp) {
-    const int64_t hh = (int64_t)p.hidden * p.hc;
-    const float inv_hc = 1.f / (float)p.hc;
+    const int H = p.hidden, hc = p.hc;
+    const int64_t hh = (int64_t)H * hc;
+    const float inv_hc = 1.f / (float)hc;
+    // grouped RMSNorm：逐流归一（每流在 hidden 上），(1+w) gamma；
+    // 流块布局 res[s*H + i]（llama.cpp [n_embd, hc] 内存序）
     std::vector<float> xn((size_t)hh);
-    duma::ref::rmsnorm_eps(res, p.norm_w, hh, p.eps, xn.data());
+    for (int s = 0; s < hc; ++s) {
+        const float* xs = res + (size_t)s * H;
+        float* xo = xn.data() + (size_t)s * H;
+        float ss = 0.f;
+        for (int i = 0; i < H; ++i) ss += xs[i] * xs[i];
+        const float inv = 1.f / std::sqrt(ss / (float)H + p.eps);
+        const float* w = p.norm_w + (size_t)s * H;
+        for (int i = 0; i < H; ++i) xo[i] = xs[i] * inv * (1.f + w[i]);
+    }
 
     std::vector<float> lo((size_t)p.low_rank);
     host.host_gemv(*p.down, xn.data(), lo.data());
@@ -296,14 +307,15 @@ void hc_mix(const HcParams& p, const float* res, float* mixed,
     std::vector<float> gate((size_t)hh);
     host.host_gemv(*p.up, lo.data(), gate.data());
 
-    tp.parallel_chunks((int)std::min<int64_t>(tp.num_workers(), 8), p.hidden,
+    tp.parallel_chunks((int)std::min<int64_t>(tp.num_workers(), 8), H,
                        [&](int64_t i0, int64_t i1) {
         for (int64_t i = i0; i < i1; ++i) {
             float acc = 0.f;
-            const float* xns = xn.data() + (size_t)i * p.hc;
-            const float* gs  = gate.data() + (size_t)i * p.hc;
-            for (int s2 = 0; s2 < p.hc; ++s2)
-                acc += xns[s2] / duma::ref::sigmoid_denom(gs[s2]);
+            for (int s = 0; s < hc; ++s) {
+                const int64_t id = (int64_t)s * H + i;
+                acc += xn[(size_t)id] /
+                       duma::ref::sigmoid_denom(gate[(size_t)id]);
+            }
             mixed[i] = acc * inv_hc;
         }
     });
@@ -321,13 +333,13 @@ void hc_mix(const HcParams& p, const float* res, float* mixed,
 
 void hc_combine(const HcParams& p, float* res, const float* block,
                 const float* inject_w, ThreadPool& tp) {
-    tp.parallel_chunks((int)std::min<int64_t>(tp.num_workers(), 8), p.hidden,
+    const int H = p.hidden, hc = p.hc;
+    tp.parallel_chunks((int)std::min<int64_t>(tp.num_workers(), 8), H,
                        [&](int64_t i0, int64_t i1) {
-        for (int64_t i = i0; i < i1; ++i) {
-            float* rs = res + (size_t)i * p.hc;
-            const float b = block[i];
-            for (int s2 = 0; s2 < p.hc; ++s2)
-                rs[s2] += b * inject_w[s2];
+        for (int s = 0; s < hc; ++s) {
+            float* rs = res + (size_t)s * H;
+            const float w = inject_w[s];
+            for (int64_t i = i0; i < i1; ++i) rs[i] += block[i] * w;
         }
     });
 }
@@ -373,7 +385,11 @@ void moe_ffn(const MoeParams& p, const float* x, float* out,
         }
         duma::ref::swiglu_chunk(gu.data(), I, 0, I);
         std::fill(eout.begin(), eout.end(), 0.f);
-        host.host_gemv(host.host_wmat_rows(*p.down, (int64_t)e * I, I),
+        // 专家 down_proj 每专家行数 = down.rows / n_experts（真实 HF 为 H，
+        // 即 (n_expert, H, ffn) 布局；不能按 ffn 切行）
+        const int64_t dn_rows = p.down->rows / E;
+        host.host_gemv(host.host_wmat_rows(*p.down, (int64_t)e * dn_rows,
+                                           dn_rows),
                        gu.data(), eout.data());
         for (int i = 0; i < p.hidden; ++i) out[i] += w * eout[(size_t)i];
     }
@@ -406,56 +422,47 @@ void ple_step(const PleStepParams& q, float* res, const float* emb,
               const kernels::Host& host, ThreadPool& tp) {
     const int H = q.hidden, hc = q.hc;
     const int64_t CH = (int64_t)H * hc;
-    const float inv_hc_sqrt = 1.f / std::sqrt((float)H);
+    const float inv_sqrt_h = 1.f / std::sqrt((float)H);
     const float eps = q.eps;
 
+    // 流块布局：流 s 的 hidden 段为 [s*H, (s+1)*H)
     std::vector<float> key((size_t)CH, 0.f), val((size_t)H, 0.f);
     host.host_gemv(*q.key, emb, key.data());
     host.host_gemv(*q.value, emb, val.data());
 
-    // 逐流：grouped(逐流) RMSNorm + signed-sqrt sigmoid 门
-    std::vector<float> gated((size_t)CH, 0.f), kn((size_t)H, 0.f),
-        qn((size_t)H, 0.f);
+    std::vector<float> gated((size_t)CH, 0.f), nbuf((size_t)CH, 0.f);
+    std::vector<float> kn((size_t)H), qn((size_t)H);
     for (int s = 0; s < hc; ++s) {
+        const float* ks = key.data() + (size_t)s * H;
+        const float* rs = res + (size_t)s * H;
         float ss = 0.f;
-        for (int i = 0; i < H; ++i) {
-            const float v = key[(size_t)i * hc + s];
-            ss += v * v;
-        }
-        const float inv = 1.f / std::sqrt(ss / (float)H + eps);
+        for (int i = 0; i < H; ++i) ss += ks[i] * ks[i];
+        const float invk = 1.f / std::sqrt(ss / (float)H + eps);
         for (int i = 0; i < H; ++i)
-            kn[(size_t)i] = key[(size_t)i * hc + s] * inv *
-                            q.norm_key[(size_t)i * hc + s];
+            kn[(size_t)i] = ks[i] * invk * q.norm_key[(size_t)s * H + i];
         ss = 0.f;
-        for (int i = 0; i < H; ++i) {
-            const float v = res[(size_t)i * hc + s];
-            ss += v * v;
-        }
+        for (int i = 0; i < H; ++i) ss += rs[i] * rs[i];
         const float invq = 1.f / std::sqrt(ss / (float)H + eps);
         for (int i = 0; i < H; ++i)
-            qn[(size_t)i] = res[(size_t)i * hc + s] * invq *
-                            q.norm_query[(size_t)i * hc + s];
+            qn[(size_t)i] = rs[i] * invq * q.norm_query[(size_t)s * H + i];
         float dot = 0.f;
         for (int i = 0; i < H; ++i) dot += kn[(size_t)i] * qn[(size_t)i];
-        dot *= inv_hc_sqrt;
+        dot *= inv_sqrt_h;
         const float mag = std::sqrt(std::max(std::fabs(dot), 1e-6f));
         const float gate = duma::ref::sigmoid(dot > 0.f ? mag : -mag);
         for (int i = 0; i < H; ++i)
-            gated[(size_t)i * hc + s] = val[(size_t)i] * gate;
+            gated[(size_t)s * H + i] = val[(size_t)i] * gate;
     }
 
     // grouped RMSNorm(norm_conv) + 膨胀深度可分离因果卷积 + silu
-    std::vector<float> nbuf((size_t)CH, 0.f);
     for (int s = 0; s < hc; ++s) {
+        const float* gs = gated.data() + (size_t)s * H;
         float ss = 0.f;
-        for (int i = 0; i < H; ++i) {
-            const float v = gated[(size_t)i * hc + s];
-            ss += v * v;
-        }
+        for (int i = 0; i < H; ++i) ss += gs[i] * gs[i];
         const float inv = 1.f / std::sqrt(ss / (float)H + eps);
         for (int i = 0; i < H; ++i)
-            nbuf[(size_t)i * hc + s] = gated[(size_t)i * hc + s] * inv *
-                                       q.norm_conv[(size_t)i * hc + s];
+            nbuf[(size_t)s * H + i] =
+                gs[i] * inv * q.norm_conv[(size_t)s * H + i];
     }
     const int kw = q.kw, dil = q.dil, hist_len = q.hist_len;
     tp.parallel_chunks((int)std::min<int64_t>(tp.num_workers(), 8), CH,
@@ -470,7 +477,8 @@ void ple_step(const PleStepParams& q, float* res, const float* emb,
                                      : q.conv_hist[(size_t)row * CH + chd];
                 acc += q.conv_w[(size_t)chd * kw + kk] * xv;
             }
-            res[chd] = silu(acc);
+            // llama.cpp build_ple：res = hidden + gated + silu(conv)
+            res[chd] += gated[(size_t)chd] + silu(acc);
         }
     });
     // 历史右移 1 行，append 当前输入
