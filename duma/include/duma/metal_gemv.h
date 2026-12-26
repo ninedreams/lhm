@@ -75,6 +75,54 @@ bool scale(float* x, uint32_t n, float s);
 // geglu：out[i] = gelu_tanh(a[i]) * b[off_b + i]
 bool geglu(float* out, const float* a, const float* b, uint32_t n,
            uint32_t off_b);
+// axpy：overwrite ? dst[i] = s*src[i] : dst[i] += s*src[i]（GPU 侧加权
+// 累加，MoE 专家输出按门控权重求和时避免 CPU 读回）。
+bool axpy_scaled(float* dst, const float* src, uint32_t n, float s,
+                 bool overwrite);
+
+// ---- MoE 融合专家内核（Gemma4 gemma4-26b-a4b 路径）----------------------
+// gate_up（Q4_K，每专家 2*inter 行，布局 [gate(inter)|up(inter)]）：
+// 对 top-k 专家（row_offs[j] = 专家 j 在 gate_up 中的起始行）一次 dispatch
+// 完成 gate/up 投影 + GEGLU（gelu_tanh(gate)*up），结果写 out[(j*inter)+i]。
+// 要求 nk <= 16、inter > 0、cols % 256 == 0；w/x/out 须已注册共享内存。
+bool moe_gate_up_geglu_q4k(const uint8_t* w, const float* x, float* out,
+                           uint32_t inter, uint32_t cols,
+                           const uint32_t* row_offs, uint32_t nk);
+// down（Q4_0，每专家 hidden 行）：一次 dispatch 完成 top-k 专家的 down 投影
+// 并按 weights[j] 加权求和写入 out[row]（覆盖写，无需预先清零）。
+// xs 布局 [nk, cols]（cols = inter，即各专家激活输出）。
+// 要求 nk <= 16、cols % 32 == 0；w/xs/out 须已注册共享内存。
+bool moe_down_mix_q4_0(const uint8_t* w, const float* xs, float* out,
+                       uint32_t hidden, uint32_t cols,
+                       const uint32_t* row_offs, const float* weights,
+                       uint32_t nk);
+
+// 全 GPU MoE 流程（Gemma4 MoE）：router norm(router_scale)+gemv+softmax+
+// top-k(重归一 × per_expert_scale) → 专家输入 norm(pre_norm_w) →
+// gate_up(Q4_K)+GEGLU → down(Q4_0)+加权累加，全部编码进当前 GPU 批处理，
+// 无 CPU 同步/flush；out 覆盖写。
+// 约束：router/gate_up 为 Q4_K、down 为 Q4_0；1 <= top_k <= 16；
+// 1 <= n_experts <= 1024；各 scratch 与 out/x 须为已注册共享内存。
+struct MoeArgs {
+    const uint8_t* router_w;
+    uint32_t       router_dtype;
+    const float*   router_scale;      // (hidden,)
+    const float*   pre_norm_w;        // (hidden,)
+    const float*   per_expert_scale;  // (n_experts,)
+    const uint8_t* gate_up_w;         // Q4_K，每专家 2*inter 行
+    const uint8_t* down_w;            // Q4_0，每专家 hidden 行
+    const float*   x;
+    float*         out;
+    float*         rtmp;              // (hidden,)
+    float*         logits;            // (n_experts,)
+    float*         xin;               // (hidden,)
+    float*         gu;                // (top_k * inter,)
+    float*         topk_idx;          // (16,) 以 float 存整数
+    float*         topk_w;            // (16,)
+    uint32_t       hidden, inter, n_experts, top_k;
+    float          eps;
+};
+bool moe_router_gate_up_down(const MoeArgs& a);
 
 // ---- DeltaNetStep（线性注意力，与 gemv 同队列，并入同一批处理）----------
 // 全部缓冲/参数。qkv_in 原地改写为卷积输出；dn_state/dn_conv_hist 为跨

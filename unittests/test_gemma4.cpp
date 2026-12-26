@@ -175,3 +175,63 @@ TEST(Gemma4, SupportsSpeculativeDerivedFromGraph) {
     EXPECT_TRUE(L.model->supports_speculative())
         << "图就绪且算子都声明 snapshot_safe，应支持投机（无损逐 token verify）";
 }
+
+// ---------------------------------------------------------------------------
+// Gemma4 26B-A4B 形态（MoE + attention_k_eq_v + full 层更少 KV heads）
+// ---------------------------------------------------------------------------
+namespace {
+const char* kMoeFixture = LHM_TEST_FIXTURE_DIR "/tiny_gemma4_moe.lmf";
+}
+
+TEST(Gemma4Moe, ParseConfigAndLoad) {
+    Loaded L(kMoeFixture);
+    ASSERT_TRUE(L.ok) << "tiny_gemma4_moe.lmf 加载失败";
+    const ModelConfig cfg = L.model->parse_config(L.lmf);
+    EXPECT_EQ(cfg.arch, "gemma4");
+    EXPECT_EQ(cfg.n_layers, 2);
+    EXPECT_EQ(cfg.n_experts, 4);
+    EXPECT_EQ(cfg.n_experts_per_tok, 2);
+    EXPECT_EQ(cfg.moe_intermediate_size, 16);
+    EXPECT_EQ(cfg.attention_k_eq_v, 1);
+    EXPECT_EQ(cfg.enable_moe_block, 1);
+    EXPECT_GT(cfg.num_global_key_value_heads, 0);
+}
+
+TEST(Gemma4Moe, ComputeGraphEmitted) {
+    Loaded L(kMoeFixture);
+    ASSERT_TRUE(L.ok);
+    const std::string dump = L.model->dump_compute_graph();
+    ASSERT_FALSE(dump.empty());
+    EXPECT_NE(dump.find("|MoeFfn|"), std::string::npos);
+    EXPECT_NE(dump.find("|GeGLU|"), std::string::npos);
+    EXPECT_NE(dump.find("|AttentionDecode|"), std::string::npos);
+    EXPECT_NE(dump.find("|LMHead|"), std::string::npos);
+}
+
+TEST(Gemma4Moe, ForwardProducesFiniteLogitsAndMatchesStep) {
+    Loaded L(kMoeFixture);
+    ASSERT_TRUE(L.ok);
+    const int V = L.model->vocab_size();
+    const std::vector<int> toks = {3, 5, 2, 6};
+
+    L.model->reset_state();
+    auto pre = L.model->forward(toks, 0);
+    ASSERT_EQ((int)pre.size(), V);
+    for (float x : pre) {
+        ASSERT_TRUE(std::isfinite(x));
+        EXPECT_LE(std::fabs(x), 30.f + 1e-3f);
+    }
+
+    L.model->reset_state();
+    std::vector<float> step;
+    for (size_t i = 0; i < toks.size(); ++i)
+        step = L.model->forward({toks[i]}, (int)i);
+    ASSERT_EQ(pre.size(), step.size());
+    double max_rel = 0;
+    for (size_t i = 0; i < pre.size(); ++i) {
+        const double d = std::fabs((double)pre[i] - (double)step[i]);
+        const double s = std::max(1.0, std::fabs((double)pre[i]));
+        max_rel = std::max(max_rel, d / s);
+    }
+    EXPECT_LT(max_rel, 2e-5) << "MoE 路径 prefill 与逐 token 不一致";
+}

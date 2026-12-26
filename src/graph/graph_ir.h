@@ -209,6 +209,13 @@ struct MoeAttrs {           // Qwen4 MoeFfn
     const WeightRef* sh_up     = nullptr;
     const WeightRef* sh_down   = nullptr;  // (H, SH)
     const float* sh_gate_v     = nullptr;  // (H,) 共享专家 gate（标量门）
+    // ---- Gemma4 MoE 变体（默认值保持 Qwen4 语义）----------------------
+    const float* router_scale      = nullptr;  // (H,) router 输入缩放
+    float        router_inv_sqrt   = 0.f;      // 1/sqrt(H)
+    const float* pre_norm_w        = nullptr;  // (H,) 专家输入 plain norm 权重
+    float        eps               = 1e-6f;
+    const float* per_expert_scale  = nullptr;  // (E,) 每专家输出缩放
+    bool         gelu_gate         = false;    // true: gelu_tanh 门控
 };
 struct PleStepAttrs {       // Qwen4 PleStep
     int hidden = 0, hc = 0, kw = 0, dil = 0, head_dim = 0, n_heads = 0;

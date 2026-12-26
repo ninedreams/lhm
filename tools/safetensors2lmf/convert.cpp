@@ -155,13 +155,13 @@ int quant_block_elems(lhm::quant::Type t) {
                : lhm::quant::kQK_K;
 }
 
-// FP8 是块量化（block=32）：2D 以上张量的行宽（dims[1:] 乘积）不是
-// 32 的整数倍时，加载期 gemv 会拒绝（行宽不对齐块大小）。与 lhm-quantize
-// 一致：跳过量化并告警，退回非量化类型保证产物可加载。
+// FP8 是块量化（block=32）：2D 以上张量按行主序展平为 (rows, cols)，
+// 行宽取最后一维（MoE 专家权重 [E, R, C] 行宽是 C，不是 R*C），
+// 不是 32 的整数倍时加载期 gemv 会拒绝（行宽不对齐块大小）。与
+// lhm-quantize 一致：跳过量化并告警，退回非量化类型保证产物可加载。
 bool fp8_row_aligned(const std::vector<int64_t>& shape) {
     if (shape.size() <= 1) return true;
-    uint64_t cols = 1;
-    for (size_t i = 1; i < shape.size(); ++i) cols *= (uint64_t)shape[i];
+    const uint64_t cols = (uint64_t)shape.back();
     return cols % (uint64_t)lhm::quant::kBlockSize == 0;
 }
 
@@ -942,9 +942,9 @@ size_t convert_tensors(lhm::LmfWriter& w,
                                 !(e.shape.size() == 3 && e.shape[1] == 1)) {
                                 quant_it = true;
                                 qt = lhm::quant::mix_pick(opts.quant.policy, name);
-                                int64_t cols = 1;
-                                for (size_t d = 1; d < e.shape.size(); ++d)
-                                    cols *= e.shape[d];
+                                // 行宽取最后一维：>=3D 张量（MoE 专家 [E, R, C]）
+                                // 按行主序展平为 (E*R, C) 行，块边界按 C 对齐
+                                const int64_t cols = e.shape.back();
                                 const int bs = quant_block_elems(qt);
                                 if ((cols % bs) != 0) {
                                     if (bs == lhm::quant::kQK_K &&

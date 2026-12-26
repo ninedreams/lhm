@@ -12,6 +12,7 @@
 #import <Metal/Metal.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -537,6 +538,266 @@ kernel void gpu_geglu(device float* o [[buffer(0)]],
     inner = clamp(inner, -15.0f, 15.0f);
     const float gel = 0.5f * x * (1.0f + tanh(inner));
     o[i] = gel * b[p.off_b + i];
+}
+
+struct AxpyConst { uint n; float s; uint overwrite; };
+// overwrite ? dst[i] = s*src[i] : dst[i] += s*src[i]
+kernel void gpu_axpy(device float* dst [[buffer(0)]],
+                     const device float* src [[buffer(1)]],
+                     constant AxpyConst& p [[buffer(2)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i >= p.n) return;
+    if (p.overwrite != 0u) dst[i] = p.s * src[i];
+    else dst[i] += p.s * src[i];
+}
+
+// ---- MoE 融合专家内核 -----------------------------------------------------
+// 常量布局与宿主侧 MoeGuConstC / MoeMixConstC 必须逐字段一致。
+struct MoeGuConst { uint inter; uint cols; uint nk; uint row_offs[16]; };
+// 每个 threadgroup 计算一个 (专家 j, 行 row)：gate = W[off+row]·x、
+// up = W[off+inter+row]·x，GEGLU 后写 out[j*inter + row]。
+kernel void moe_gate_up_geglu_q4k(const device uint8_t* w [[buffer(0)]],
+                                  const device float* x [[buffer(1)]],
+                                  device float* out [[buffer(2)]],
+                                  constant MoeGuConst& p [[buffer(3)]],
+                                  uint gid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_position_in_threadgroup]],
+                                  uint tgs [[threads_per_threadgroup]]) {
+    const uint j = gid / p.inter;
+    const uint row = gid - j * p.inter;
+    const uint cols = p.cols;
+    const uint ns = cols >> 5;
+    const size_t rowbytes = (size_t)(cols >> 8) * 138;
+    const uint base = p.row_offs[j] + row;
+    const device uint8_t* rg = w + (size_t)base * rowbytes;
+    const device uint8_t* ru = w + (size_t)(base + p.inter) * rowbytes;
+    const float inv = 1.0f / 7.5f;
+    float ag = 0.0f, au = 0.0f;
+    for (uint s = tid; s < ns; s += tgs) {
+        ag += q4k_slice(rg, x, s, inv);
+        au += q4k_slice(ru, x, s, inv);
+    }
+    ag = simd_sum(ag);
+    au = simd_sum(au);
+    if (tgs == 32) {
+        if (tid == 0) {
+            float inner =
+                0.7978845608028654f * (ag + 0.044715f * ag * ag * ag);
+            inner = clamp(inner, -15.0f, 15.0f);
+            out[(size_t)j * p.inter + row] =
+                0.5f * ag * (1.0f + tanh(inner)) * au;
+        }
+        return;
+    }
+    threadgroup float pg[4];
+    threadgroup float pu[4];
+    if ((tid & 31) == 0) { pg[tid >> 5] = ag; pu[tid >> 5] = au; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tg = 0.0f, tu = 0.0f;
+        for (uint g = 0; g < (tgs >> 5); ++g) { tg += pg[g]; tu += pu[g]; }
+        float inner = 0.7978845608028654f * (tg + 0.044715f * tg * tg * tg);
+        inner = clamp(inner, -15.0f, 15.0f);
+        out[(size_t)j * p.inter + row] =
+            0.5f * tg * (1.0f + tanh(inner)) * tu;
+    }
+}
+
+struct MoeMixConst {
+    uint cols;
+    uint nk;
+    uint row_offs[16];
+    float weights[16];
+};
+// 每个 threadgroup 负责一行输出：跨 top-k 专家（扁平化 block 索引）做
+// Q4_0 点积并按 weights[j] 加权求和，覆盖写 out[row]。
+kernel void moe_down_mix_q4_0(const device uint8_t* w [[buffer(0)]],
+                              const device float* xs [[buffer(1)]],
+                              device float* out [[buffer(2)]],
+                              constant MoeMixConst& p [[buffer(3)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_position_in_threadgroup]],
+                              uint tgs [[threads_per_threadgroup]]) {
+    const uint cols = p.cols;
+    const uint nsb = cols >> 5;
+    const uint total = p.nk * nsb;
+    const size_t rowbytes = (size_t)nsb * 18;
+    float acc = 0.0f;
+    for (uint q = tid; q < total; q += tgs) {
+        const uint j = q / nsb;
+        const uint s = q - j * nsb;
+        const uint wrow = p.row_offs[j] + row;
+        const device uint8_t* blk =
+            w + (size_t)wrow * rowbytes + (size_t)s * 18;
+        const float d = (float)*(const device half*)blk;
+        const device uint8_t* qs = blk + 2;
+        const device float* xsj = xs + (size_t)j * cols + (size_t)s * 32;
+        float a = 0.0f;
+        for (uint i = 0; i < 16; ++i) {
+            const uint8_t byte = qs[i];
+            const float lo = (float)((int)(byte & 0x0f) - 8);
+            const float hi = (float)((int)(byte >> 4) - 8);
+            a += lo * xsj[2 * i] + hi * xsj[2 * i + 1];
+        }
+        acc += (a * d) * p.weights[j];
+    }
+    acc = simd_sum(acc);
+    threadgroup float partial[4];
+    if ((tid & 31) == 0) partial[tid >> 5] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        for (uint g = 0; g < (tgs >> 5); ++g) t += partial[g];
+        out[row] = t;
+    }
+}
+
+// ---- 全 GPU MoE：router top-k + 设备侧专家索引版 gate_up/down ------------
+struct TopkConst { uint n; uint k; };
+// 单线程：softmax(logits[n]) → 取 top-k → 重归一 × per_expert_scale。
+// n <= 1024（threadgroup 暂存 probs/used，避免线程私有大数组）。
+kernel void moe_router_topk(const device float* lg [[buffer(0)]],
+                            const device float* exs [[buffer(1)]],
+                            device float* idx [[buffer(2)]],
+                            device float* wts [[buffer(3)]],
+                            constant TopkConst& p [[buffer(4)]],
+                            uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+    const uint n = p.n;
+    const uint k = p.k;
+    threadgroup float probs[1024];
+    threadgroup uchar used[1024];
+    float mx = -1e30f;
+    for (uint i = 0; i < n; ++i) {
+        const float v = lg[i];
+        if (v > mx) mx = v;
+    }
+    float sum = 0.0f;
+    for (uint i = 0; i < n; ++i) {
+        const float e = exp(lg[i] - mx);
+        probs[i] = e;
+        sum += e;
+        used[i] = 0;
+    }
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
+    for (uint i = 0; i < n; ++i) probs[i] *= inv;
+    float wsum = 0.0f;
+    for (uint j = 0; j < k; ++j) {
+        uint best = 0;
+        float bv = -1.0f;
+        for (uint i = 0; i < n; ++i) {
+            if (used[i] == 0 && probs[i] > bv) {
+                bv = probs[i];
+                best = i;
+            }
+        }
+        used[best] = 1;
+        idx[j] = (float)best;
+        wts[j] = bv;   // 暂存选中概率，最后统一重归一
+        wsum += bv;
+    }
+    if (wsum <= 0.0f) wsum = 1.0f;
+    for (uint j = 0; j < k; ++j) {
+        const uint e = (uint)idx[j];
+        wts[j] = (wts[j] / wsum) * exs[e];
+    }
+}
+
+struct MoeGuDevConst { uint inter; uint cols; uint nk; };
+// 与 moe_gate_up_geglu_q4k 相同，但专家 id 由 GPU 缓冲 idx[j] 给出。
+kernel void moe_gate_up_geglu_q4k_dev(
+    const device uint8_t* w [[buffer(0)]],
+    const device float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    const device float* idx [[buffer(3)]],
+    constant MoeGuDevConst& p [[buffer(4)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]]) {
+    const uint j = gid / p.inter;
+    const uint row = gid - j * p.inter;
+    const uint cols = p.cols;
+    const uint ns = cols >> 5;
+    const size_t rowbytes = (size_t)(cols >> 8) * 138;
+    const uint base = (uint)idx[j] * 2 * p.inter + row;
+    const device uint8_t* rg = w + (size_t)base * rowbytes;
+    const device uint8_t* ru = w + (size_t)(base + p.inter) * rowbytes;
+    const float inv = 1.0f / 7.5f;
+    float ag = 0.0f, au = 0.0f;
+    for (uint s = tid; s < ns; s += tgs) {
+        ag += q4k_slice(rg, x, s, inv);
+        au += q4k_slice(ru, x, s, inv);
+    }
+    ag = simd_sum(ag);
+    au = simd_sum(au);
+    if (tgs == 32) {
+        if (tid == 0) {
+            float inner =
+                0.7978845608028654f * (ag + 0.044715f * ag * ag * ag);
+            inner = clamp(inner, -15.0f, 15.0f);
+            out[(size_t)j * p.inter + row] =
+                0.5f * ag * (1.0f + tanh(inner)) * au;
+        }
+        return;
+    }
+    threadgroup float pg[4];
+    threadgroup float pu[4];
+    if ((tid & 31) == 0) { pg[tid >> 5] = ag; pu[tid >> 5] = au; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tg = 0.0f, tu = 0.0f;
+        for (uint g = 0; g < (tgs >> 5); ++g) { tg += pg[g]; tu += pu[g]; }
+        float inner = 0.7978845608028654f * (tg + 0.044715f * tg * tg * tg);
+        inner = clamp(inner, -15.0f, 15.0f);
+        out[(size_t)j * p.inter + row] =
+            0.5f * tg * (1.0f + tanh(inner)) * tu;
+    }
+}
+
+struct MoeMixDevConst { uint cols; uint nk; uint hidden; };
+// 与 moe_down_mix_q4_0 相同，但专家 id / 权重取自 GPU 缓冲。
+kernel void moe_down_mix_q4_0_dev(
+    const device uint8_t* w [[buffer(0)]],
+    const device float* xs [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    const device float* idx [[buffer(3)]],
+    const device float* wts [[buffer(4)]],
+    constant MoeMixDevConst& p [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]]) {
+    const uint cols = p.cols;
+    const uint nsb = cols >> 5;
+    const uint total = p.nk * nsb;
+    const size_t rowbytes = (size_t)nsb * 18;
+    float acc = 0.0f;
+    for (uint q = tid; q < total; q += tgs) {
+        const uint j = q / nsb;
+        const uint s = q - j * nsb;
+        const uint wrow = (uint)idx[j] * p.hidden + row;
+        const device uint8_t* blk =
+            w + (size_t)wrow * rowbytes + (size_t)s * 18;
+        const float d = (float)*(const device half*)blk;
+        const device uint8_t* qs = blk + 2;
+        const device float* xsj = xs + (size_t)j * cols + (size_t)s * 32;
+        float a = 0.0f;
+        for (uint i = 0; i < 16; ++i) {
+            const uint8_t byte = qs[i];
+            const float lo = (float)((int)(byte & 0x0f) - 8);
+            const float hi = (float)((int)(byte >> 4) - 8);
+            a += lo * xsj[2 * i] + hi * xsj[2 * i + 1];
+        }
+        acc += (a * d) * wts[j];
+    }
+    acc = simd_sum(acc);
+    threadgroup float partial[4];
+    if ((tid & 31) == 0) partial[tid >> 5] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        for (uint g = 0; g < (tgs >> 5); ++g) t += partial[g];
+        out[row] = t;
+    }
 }
 
 // ---- DeltaNetStep（线性注意力，与 gemv/逐元素算子同队列）-----------------
@@ -1224,6 +1485,7 @@ bool gemv2_dtype(uint32_t dtype, const uint8_t* w1, const uint8_t* w2,
 
 namespace {
 struct RmsConst { uint32_t n; float eps; uint32_t plus_one; };
+struct AxpyConst { uint32_t n; float s; uint32_t overwrite; };
 struct AddConst { uint32_t n; };
 struct SwiConst { uint32_t inter; };
 struct ScaleConst { uint32_t n; float s; };
@@ -1314,6 +1576,196 @@ bool geglu(float* o, const float* a, const float* b, uint32_t n,
     BoundBuf bb[3] = {{ob, oo}, {ab, ao}, {bbuf, bo}};
     GegluConst gc{n, off_b};
     encode_locked(c, p, bb, 3, &gc, sizeof(gc), (n + 63) / 64, 64);
+    return true;
+}
+
+bool axpy_scaled(float* dst, const float* src, uint32_t n, float s,
+                 bool overwrite) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    id<MTLComputePipelineState> p = pipe("gpu_axpy");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t doff = 0, soff = 0;
+    id<MTLBuffer> db = seg_of(dst, &doff);
+    id<MTLBuffer> sb = seg_of(src, &soff);
+    if (!db || !sb) return false;
+    BoundBuf bb[2] = {{db, doff}, {sb, soff}};
+    AxpyConst ac{n, s, overwrite ? 1u : 0u};
+    encode_locked(c, p, bb, 2, &ac, sizeof(ac), (n + 63) / 64, 64);
+    return true;
+}
+
+struct MoeGuConstC {
+    uint32_t inter;
+    uint32_t cols;
+    uint32_t nk;
+    uint32_t row_offs[16];
+};
+
+bool moe_gate_up_geglu_q4k(const uint8_t* w, const float* x, float* out,
+                           uint32_t inter, uint32_t cols,
+                           const uint32_t* row_offs, uint32_t nk) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    if (nk == 0 || nk > 16 || inter == 0 || cols == 0) return false;
+    if ((cols & 255u) != 0) return false;   // K-quant 超块对齐
+    id<MTLComputePipelineState> p = pipe("moe_gate_up_geglu_q4k");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t wo = 0, xo = 0, oo = 0;
+    id<MTLBuffer> wb = seg_of(w, &wo);
+    id<MTLBuffer> xb = seg_of(x, &xo);
+    id<MTLBuffer> ob = seg_of(out, &oo);
+    if (!wb || !xb || !ob) return false;
+    BoundBuf bb[3] = {{wb, wo}, {xb, xo}, {ob, oo}};
+    MoeGuConstC cc{inter, cols, nk, {}};
+    for (uint32_t j = 0; j < nk; ++j) cc.row_offs[j] = row_offs[j];
+    encode_locked(c, p, bb, 3, &cc, sizeof(cc), nk * inter, 32);
+    return true;
+}
+
+struct MoeMixConstC {
+    uint32_t cols;
+    uint32_t nk;
+    uint32_t row_offs[16];
+    float weights[16];
+};
+
+bool moe_down_mix_q4_0(const uint8_t* w, const float* xs, float* out,
+                       uint32_t hidden, uint32_t cols,
+                       const uint32_t* row_offs, const float* weights,
+                       uint32_t nk) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    if (nk == 0 || nk > 16 || hidden == 0 || cols == 0) return false;
+    if ((cols & 31u) != 0) return false;    // 基础块 32 对齐
+    id<MTLComputePipelineState> p = pipe("moe_down_mix_q4_0");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t wo = 0, xo = 0, oo = 0;
+    id<MTLBuffer> wb = seg_of(w, &wo);
+    id<MTLBuffer> xb = seg_of(xs, &xo);
+    id<MTLBuffer> ob = seg_of(out, &oo);
+    if (!wb || !xb || !ob) return false;
+    BoundBuf bb[3] = {{wb, wo}, {xb, xo}, {ob, oo}};
+    MoeMixConstC cc{cols, nk, {}, {}};
+    for (uint32_t j = 0; j < nk; ++j) {
+        cc.row_offs[j] = row_offs[j];
+        cc.weights[j] = weights[j];
+    }
+    encode_locked(c, p, bb, 3, &cc, sizeof(cc), hidden, 128);
+    return true;
+}
+
+namespace {
+struct TopkConstC { uint32_t n; uint32_t k; };
+struct MoeGuDevConstC { uint32_t inter; uint32_t cols; uint32_t nk; };
+struct MoeMixDevConstC { uint32_t cols; uint32_t nk; uint32_t hidden; };
+} // namespace
+
+// router top-k：softmax + top-k + 重归一 × per_expert_scale（单线程内核）。
+static bool moe_topk_dev(const float* logits, const float* ex_scale,
+                         float* idx, float* wts, uint32_t n, uint32_t k) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    id<MTLComputePipelineState> p = pipe("moe_router_topk");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t lo = 0, io = 0, wo = 0;
+    id<MTLBuffer> lb = seg_of(logits, &lo);
+    id<MTLBuffer> ib = seg_of(idx, &io);
+    id<MTLBuffer> wb = seg_of(wts, &wo);
+    if (!lb || !ib || !wb) return false;
+    size_t eo = 0;
+    id<MTLBuffer> eb = seg_of(ex_scale, &eo);
+    if (!eb) {   // per_expert_scale 为宿主常量向量：暂存一份（按指针缓存）
+        eb = stage_buffer(ex_scale, (size_t)n * sizeof(float));
+        eo = 0;
+        if (!eb) return false;
+    }
+    BoundBuf bb[4] = {{lb, lo}, {eb, eo}, {ib, io}, {wb, wo}};
+    TopkConstC tc{n, k};
+    encode_locked(c, p, bb, 4, &tc, sizeof(tc), 1, 1);
+    return true;
+}
+
+// 设备索引版 gate_up+GEGLU（专家 id 取自 GPU 缓冲 idx）。
+static bool moe_gate_up_geglu_q4k_dev(const uint8_t* w, const float* x,
+                                      float* out, const float* idx,
+                                      uint32_t inter, uint32_t cols,
+                                      uint32_t nk) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    if (nk == 0 || nk > 16 || inter == 0 || cols == 0) return false;
+    if ((cols & 255u) != 0) return false;
+    id<MTLComputePipelineState> p = pipe("moe_gate_up_geglu_q4k_dev");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t wo = 0, xo = 0, oo = 0, io = 0;
+    id<MTLBuffer> wb = seg_of(w, &wo);
+    id<MTLBuffer> xb = seg_of(x, &xo);
+    id<MTLBuffer> ob = seg_of(out, &oo);
+    id<MTLBuffer> ib = seg_of(idx, &io);
+    if (!wb || !xb || !ob || !ib) return false;
+    BoundBuf bb[4] = {{wb, wo}, {xb, xo}, {ob, oo}, {ib, io}};
+    MoeGuDevConstC cc{inter, cols, nk};
+    encode_locked(c, p, bb, 4, &cc, sizeof(cc), nk * inter, 32);
+    return true;
+}
+
+// 设备索引版 down + 加权累加（专家 id / 权重取自 GPU 缓冲）。
+static bool moe_down_mix_q4_0_dev(const uint8_t* w, const float* xs,
+                                  float* out, const float* idx,
+                                  const float* wts, uint32_t hidden,
+                                  uint32_t cols, uint32_t nk) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    if (nk == 0 || nk > 16 || hidden == 0 || cols == 0) return false;
+    if ((cols & 31u) != 0) return false;
+    id<MTLComputePipelineState> p = pipe("moe_down_mix_q4_0_dev");
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    size_t wo = 0, xo = 0, oo = 0, io = 0, wto = 0;
+    id<MTLBuffer> wb = seg_of(w, &wo);
+    id<MTLBuffer> xb = seg_of(xs, &xo);
+    id<MTLBuffer> ob = seg_of(out, &oo);
+    id<MTLBuffer> ib = seg_of(idx, &io);
+    id<MTLBuffer> wtb = seg_of(wts, &wto);
+    if (!wb || !xb || !ob || !ib || !wtb) return false;
+    BoundBuf bb[5] = {{wb, wo}, {xb, xo}, {ob, oo}, {ib, io}, {wtb, wto}};
+    MoeMixDevConstC cc{cols, nk, hidden};
+    encode_locked(c, p, bb, 5, &cc, sizeof(cc), hidden, 128);
+    return true;
+}
+
+bool moe_router_gate_up_down(const MoeArgs& a) {
+    MetalCtx& c = ctx();
+    if (!c.ok) return false;
+    if (a.hidden == 0 || a.inter == 0 || a.n_experts == 0 ||
+        a.n_experts > 1024 || a.top_k == 0 || a.top_k > 16)
+        return false;
+    if ((a.hidden & 255u) != 0 || (a.inter & 31u) != 0) return false;
+    // router 输入：rmsnorm_plain(x) * 1/sqrt(H) * router.scale
+    if (!rmsnorm(a.x, a.router_scale, a.rtmp, 1, a.hidden, a.eps, false))
+        return false;
+    if (!scale(a.rtmp, a.hidden, 1.0f / std::sqrt((float)a.hidden)))
+        return false;
+    if (!gemv_dtype(a.router_dtype, a.router_w, a.rtmp, a.logits,
+                    a.n_experts, a.hidden))
+        return false;
+    if (!moe_topk_dev(a.logits, a.per_expert_scale, a.topk_idx, a.topk_w,
+                      a.n_experts, a.top_k))
+        return false;
+    // 专家输入：rmsnorm_gated(x, pre_norm_w)
+    if (!rmsnorm(a.x, a.pre_norm_w, a.xin, 1, a.hidden, a.eps, false))
+        return false;
+    if (!moe_gate_up_geglu_q4k_dev(a.gate_up_w, a.xin, a.gu, a.topk_idx,
+                                   a.inter, a.hidden, a.top_k))
+        return false;
+    if (!moe_down_mix_q4_0_dev(a.down_w, a.gu, a.out, a.topk_idx, a.topk_w,
+                               a.hidden, a.inter, a.top_k))
+        return false;
     return true;
 }
 

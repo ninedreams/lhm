@@ -122,6 +122,8 @@ public:
     // mmap 区域基址与大小（页对齐基址；GPU 零拷贝注册用）。
     const void* mmap_base() const;
     uint64_t    mmap_size() const;
+    // 文件路径（load 期顺序预读/诊断用）。
+    const std::string& path() const;
 
 
 private:

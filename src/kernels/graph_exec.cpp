@@ -24,6 +24,7 @@ inline bool metal_deferred_op(duma::BackendKind k, OpType op) {
         case OpType::GeGLU:
         case OpType::DeltaNetStep:
         case OpType::AttentionDecode:
+        case OpType::MoeFfn:
             return true;
         default:
             return false;

@@ -298,6 +298,7 @@ void LmfWriter::close() {
 
 struct LmfReaderImpl {
     int         fd = -1;
+    std::string path;
     void*       map = nullptr;
     size_t      map_size = 0;
     std::vector<LmfKV> kvs;
@@ -325,6 +326,7 @@ void LmfReader::close() {
 
 void LmfReader::open(const std::string& path) {
     close();
+    impl_->path = path;
     impl_->fd = ::open(path.c_str(), O_RDONLY);
     if (impl_->fd < 0) fail("cannot open '" + path + "'");
     struct stat st{};
@@ -487,6 +489,7 @@ const std::vector<LmfKV>& LmfReader::kv() const { return impl_->kvs; }
 const std::vector<LmfTensorInfo>& LmfReader::tensors() const { return impl_->tensors; }
 const std::vector<LmfAssetInfo>& LmfReader::assets() const { return impl_->assets; }
 const void* LmfReader::mmap_base() const { return impl_->map; }
+const std::string& LmfReader::path() const { return impl_->path; }
 
 uint64_t LmfReader::mmap_size() const { return impl_->map_size; }
 
