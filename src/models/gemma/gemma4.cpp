@@ -1419,13 +1419,19 @@ Gemma4::~Gemma4() = default;
 std::string Gemma4::build_chat_prompt(const std::string& user_text) const {
     // Gemma4 canonical chat template（简化：无 system/tools）：
     //   <bos><|turn>user\n{text}<turn|>\n<|turn>model\n
-    //   <|channel>thought\n<channel|>
     //（<bos> 为特殊 token，由 tokenizer 特殊符号匹配转为 id 2）
-    // enable_thinking=false（默认）时官方模板会在 model 段预填空的
-    // thought 通道（闭合），模型视思考已结束直接输出正文；缺少这段
-    // 预填会让模型自己生成 <|channel>thought\n<channel|> 标签。
-    return "<bos><|turn>user\n" + user_text +
-           "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+    // 变体差异（见官方 README / chat_template.jinja）：
+    //   - 26B 等非 E2B/E4B 变体：enable_thinking=false（默认）时官方模板
+    //     会在 model 段预填空且闭合的 thought 通道，模型视思考已结束直接
+    //     输出正文；缺少这段预填会让模型自己生成 <|channel>thought\n<channel|>
+    //     标签。
+    //   - E2B/E4B（带 PLE，ple_dim_ > 0）例外：thinking 由 system 段
+    //     <|think|> 控制，关闭时官方模板不预填 thought，模型直接输出正文；
+    //     预填闭合 thought 反而会让模型在通道外先输出一段思考。
+    std::string p = "<bos><|turn>user\n" + user_text +
+                    "<turn|>\n<|turn>model\n";
+    if (ple_dim_ == 0) p += "<|channel>thought\n<channel|>";
+    return p;
 }
 
 } // namespace lhm
