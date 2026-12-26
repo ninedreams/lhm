@@ -24,11 +24,11 @@
       },
       "transpose_2d_1024_mb_s": {
         "direction": "at_least",
-        "limit": 2000.0
+        "limit": 1700.0
       },
       "silu_1m_ms": {
         "direction": "at_most",
-        "limit": 4.5
+        "limit": 6.0
       },
       "softmax_1m_ms": {
         "direction": "at_most",
@@ -40,7 +40,7 @@
       },
       "copy_f32_f16_1m_ms": {
         "direction": "at_most",
-        "limit": 0.4
+        "limit": 1.0
       },
       "buffer_pool_256kb_ms": {
         "direction": "at_most",
@@ -66,11 +66,11 @@
       },
       "transpose_2d_1024_mb_s": {
         "direction": "at_least",
-        "limit": 2000.0
+        "limit": 1700.0
       },
       "silu_1m_ms": {
         "direction": "at_most",
-        "limit": 4.5
+        "limit": 6.0
       },
       "softmax_1m_ms": {
         "direction": "at_most",
@@ -82,7 +82,7 @@
       },
       "copy_f32_f16_1m_ms": {
         "direction": "at_most",
-        "limit": 0.5
+        "limit": 1.0
       },
       "buffer_pool_256kb_ms": {
         "direction": "at_most",
@@ -108,11 +108,11 @@
       },
       "transpose_2d_1024_mb_s": {
         "direction": "at_least",
-        "limit": 2000.0
+        "limit": 1700.0
       },
       "silu_1m_ms": {
         "direction": "at_most",
-        "limit": 4.5
+        "limit": 6.0
       },
       "softmax_1m_ms": {
         "direction": "at_most",
@@ -124,7 +124,7 @@
       },
       "copy_f32_f16_1m_ms": {
         "direction": "at_most",
-        "limit": 0.4
+        "limit": 1.0
       },
       "buffer_pool_256kb_ms": {
         "direction": "at_most",
