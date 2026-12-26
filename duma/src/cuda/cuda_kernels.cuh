@@ -424,6 +424,22 @@ static __global__ void k_gemv_q4_0(const uint8_t* __restrict__ w,
     if (lane == 0) y[row] = acc;
 }
 
+// F32：直接点积（tiny fixture / 未量化权重）
+static __global__ void k_gemv_f32(const float* __restrict__ w,
+                           const float* __restrict__ x,
+                           float* __restrict__ y,
+                           uint32_t rows, uint32_t cols) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t lane = threadIdx.x & 31;
+    const float* rowp = w + (size_t)row * cols;
+    float acc = 0.0f;
+    for (uint32_t i = lane; i < cols; i += 32) acc += rowp[i] * x[i];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) y[row] = acc;
+}
+
 // F16：2 字节/元素
 static __global__ void k_gemv_f16(const uint8_t* __restrict__ w,
                            const float* __restrict__ x,

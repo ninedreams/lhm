@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "duma/cuda_gemv.h"
 #include "lmf/lmf.h"
 #include "models/model.h"
 #include "models/model_registry.h"
@@ -152,15 +153,19 @@ TEST(Gemma4, DecodeDeterministic) {
 }
 // 后端契约：Gemma4 只有 host 内核（无设备执行器）。设备驻留后端
 // （CUDA）必须显式失败——不允许「-device cuda 实际悄悄跑 CPU」。
-TEST(Gemma4, RejectsDeviceResidentBackend) {
+TEST(Gemma4, DeclaresDeviceExecutor) {
     LmfReader lmf;
     lmf.open(kFixture);
     auto model = ModelRegistry::instance().create(parse_arch(lmf));
     ASSERT_TRUE(model);
-    EXPECT_FALSE(model->has_device_executor());
+    // Gemma4 提供设备执行器（CUDA 设备驻留路径）；CUDA 不可用的构建上
+    // 显式 -device cuda 仍按能力探测失败，不静默降级。
+    EXPECT_TRUE(model->has_device_executor());
     const ModelConfig cfg = model->parse_config(lmf);
-    EXPECT_FALSE(model->init(cfg, "cuda"))
-        << "Gemma4 在设备驻留后端上必须失败（缺设备执行器）";
+    if (duma::cuda::gemv_supported())
+        EXPECT_TRUE(model->init(cfg, "cuda"));
+    else
+        EXPECT_FALSE(model->init(cfg, "cuda"));
 }
 
 // 投机能力由「图就绪 + 图算子 snapshot_safe」推导，而不是硬编码 true。

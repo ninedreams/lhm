@@ -80,16 +80,22 @@ struct AttnArgs {
     float*       attn_out = nullptr;  // (NH, HD) 输出
     const int*   p_dev = nullptr;     // 当前 token 绝对位置（设备内存，T = p+1）
     int   NH = 0, NK = 0, HD = 0, half = 0;
-    int   max_t = 0;       // block 内 scores 共享内存容量（= 模型 max_ctx；
-                           // 须先经 attention_prepare 校验并通过）
+    int   max_t = 0;       // 模型 max_ctx（kernel 内作为越界防御上限）
     float scale = 0.f;     // 1/sqrt(HD)
     float rms_eps = 1e-5f;
+    // 模型族差异（默认值 = Qwen3.5 gated full attention 语义）
+    int   q_gate     = 1;    // q_raw 每 head 为 [q | gate]；0 = 仅 q
+    int   plain_norm = 0;    // Q/K norm 用 plain w；0 = (1+w)
+    int   v_norm     = 0;    // V 过无权 RMSNorm（Gemma4）
+    int   write_kv   = 1;    // 0 = 只读源层 cache（YOCO 共享层）
+    int   window     = 0;    // >0: 只 attend 最近 window 个位置
+    float softcap    = 0.f;  // >0: score = cap*tanh(score/cap)
 };
 bool attention_decode(const AttnArgs& args);
 
-// 按 max_ctx 预检并登记 attention 的动态共享内存（>48KB 时需 opt-in）。
-// 必须在 CUDA Graph 录制之前调用；返回 false 表示当前上下文的共享内存
-// 装不下 max_t 个 token —— 调用方应拒绝启用 CUDA，绝不静默截断历史。
+// 加载期设备预检（max_t >= 1 且 CUDA 设备可用）。attention 采用 online
+// softmax，共享内存为固定大小，不随 max_t 增长，因此任意上下文长度都
+// 可启用设备执行；返回 false 表示参数/设备不可用。
 bool attention_prepare(int max_t);
 
 // ---- 全 forward pass 辅助 kernel（设备端指针，调用方管理 stream）----
@@ -100,6 +106,24 @@ void* stream();
 // RMSNorm (Gemma: x * rsqrt(mean(x^2)+eps) * (1+w))
 void rmsnorm_dev(const float* x, const float* w, float* out, int n,
                  float eps);
+// RMSNorm (plain: x * rsqrt(mean(x^2)+eps) * w，不带 1+；Gemma4)
+void rmsnorm_plain_dev(const float* x, const float* w, float* out, int n,
+                       float eps);
+// x[i] *= s（in-place；layer_scalar / embedding normalizer）
+void scale_dev(float* x, int n, float s);
+// GeGLU: out[i] = gelu_tanh(a[i]) * b[off_b + i]（out 可与 a 同址）
+void geglu_dev(const float* a, const float* b, float* out, int n,
+               int64_t off_b);
+// softcap: x[i] = cap*tanh(x[i]/cap)（in-place）
+void softcap_dev(float* x, int n, float cap);
+// Gemma4 PLE 预计算（设备端）：gemv(proj, x) → 逐层 plain rmsnorm +
+// per-layer embedding 融合（u = (rmsnorm(u*inv_sqrt_h, norm_w) +
+// pe_scale*pe) * 2^-0.5）。proj_w 为主机权重指针（须已注册区间）。
+bool ple_prepare_dev(uint32_t dtype, const uint8_t* proj_w,
+                     const float* x_dev, const float* pe_dev, float* u_dev,
+                     const float* norm_w_dev, int hidden, int ple_dim,
+                     int n_layers, float eps, float pe_scale,
+                     float inv_sqrt_h);
 // SwiGLU: out[i] = silu(gate[i]) * up[i]
 void swiglu_dev(const float* gate, const float* up, float* out, int n);
 // 残差: x[i] += out[i]

@@ -251,6 +251,92 @@ __global__ void k_conv_hist_shift(const float *__restrict__ qkv, float *__restri
     conv_hist[(size_t)(hist_rows - 1) * C + ch] = qkv[ch];
 }
 
+// ---- Gemma4 扩展：plain RMSNorm / Scale / GeGLU / softcap / PLE ----------
+// plain RMSNorm：out = x * rsqrt(mean(x^2)+eps) * w（不带 1+）
+__global__ void k_rmsnorm_plain(const float* __restrict__ x,
+                                const float* __restrict__ w,
+                                float* __restrict__ out, int n, float eps) {
+    const int tid = threadIdx.x;
+    float ss = 0.f;
+    for (int i = tid; i < n; i += kThreads) ss += x[i] * x[i];
+    __shared__ float sdata[kThreads];
+    for (int off = 16; off > 0; off >>= 1)
+        ss += __shfl_down_sync(0xffffffff, ss, off);
+    const int warp = tid / 32, lane = tid % 32;
+    if (lane == 0) sdata[warp] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (kThreads / 32)) ? sdata[tid] : 0.f;
+        for (int off = 16; off > 0; off >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, off);
+        if (tid == 0) sdata[0] = v;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(sdata[0] / (float)n + eps);
+    for (int i = tid; i < n; i += kThreads)
+        out[i] = x[i] * inv * w[i];
+}
+
+__global__ void k_scale_inplace(float* __restrict__ x, int n, float s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
+}
+
+// GeGLU: out[i] = gelu_tanh(a[i]) * b[off_b + i]
+__global__ void k_geglu(const float* __restrict__ a,
+                        const float* __restrict__ b,
+                        float* __restrict__ out, int n, int64_t off_b) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = a[i];
+    const float c = 0.7978845608028654f;
+    const float inner = c * (v + 0.044715f * v * v * v);
+    const float g = 0.5f * v * (1.f + tanhf(inner));
+    out[i] = g * b[off_b + i];
+}
+
+__global__ void k_softcap(float* __restrict__ x, int n, float cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = cap * tanhf(x[i] / cap);
+}
+
+// PLE 逐层归一化 + per-layer embedding 融合：每 block 处理一层切片
+__global__ void k_ple_finalize(float* __restrict__ u,
+                               const float* __restrict__ pe,
+                               const float* __restrict__ norm_w,
+                               int ple_dim, int n_layers, float eps,
+                               float pe_scale, float inv_sqrt_h) {
+    const int l = blockIdx.x;
+    if (l >= n_layers) return;
+    const int tid = threadIdx.x;
+    float* ul = u + (size_t)l * ple_dim;
+    const float* pel = pe + (size_t)l * ple_dim;
+    float ss = 0.f;
+    for (int i = tid; i < ple_dim; i += kThreads) {
+        const float t = ul[i] * inv_sqrt_h;
+        ss += t * t;
+    }
+    __shared__ float sdata[kThreads];
+    for (int off = 16; off > 0; off >>= 1)
+        ss += __shfl_down_sync(0xffffffff, ss, off);
+    const int warp = tid / 32, lane = tid % 32;
+    if (lane == 0) sdata[warp] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (kThreads / 32)) ? sdata[tid] : 0.f;
+        for (int off = 16; off > 0; off >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, off);
+        if (tid == 0) sdata[0] = v;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(sdata[0] / (float)ple_dim + eps);
+    const float inv_sqrt2 = 0.70710678118654752f;
+    for (int i = tid; i < ple_dim; i += kThreads) {
+        const float t = ul[i] * inv_sqrt_h;
+        ul[i] = (t * inv * norm_w[i] + pe_scale * pel[i]) * inv_sqrt2;
+    }
+}
+
 }  // namespace
 
 // ---- 公共 API -----------------------------------------------------------
@@ -292,6 +378,48 @@ void deltanet_step_dev(const DeltaNetArgs& a) {
         k_conv_hist_shift<<<blocks, kThreads, 0, get_stream()>>>(a.qkv, a.conv_hist,
                                                                  C, hist_rows);
     }
+}
+
+void rmsnorm_plain_dev(const float* x, const float* w, float* out, int n,
+                       float eps) {
+    k_rmsnorm_plain<<<1, kThreads, 0, get_stream()>>>(x, w, out, n, eps);
+}
+
+void scale_dev(float* x, int n, float s) {
+    if (n <= 0) return;
+    const int blocks = (n + kThreads - 1) / kThreads;
+    k_scale_inplace<<<blocks, kThreads, 0, get_stream()>>>(x, n, s);
+}
+
+void geglu_dev(const float* a, const float* b, float* out, int n,
+               int64_t off_b) {
+    if (n <= 0) return;
+    const int blocks = (n + kThreads - 1) / kThreads;
+    k_geglu<<<blocks, kThreads, 0, get_stream()>>>(a, b, out, n, off_b);
+}
+
+void softcap_dev(float* x, int n, float cap) {
+    if (n <= 0 || cap <= 0.f) return;
+    const int blocks = (n + kThreads - 1) / kThreads;
+    k_softcap<<<blocks, kThreads, 0, get_stream()>>>(x, n, cap);
+}
+
+bool ple_prepare_dev(uint32_t dtype, const uint8_t* proj_w,
+                     const float* x_dev, const float* pe_dev, float* u_dev,
+                     const float* norm_w_dev, int hidden, int ple_dim,
+                     int n_layers, float eps, float pe_scale,
+                     float inv_sqrt_h) {
+    if (!proj_w || !x_dev || !pe_dev || !u_dev || !norm_w_dev || hidden <= 0 ||
+        ple_dim <= 0 || n_layers <= 0)
+        return false;
+    const uint32_t rows = (uint32_t)(n_layers * ple_dim);
+    if (!duma::cuda::gemv_dev(dtype, proj_w, x_dev, u_dev, rows,
+                              (uint32_t)hidden))
+        return false;
+    k_ple_finalize<<<n_layers, kThreads, 0, get_stream()>>>(
+        u_dev, pe_dev, norm_w_dev, ple_dim, n_layers, eps, pe_scale,
+        inv_sqrt_h);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 void* stream() {

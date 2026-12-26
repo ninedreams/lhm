@@ -101,6 +101,14 @@ bool KernelTable::register_weights(const void* base, size_t bytes) {
     return ok;
 }
 
+void KernelTable::unregister_weights(const void* base) {
+    if (!base) return;
+    if (selected_ == BackendKind::Metal)
+        metal::unregister_shared(base);
+    else if (selected_ == BackendKind::Cuda)
+        cuda::unregister_weights(base);
+}
+
 void KernelTable::set_vram_reserve(size_t bytes) {
     cuda::set_vram_reserve(bytes);
 }

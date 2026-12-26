@@ -42,6 +42,9 @@ inline bool device_resident(duma::BackendKind bk) {
 inline bool register_weights(const void* base, uint64_t bytes) {
     return duma::KernelTable::instance().register_weights(base, (size_t)bytes);
 }
+inline void unregister_weights(const void* base) {
+    duma::KernelTable::instance().unregister_weights(base);
+}
 
 } // namespace kernels
 } // namespace lhm

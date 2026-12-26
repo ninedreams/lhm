@@ -82,6 +82,11 @@ public:
     bool metal_gemv_active() const {
         return kernels::gemv_active(duma::BackendKind::Metal);
     }
+    // 跨后端 golden 的只读观测：CUDA 设备执行器已冻结执行计划（设备镜像
+    // + 整图 capture/launch 路径就绪），而非落回 host 执行器。
+    bool cuda_graph_active() const {
+        return cuda_exec_ != nullptr && cuda_exec_->plan_ready();
+    }
     // 运行时额外内存：KV cache / deltanet 递推状态 / f32 反量化小张量 /
     // RoPE 缓存 / 计算图激活槽位（不含 mmap 权重与 lmf 资产）
     int64_t runtime_memory() const override;

@@ -103,7 +103,7 @@ constexpr int kWarp = 32;  // 量化 gemv 内核每行一个 warp
 // dtype 码（lmf/quant.h）：1=f16, 8=q8_0, 9=q4_0, 10..15=q2_k..q8_k
 bool dtype_supported(uint32_t dt) {
     switch (dt) {
-        case 1: case 8: case 9:
+        case 0: case 1: case 8: case 9:
         case 10: case 11: case 12: case 13: case 14: case 15:
             return true;
         default:
@@ -159,6 +159,10 @@ void launch_gemm_kq(const uint8_t *wdev, const float *xdev, float *ydev, int n, 
 void launch_gemv_plain(uint32_t dt, const uint8_t *wdev, const float *xdev, float *ydev,
                        uint32_t rows, uint32_t cols, cudaStream_t s) {
     switch (dt) {
+        case 0:
+            k_gemv_f32<<<rows, kWarp, 0, s>>>(
+                reinterpret_cast<const float*>(wdev), xdev, ydev, rows, cols);
+            break;
         case 1:
             k_gemv_f16<<<rows, kWarp, 0, s>>>(wdev, xdev, ydev, rows, cols);
             break;
@@ -255,6 +259,7 @@ static const uint8_t* dev_of(Ctx& c, const uint8_t* w, size_t span) {
 // 权重行字节数（形状校验用）
 static size_t row_bytes(uint32_t dt, uint32_t cols) {
     switch (dt) {
+        case 0:  return (size_t)cols * 4;
         case 1:  return (size_t)cols * 2;
         case 8:  return (size_t)(cols >> 5) * 34;
         case 9:  return (size_t)(cols >> 5) * 18;
@@ -364,8 +369,8 @@ bool gemm(uint32_t dtype, const uint8_t* w, const float* X, int n,
           float* Y, uint32_t rows, uint32_t cols) {
     if (n <= 0 || !dtype_supported(dtype) || !shape_ok(dtype, rows, cols))
         return false;
-    // f16 无批量内核：退化 n 次 gemv
-    if (dtype == 1) {
+    // f16/f32 无批量内核：退化 n 次 gemv
+    if (dtype == 1 || dtype == 0) {
         for (int t = 0; t < n; ++t)
             if (!gemv(dtype, w, X + (size_t)t * cols,
                       Y + (size_t)t * rows, rows, cols))

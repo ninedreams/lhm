@@ -48,6 +48,21 @@ struct StateManager::Impl {
     float* w_dt_bias  = nullptr;
     float* w_gnorm    = nullptr;
 
+    // ---- 异构分层布局（Gemma4）------------------------------------------
+    bool   layered = false;
+    int    l_layers = 0, l_h = 0, l_ple = 0, l_nkv = 0;
+    int    l_half_f = 0, l_half_s = 0;
+    size_t off_final = 0, off_ple_norm = 0;
+    std::vector<size_t> l_off_in_ln, l_off_post_attn, l_off_pre_ff;
+    std::vector<size_t> l_off_post_ff, l_off_post_ple;
+    std::vector<size_t> l_off_q_norm, l_off_k_norm;
+    std::vector<size_t> l_kv_off;
+    std::vector<int>    l_kv_hd;
+    float* rope_cos_f = nullptr;
+    float* rope_sin_f = nullptr;
+    float* rope_cos_s = nullptr;
+    float* rope_sin_s = nullptr;
+
     void* exec = nullptr;        // 录制好的整图
     std::vector<void*> owned;    // 所有 alloc_dev 结果，release 时统一释放
 
@@ -80,8 +95,17 @@ struct StateManager::Impl {
     }
 
     bool write_zeros(void* dst, size_t elems) {
-        std::vector<float> zeros(elems, 0.f);
-        return write(dst, zeros.data(), zeros.size() * sizeof(float));
+        if (elems == 0) return true;
+        // 分块清零：大 KV cache（GB 级）不能一次性在主机侧分配等量零缓冲。
+        const size_t chunk = 1u << 20;   // 1M floats = 4MB
+        std::vector<float> zeros(std::min(elems, chunk), 0.f);
+        for (size_t off = 0; off < elems; off += zeros.size()) {
+            const size_t n = std::min(zeros.size(), elems - off);
+            if (!write(static_cast<float*>(dst) + off, zeros.data(),
+                       n * sizeof(float)))
+                return false;
+        }
+        return true;
     }
 };
 
@@ -257,6 +281,147 @@ fail_cleanup: {
 }
 
 // ---------------------------------------------------------------------------
+// 异构分层布局（Gemma4）
+// ---------------------------------------------------------------------------
+bool StateManager::init_layered(const LayeredStateSpec& spec) {
+    release();
+    const auto bail = [&](const std::string& why) -> bool {
+        release();
+        impl_->error = why;
+        return false;
+    };
+    Impl& s = *impl_;
+    if (spec.n_layers <= 0 || spec.hidden <= 0 || spec.max_ctx <= 0 ||
+        spec.n_kv_heads <= 0 || spec.n_kv_layers <= 0 ||
+        spec.half_full <= 0 || spec.half_slide <= 0 || !spec.layers ||
+        !spec.final_norm)
+        return bail("layered state spec: invalid shapes");
+    if (spec.ple_dim < 0 || (spec.ple_dim > 0 && !spec.ple_proj_norm))
+        return bail("layered state spec: invalid ple");
+    if (!duma::cuda::attention_prepare(spec.max_ctx))
+        return bail("attention_prepare: device unavailable");
+
+    s.layered  = true;
+    s.l_layers = spec.n_layers;
+    s.l_h      = spec.hidden;
+    s.l_ple    = spec.ple_dim;
+    s.l_nkv    = spec.n_kv_heads;
+    s.l_half_f = spec.half_full;
+    s.l_half_s = spec.half_slide;
+
+    const size_t nl = (size_t)spec.n_layers;
+    const size_t H  = (size_t)spec.hidden;
+    int prev_kv = 0;
+    for (size_t li = 0; li < nl; ++li) {
+        const auto& L = spec.layers[li];
+        if (L.head_dim <= 0 || !L.input_ln || !L.post_attn_ln ||
+            !L.pre_ff_ln || !L.post_ff_ln || !L.q_norm)
+            return bail("layered state spec: missing layer weights");
+        if (L.has_kv) {
+            if (L.kv_index != prev_kv || !L.k_norm)
+                return bail("layered state spec: bad kv layer/index");
+            ++prev_kv;
+        } else if (L.kv_src < 0 || L.kv_src >= (int)li ||
+                   !spec.layers[L.kv_src].has_kv) {
+            return bail("layered state spec: bad kv_src");
+        }
+        if (spec.ple_dim > 0 && !L.post_ple_norm)
+            return bail("layered state spec: missing post_ple_norm");
+    }
+    if (prev_kv != spec.n_kv_layers)
+        return bail("layered state spec: n_kv_layers mismatch");
+
+    // ---- KV cache：逐 KV 层连续，块内按层偏移（异构 head_dim）----------
+    s.l_kv_off.resize((size_t)spec.n_kv_layers);
+    s.l_kv_hd.resize((size_t)spec.n_kv_layers);
+    size_t kv_total = 0;
+    for (size_t li = 0; li < nl; ++li) {
+        const auto& L = spec.layers[li];
+        if (!L.has_kv) continue;
+        const size_t idx = (size_t)L.kv_index;
+        s.l_kv_off[idx] = kv_total;
+        s.l_kv_hd[idx]  = L.head_dim;
+        kv_total += (size_t)spec.max_ctx * (size_t)spec.n_kv_heads *
+                    (size_t)L.head_dim;
+    }
+    if (!s.alloc(kv_total * sizeof(float), (void**)&s.k_cache) ||
+        !s.alloc(kv_total * sizeof(float), (void**)&s.v_cache) ||
+        !s.write_zeros(s.k_cache, kv_total) ||
+        !s.write_zeros(s.v_cache, kv_total))
+        return bail("layered state: kv alloc failed");
+
+    // ---- 设备端 norm 权重 blob（逐层偏移，异构 head_dim）---------------
+    s.l_off_in_ln.resize(nl);
+    s.l_off_post_attn.resize(nl);
+    s.l_off_pre_ff.resize(nl);
+    s.l_off_post_ff.resize(nl);
+    s.l_off_post_ple.resize(nl);
+    s.l_off_q_norm.resize(nl);
+    s.l_off_k_norm.resize(nl);
+    size_t off = 0;
+    for (size_t li = 0; li < nl; ++li) { s.l_off_in_ln[li] = off; off += H; }
+    for (size_t li = 0; li < nl; ++li) { s.l_off_post_attn[li] = off; off += H; }
+    for (size_t li = 0; li < nl; ++li) { s.l_off_pre_ff[li] = off; off += H; }
+    for (size_t li = 0; li < nl; ++li) { s.l_off_post_ff[li] = off; off += H; }
+    if (spec.ple_dim > 0) {
+        for (size_t li = 0; li < nl; ++li) { s.l_off_post_ple[li] = off; off += H; }
+    }
+    for (size_t li = 0; li < nl; ++li) {
+        s.l_off_q_norm[li] = off;
+        off += (size_t)spec.layers[li].head_dim;
+    }
+    for (size_t li = 0; li < nl; ++li) {
+        const auto& L = spec.layers[li];
+        s.l_off_k_norm[li] = off;
+        if (L.has_kv) off += (size_t)L.head_dim;
+    }
+    s.off_final = off; off += H;
+    s.off_ple_norm = off;
+    if (spec.ple_dim > 0) off += (size_t)spec.ple_dim;
+    if (!s.alloc(off * sizeof(float), (void**)&s.weights))
+        return bail("layered state: norm alloc failed");
+
+    auto wr = [&](size_t at, const float* src, size_t n) {
+        return src && s.write(s.weights + at, src, n * sizeof(float));
+    };
+    for (size_t li = 0; li < nl; ++li) {
+        const auto& L = spec.layers[li];
+        if (!wr(s.l_off_in_ln[li], L.input_ln, H) ||
+            !wr(s.l_off_post_attn[li], L.post_attn_ln, H) ||
+            !wr(s.l_off_pre_ff[li], L.pre_ff_ln, H) ||
+            !wr(s.l_off_post_ff[li], L.post_ff_ln, H) ||
+            !wr(s.l_off_q_norm[li], L.q_norm, (size_t)L.head_dim))
+            return bail("layered state: norm upload failed");
+        if (L.has_kv && !wr(s.l_off_k_norm[li], L.k_norm, (size_t)L.head_dim))
+            return bail("layered state: k_norm upload failed");
+        if (spec.ple_dim > 0 &&
+            !wr(s.l_off_post_ple[li], L.post_ple_norm, H))
+            return bail("layered state: post_ple_norm upload failed");
+    }
+    if (!wr(s.off_final, spec.final_norm, H))
+        return bail("layered state: final_norm upload failed");
+    if (spec.ple_dim > 0 &&
+        !wr(s.off_ple_norm, spec.ple_proj_norm, (size_t)spec.ple_dim))
+        return bail("layered state: ple_proj_norm upload failed");
+
+    // ---- 双 RoPE 表 + 位置变量 -----------------------------------------
+    if (!s.alloc_f32((size_t)spec.half_full, &s.rope_cos_f) ||
+        !s.alloc_f32((size_t)spec.half_full, &s.rope_sin_f) ||
+        !s.alloc_f32((size_t)spec.half_slide, &s.rope_cos_s) ||
+        !s.alloc_f32((size_t)spec.half_slide, &s.rope_sin_s) ||
+        !s.write_zeros(s.rope_cos_f, (size_t)spec.half_full) ||
+        !s.write_zeros(s.rope_sin_f, (size_t)spec.half_full) ||
+        !s.write_zeros(s.rope_cos_s, (size_t)spec.half_slide) ||
+        !s.write_zeros(s.rope_sin_s, (size_t)spec.half_slide) ||
+        !s.alloc_f32(1, &s.pos_dev))
+        return bail("layered state: rope/pos alloc failed");
+
+    s.error.clear();
+    s.ready = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // 命名视图
 // ---------------------------------------------------------------------------
 #define LHM_STATE_PTR(field, idx, count, stride)                              \
@@ -277,8 +442,14 @@ float* StateManager::q_norm(int fa) const {
 float* StateManager::k_norm(int fa) const {
     return LHM_STATE_PTR(k_norm, fa, impl_->n_full, impl_->spec.head_dim);
 }
-float* StateManager::rope_cos() const { return impl_->ready ? impl_->rope_cos : nullptr; }
-float* StateManager::rope_sin() const { return impl_->ready ? impl_->rope_sin : nullptr; }
+float* StateManager::rope_cos() const {
+    if (!impl_->ready) return nullptr;
+    return impl_->rope_cos ? impl_->rope_cos : impl_->rope_cos_f;
+}
+float* StateManager::rope_sin() const {
+    if (!impl_->ready) return nullptr;
+    return impl_->rope_sin ? impl_->rope_sin : impl_->rope_sin_f;
+}
 int*   StateManager::position() const { return impl_->ready ? impl_->pos_dev : nullptr; }
 float* StateManager::dn_state(int dn) const {
     return LHM_STATE_PTR(dn_state, dn, impl_->n_dn,
@@ -315,6 +486,71 @@ float* StateManager::weight_gnorm(int dn) const {
 }
 #undef LHM_STATE_PTR
 
+// ---- 异构分层视图 ---------------------------------------------------------
+#define LHM_LAYERED_PTR(offvec, idx)                                          \
+    (impl_->ready && impl_->layered && impl_->weights && (idx) >= 0 &&        \
+             (idx) < impl_->l_layers && !impl_->offvec.empty()                 \
+         ? impl_->weights + impl_->offvec[(size_t)(idx)]                      \
+         : nullptr)
+
+float* StateManager::l_input_ln(int li) const {
+    return LHM_LAYERED_PTR(l_off_in_ln, li);
+}
+float* StateManager::l_post_attn_ln(int li) const {
+    return LHM_LAYERED_PTR(l_off_post_attn, li);
+}
+float* StateManager::l_pre_ff_ln(int li) const {
+    return LHM_LAYERED_PTR(l_off_pre_ff, li);
+}
+float* StateManager::l_post_ff_ln(int li) const {
+    return LHM_LAYERED_PTR(l_off_post_ff, li);
+}
+float* StateManager::l_post_ple_norm(int li) const {
+    return LHM_LAYERED_PTR(l_off_post_ple, li);
+}
+float* StateManager::l_q_norm(int li) const {
+    return LHM_LAYERED_PTR(l_off_q_norm, li);
+}
+float* StateManager::l_k_norm(int li) const {
+    return LHM_LAYERED_PTR(l_off_k_norm, li);
+}
+#undef LHM_LAYERED_PTR
+
+float* StateManager::l_final_norm() const {
+    if (!impl_->ready || !impl_->layered || !impl_->weights) return nullptr;
+    return impl_->weights + impl_->off_final;
+}
+float* StateManager::l_ple_proj_norm() const {
+    if (!impl_->ready || !impl_->layered || !impl_->weights ||
+        impl_->l_ple <= 0)
+        return nullptr;
+    return impl_->weights + impl_->off_ple_norm;
+}
+float* StateManager::l_kv_k(int kv_idx) const {
+    if (!impl_->ready || !impl_->layered || !impl_->k_cache || kv_idx < 0 ||
+        kv_idx >= (int)impl_->l_kv_off.size())
+        return nullptr;
+    return impl_->k_cache + impl_->l_kv_off[(size_t)kv_idx];
+}
+float* StateManager::l_kv_v(int kv_idx) const {
+    if (!impl_->ready || !impl_->layered || !impl_->v_cache || kv_idx < 0 ||
+        kv_idx >= (int)impl_->l_kv_off.size())
+        return nullptr;
+    return impl_->v_cache + impl_->l_kv_off[(size_t)kv_idx];
+}
+float* StateManager::l_rope_cos_full() const {
+    return impl_->ready && impl_->layered ? impl_->rope_cos_f : nullptr;
+}
+float* StateManager::l_rope_sin_full() const {
+    return impl_->ready && impl_->layered ? impl_->rope_sin_f : nullptr;
+}
+float* StateManager::l_rope_cos_slide() const {
+    return impl_->ready && impl_->layered ? impl_->rope_cos_s : nullptr;
+}
+float* StateManager::l_rope_sin_slide() const {
+    return impl_->ready && impl_->layered ? impl_->rope_sin_s : nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // 语义化操作
 // ---------------------------------------------------------------------------
@@ -326,12 +562,54 @@ bool StateManager::begin_step(int pos, const float* cos, const float* sin) {
            impl_->write(impl_->pos_dev, &pos, sizeof(int));
 }
 
-bool StateManager::prepare_trial(float* host_x, float* dev_x, size_t x_elems) {
+bool StateManager::begin_step_layered(int pos, const float* cos_f,
+                                     const float* sin_f, int half_f,
+                                     const float* cos_s, const float* sin_s,
+                                     int half_s) {
+    if (!impl_->ready || !impl_->layered)
+        return impl_->fail("begin_step_layered: not ready");
+    if (!cos_f || !sin_f || !cos_s || !sin_s)
+        return impl_->fail("begin_step_layered: null rope table");
+    if (half_f != impl_->l_half_f || half_s != impl_->l_half_s)
+        return impl_->fail("begin_step_layered: rope table size mismatch");
+    return impl_->write(impl_->rope_cos_f, cos_f,
+                        (size_t)half_f * sizeof(float)) &&
+           impl_->write(impl_->rope_sin_f, sin_f,
+                        (size_t)half_f * sizeof(float)) &&
+           impl_->write(impl_->rope_cos_s, cos_s,
+                        (size_t)half_s * sizeof(float)) &&
+           impl_->write(impl_->rope_sin_s, sin_s,
+                        (size_t)half_s * sizeof(float)) &&
+           impl_->write(impl_->pos_dev, &pos, sizeof(int));
+}
+
+bool StateManager::prepare_trial(float* host_x, float* dev_x, size_t x_elems,
+                                 float* host_pe, float* dev_pe,
+                                 size_t pe_elems) {
     if (!impl_->ready || !host_x || !dev_x)
         return impl_->fail("prepare_trial: not ready");
     // capture 会真实执行一次 kernel：输入槽与 rope 表必须是确定值。
     std::memset(host_x, 0, x_elems * sizeof(float));
     if (!impl_->write_zeros(dev_x, x_elems)) return false;
+    if (host_pe && dev_pe && pe_elems > 0) {
+        std::memset(host_pe, 0, pe_elems * sizeof(float));
+        if (!impl_->write_zeros(dev_pe, pe_elems)) return false;
+    }
+    if (impl_->layered) {
+        std::vector<float> zf((size_t)impl_->l_half_f, 0.f);
+        std::vector<float> zs((size_t)impl_->l_half_s, 0.f);
+        if (!impl_->write(impl_->rope_cos_f, zf.data(),
+                          zf.size() * sizeof(float)) ||
+            !impl_->write(impl_->rope_sin_f, zf.data(),
+                          zf.size() * sizeof(float)) ||
+            !impl_->write(impl_->rope_cos_s, zs.data(),
+                          zs.size() * sizeof(float)) ||
+            !impl_->write(impl_->rope_sin_s, zs.data(),
+                          zs.size() * sizeof(float)))
+            return false;
+        const int zero_pos = 0;
+        return impl_->write(impl_->pos_dev, &zero_pos, sizeof(int));
+    }
     const size_t half = (size_t)impl_->spec.rot_half;
     std::vector<float> zeros(half, 0.f);
     if (!impl_->write(impl_->rope_cos, zeros.data(), zeros.size() * sizeof(float)) ||
@@ -349,6 +627,16 @@ void StateManager::clear_state() {
 
 void StateManager::discard_trial() {
     if (!impl_->ready) return;
+    if (impl_->layered) {
+        // 试运行在 pos=0 写入了各 KV 层的第 0 行：只清该行（不触碰
+        // 其余行，避免 GB 级全量清零）。
+        for (size_t kv = 0; kv < impl_->l_kv_off.size(); ++kv) {
+            const size_t row = (size_t)impl_->l_nkv * (size_t)impl_->l_kv_hd[kv];
+            impl_->write_zeros(impl_->k_cache + impl_->l_kv_off[kv], row);
+            impl_->write_zeros(impl_->v_cache + impl_->l_kv_off[kv], row);
+        }
+        return;
+    }
     clear_state();
     // 录制在 pos=0 真实执行过一次 attention，KV 第 0 行留了试运行内容；
     // 首次真实 token 会覆写，但 pos>0 起步的调用可能读到残值。

@@ -51,13 +51,20 @@ bool DeviceGraphExecutor::prepare(ComputeGraph& graph, ExecContext& ctx) {
     const size_t bytes = pool.size(x_slot_) * sizeof(float);
     if (!state_.upload(pool.ptr_dev(x_slot_), pool.ptr(x_slot_), bytes))
         return false;
+    // 可选第二外部输入槽（Gemma4 PLE embedding 行）
+    if (pe_slot_ >= 0) {
+        const size_t pbytes = pool.size(pe_slot_) * sizeof(float);
+        if (!state_.upload(pool.ptr_dev(pe_slot_), pool.ptr(pe_slot_), pbytes))
+            return false;
+    }
     ctx.logits_dev = pool.ptr_dev(logits_slot_);
     return true;
 }
 
 // 输出回拷：设备 logits → 调用方缓冲
 bool DeviceGraphExecutor::finish(ExecContext& ctx) {
-    if (!ctx.logits || !ctx.logits_dev || ctx.vocab_size <= 0) return false;
+    // 无回拷目标（如 body 图的前缀 token）时视为成功。
+    if (!ctx.logits || !ctx.logits_dev || ctx.vocab_size <= 0) return true;
     return state_.download(ctx.logits, ctx.logits_dev,
                            (size_t)ctx.vocab_size * sizeof(float));
 }
@@ -75,9 +82,15 @@ bool DeviceGraphExecutor::capture(ComputeGraph& graph) {
     if (!state_.rope_cos() || !state_.rope_sin() || !state_.position())
         return false;
     duma::MemoryPlane& pool = graph.pool();
-    if (!state_.prepare_trial(pool.ptr(x_slot_), pool.ptr_dev(x_slot_),
-                              pool.size(x_slot_)))
+    if (pe_slot_ >= 0) {
+        if (!state_.prepare_trial(pool.ptr(x_slot_), pool.ptr_dev(x_slot_),
+                                  pool.size(x_slot_), pool.ptr(pe_slot_),
+                                  pool.ptr_dev(pe_slot_), pool.size(pe_slot_)))
+            return false;
+    } else if (!state_.prepare_trial(pool.ptr(x_slot_), pool.ptr_dev(x_slot_),
+                                     pool.size(x_slot_))) {
         return false;
+    }
     if (failed_) *failed_ = false;   // 试运行失败不得污染第一个真实 token
     if (!state_.begin_capture()) return false;
     ExecContext ctx;
@@ -117,7 +130,11 @@ void DeviceGraphExecutor::dispatch(ComputeGraph& graph, const GraphNode& node,
     call.backend    = duma::BackendKind::Cuda;
     call.dev        = plan_.view(idx);
     // kernel 失败置显式标记，由调用方终止本次 forward；不静默回退 CPU。
-    if (!plan_.at(idx).fn(&call) && failed_) *failed_ = true;
+    if (!plan_.at(idx).fn(&call) && failed_) {
+        LHM_ERROR("compute_graph(cuda): node[{}] {} kernel 执行失败", idx,
+                  op_name(node.op));
+        *failed_ = true;
+    }
 }
 
 } // namespace kernels

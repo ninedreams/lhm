@@ -69,6 +69,8 @@ public:
     bool gemv_available(BackendKind bk, uint32_t dtype) const;
     // 权重 mmap 注册/上传；失败时把对应后端能力整体关闭，不静默兜底日志。
     bool register_weights(const void* base, size_t bytes);
+    // 模型销毁时释放该 mmap 区间的设备副本，避免地址复用后命中陈旧区间。
+    void unregister_weights(const void* base);
     // L0 设备预算入口：runtime 只经能力表下发，不直接抓设备 API。
     void set_vram_reserve(size_t bytes);
 

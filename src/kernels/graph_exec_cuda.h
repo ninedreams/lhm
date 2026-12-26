@@ -30,10 +30,10 @@ public:
     DeviceGraphExecutor(duma::StateManager& state,
                         const std::vector<DeviceView>* views, bool* failed,
                         int x_slot, int logits_slot, int max_ctx,
-                        int vocab_size)
+                        int vocab_size, int pe_slot = -1)
         : state_(state), views_(views), failed_(failed),
           x_slot_(x_slot), logits_slot_(logits_slot),
-          max_ctx_(max_ctx), vocab_size_(vocab_size) {}
+          max_ctx_(max_ctx), vocab_size_(vocab_size), pe_slot_(pe_slot) {}
 
     ~DeviceGraphExecutor() override = default;
 
@@ -66,6 +66,7 @@ private:
     int                            logits_slot_;
     int                            max_ctx_;
     int                            vocab_size_;
+    int                            pe_slot_;   // 第二外部输入槽（Gemma4 PLE），-1 = 无
     Plan                           plan_;
     int                            dbg_idx_ = 0;
 };
