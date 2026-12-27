@@ -945,6 +945,7 @@ struct AttnConst {
     uint q_gate; uint plain_norm; uint v_norm; uint write_kv;
     uint lo; uint len; uint S; uint chunk;
     uint kvstride; uint qstride; uint ctx_pos;
+    uint out_gate;
 };
 // K0：Q 预处理（RMSNorm + RoPE）→ qh[head][HD]。
 // plain_norm=true 用 *w，否则 *(1+w)；RoPE 旋转 [0,2*half)，其余维度原样保留。
@@ -1135,13 +1136,14 @@ kernel void gpu_attn_score(const device float* qh [[buffer(0)]],
     }
 }
 
-// K3：合并各 split 的在线 softmax 部分解，应用 q_gate 后写 out。
+// K3：合并各 split 的在线 softmax 部分解，应用 q_gate / out_gate 后写 out。
 kernel void gpu_attn_combine(const device float* qbuf [[buffer(0)]],
                              const device float* pm [[buffer(1)]],
                              const device float* pl [[buffer(2)]],
                              const device float* po [[buffer(3)]],
                              device float* out [[buffer(4)]],
-                             constant AttnConst& p [[buffer(5)]],
+                             const device float* gate_buf [[buffer(5)]],
+                             constant AttnConst& p [[buffer(6)]],
                              uint head [[threadgroup_position_in_grid]],
                              uint tid [[thread_position_in_threadgroup]]) {
     if (head >= p.NH) return;
@@ -1162,7 +1164,8 @@ kernel void gpu_attn_combine(const device float* qbuf [[buffer(0)]],
     const float inv_l = 1.0f / lf;
     const device float* gate =
         p.q_gate ? (qbuf + (size_t)head * p.qstride + HD)
-                 : (const device float*)0;
+                 : (p.out_gate ? gate_buf + (size_t)head * HD
+                               : (const device float*)0);
     device float* orow = out + (size_t)head * HD;
     for (uint u = 0; u < nd; ++u) {
         const uint d = tid + u * 32;
@@ -1172,7 +1175,7 @@ kernel void gpu_attn_combine(const device float* qbuf [[buffer(0)]],
             acc += po[(size_t)(head * S + s) * HD + d] * exp(ms - mf);
         }
         float v = acc * inv_l;
-        if (p.q_gate) v = v / (1.0f + exp(-gate[d]));
+        if (p.q_gate || p.out_gate) v = v / (1.0f + exp(-gate[d]));
         orow[d] = v;
     }
 }
@@ -2013,6 +2016,7 @@ struct AttnConstC {
     uint32_t q_gate, plain_norm, v_norm, write_kv;
     uint32_t lo, len, S, chunk;
     uint32_t kvstride, qstride, ctx_pos;
+    uint32_t out_gate;
 };
 
 // GPU 内部持久 scratch（按名字复用；增长时旧缓冲保留不释放，避免与仍在
@@ -2129,6 +2133,15 @@ bool attention_decode(const AttnArgs& a) {
         if (!vb) return false;
     }
 
+    // 独立输出门（Muse Glimmer）：与 q 同指针布局 (NH, HD)。
+    id<MTLBuffer> gb = nil;
+    size_t go = 0;
+    if (a.out_gate) {
+        gb = seg_of_range(a.out_gate,
+                          (size_t)a.NH * a.HD * sizeof(float), &go);
+        if (!gb) return false;
+    }
+
     // RoPE 表：每步刷新内容，镜像到 GPU 缓冲。
     id<MTLBuffer> rcb = mirror_const_locked(a.rope_cos,
                                             (size_t)a.half * sizeof(float));
@@ -2165,6 +2178,7 @@ bool attention_decode(const AttnArgs& a) {
     ac.kvstride = (uint32_t)a.NK * (uint32_t)a.HD;
     ac.qstride = (uint32_t)a.HD * (a.q_gate ? 2u : 1u);
     ac.ctx_pos = (uint32_t)a.ctx_pos;
+    ac.out_gate = (uint32_t)(a.out_gate ? 1 : 0);
 
     // K0：Q 预处理
     {
@@ -2187,11 +2201,12 @@ bool attention_decode(const AttnArgs& a) {
         encode_locked(c, p_s, bb, 6, &ac, sizeof(ac),
                       (uint32_t)a.NH * S, 32);
     }
-    // K3：合并 + gate
+    // K3：合并 + gate（buffer(5) 为独立输出门；无门时绑定占位缓冲）
     {
-        BoundBuf bb[5] = {{qb, qo}, {pm_b, 0}, {pl_b, 0}, {po_b, 0},
-                          {ob, oo}};
-        encode_locked(c, p_c, bb, 5, &ac, sizeof(ac), (uint32_t)a.NH, 32);
+        BoundBuf bb[6] = {{qb, qo}, {pm_b, 0}, {pl_b, 0}, {po_b, 0},
+                          {ob, oo},
+                          {gb ? gb : qb, gb ? go : qo}};
+        encode_locked(c, p_c, bb, 6, &ac, sizeof(ac), (uint32_t)a.NH, 32);
     }
     return true;
 }

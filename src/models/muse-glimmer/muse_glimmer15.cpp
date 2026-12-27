@@ -1,0 +1,915 @@
+// Muse Glimmer 1.5 文本模型实现（语义参考 llama.cpp
+// src/models/muse-glimmer.cpp 与 conversion/muse_glimmer.py）。
+//
+// 执行路径与 Qwen3.5 / Gemma4 / Qwen4 同一套：load 期 emit 计算图 IR
+// （decode / body / 批量 LMHead 尾图），HostGraphExecutor + 注册式 kernel
+// 执行；无手写逐层 forward 后备。层内全部数值算子来自 lhm::ops / duma::ref。
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+
+#include "common/log.h"
+#include "duma/reference_ops.h"
+#include "graph/graph_ir.h"
+#include "kernels/kernel_caps.h"
+#include "models/ops/ops.h"
+#include "models/muse-glimmer/muse_glimmer15.h"
+
+namespace lhm {
+
+// ---------------------------------------------------------------------------
+// 配置解析（lmf KV 键 = "model.<config.json key>"，text_config 已展平）
+// ---------------------------------------------------------------------------
+ModelConfig MuseGlimmer::parse_config(const LmfReader& lmf) const {
+    ModelConfig c = Model::parse_config(lmf);   // 通用键（hidden/layers/...）
+    int64_t v = 0;
+    double  d = 0;
+    if (lmf.get_int("model.sliding_window", v)) c.sliding_window = (int)v;
+    if (lmf.get_float("model.post_norm_eps", d)) c.post_norm_eps = d;
+    if (lmf.get_float("model.qk_scale_factor", d)) c.qk_scale_factor = d;
+    if (lmf.get_float("model.output_multiplier", d))
+        c.output_multiplier = d;
+    if (lmf.get_float("model.final_logit_softcapping", d))
+        c.final_logit_softcapping = d;
+    // layer_types（ARRAY_STRING）：[Local, Local, Local, Global] 循环。
+    // parse_config 与 init 在同一实例上先后调用，暂存成员供 init 消费。
+    layer_types_.clear();
+    for (const auto& kv : lmf.kv()) {
+        if (kv.key != "model.layer_types") continue;
+        layer_types_ = kv.as;
+        break;
+    }
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// init：配置校验 + 每层 KV cache + RoPE 表（sliding 旋转 / full 恒等）
+// ---------------------------------------------------------------------------
+bool MuseGlimmer::init(const ModelConfig& cfg, const std::string& backend) {
+    cfg_ = cfg;
+    const duma::BackendKind kind = kernels::probe(backend.c_str());
+    const auto& cap = kernels::cap(kind);
+    LHM_INFO("muse_glimmer::init: backend={} kind={} available={} resident={} "
+             "dtypes={:#x}", backend, (int)kind,
+             cap.available ? "true" : "false",
+             cap.device_resident ? "true" : "false", cap.gemv_dtypes);
+    if (!cap.available) {
+        LHM_ERROR("muse_glimmer::init: 后端 '{}' 不可用", backend);
+        return false;
+    }
+    if (cap.device_resident) {
+        LHM_ERROR("muse_glimmer::init: 后端 '{}' 是设备驻留路径，Muse Glimmer "
+                  "尚未提供设备执行器（host 内核无法读显存权重）；请改用 "
+                  "-device cpu 或 -device metal", backend);
+        return false;
+    }
+
+    const ModelConfig& c = cfg_;
+    const auto bad = [&](const std::string& why) {
+        LHM_ERROR("muse_glimmer::init: 配置非法 -> {} "
+                  "(hidden={} layers={} heads={} kv_heads={} head_dim={} "
+                  "inter={} vocab={} window={} post_eps={})",
+                  why, c.hidden_size, c.n_layers, c.n_heads, c.n_kv_heads,
+                  c.head_dim, c.intermediate_size, c.vocab_size,
+                  c.sliding_window, c.post_norm_eps);
+        return false;
+    };
+    if (c.hidden_size <= 0 || c.n_layers <= 0 || c.n_heads <= 0 ||
+        c.n_kv_heads <= 0 || c.head_dim <= 0 || c.intermediate_size <= 0 ||
+        c.vocab_size <= 0)
+        return bad("hidden/layers/heads/kv_heads/head_dim/inter/vocab "
+                   "必须为正");
+    if (c.n_heads % c.n_kv_heads != 0)
+        return bad("n_heads 必须是 n_kv_heads 的整数倍（GQA 分组）");
+    if (c.head_dim > ops::kMaxHeadDim)
+        return bad("head_dim 超过 kernel 上限 " +
+                   std::to_string(ops::kMaxHeadDim));
+    if (c.head_dim % 2 != 0)
+        return bad("head_dim 必须为偶数（rotate_half RoPE）");
+    if (c.max_ctx <= 0) return bad("max_ctx 必须为正");
+    if (c.sliding_window <= 0) return bad("sliding_window 必须为正");
+    if (c.rope_theta <= 0.0) return bad("rope_theta 必须为正");
+    if (c.post_norm_eps <= 0.0) return bad("post_norm_eps 必须为正");
+    if (c.output_multiplier <= 0.0) return bad("output_multiplier 必须为正");
+    if (c.rms_eps <= 0.0) return bad("rms_norm_eps 必须为正");
+
+    const int H  = c.hidden_size;
+    const int nh = c.n_heads;
+    const int nk = c.n_kv_heads;
+    const int hd = c.head_dim;
+    const int nL = c.n_layers;
+    const int64_t ctx_len = c.max_ctx;
+
+    layers_.resize((size_t)nL);
+    int n_full = 0;
+    for (int li = 0; li < nL; ++li) {
+        Layer& L = layers_[(size_t)li];
+        // layer_types 显式给出优先；缺失按 [Local, Local, Local, Global]
+        //（li % 4 == 3 为 full）推导。
+        std::string lt;
+        if ((int)layer_types_.size() == nL)
+            lt = layer_types_[(size_t)li];
+        else
+            lt = ((li + 1) % 4 == 0) ? "full_attention"
+                                     : "sliding_attention";
+        L.full_attn = lt.rfind("full", 0) == 0;
+        if (L.full_attn) ++n_full;
+        L.hd     = hd;
+        L.nh     = nh;
+        L.nk     = nk;
+        L.kv_dim = nk * hd;
+        L.inter  = c.intermediate_size;
+        // 所有层都有独立 KV cache（无跨层共享），按位置覆写。
+        L.k_cache.assign((size_t)(ctx_len * L.kv_dim), 0.f);
+        L.v_cache.assign((size_t)(ctx_len * L.kv_dim), 0.f);
+    }
+
+    // embd 无权重 RMSNorm：用全 1 权重 + plain 语义等价于无仿射
+    input_norm_.assign((size_t)H, 1.f);
+
+    // RoPE 表：sliding 层按位置刷新（theta = rope_theta，全 hd 旋转）；
+    // full 层 NoPE → 恒等表（cos=1 / sin=0）。
+    rope_cos_.assign((size_t)(hd / 2), 0.f);
+    rope_sin_.assign((size_t)(hd / 2), 0.f);
+    rope_cos_none_.assign((size_t)(hd / 2), 1.f);
+    rope_sin_none_.assign((size_t)(hd / 2), 0.f);
+    rope_pos_ = -1;
+
+    LHM_INFO("muse_glimmer::init: {} layers ({} full / {} sliding), "
+             "hidden={} heads={}/{} head_dim={} inter={} window={}",
+             nL, n_full, nL - n_full, H, nh, nk, hd, c.intermediate_size,
+             c.sliding_window);
+    return true;
+}
+
+} // namespace lhm
+namespace lhm {
+
+// ---------------------------------------------------------------------------
+// 权重加载（tensor 名 = HF 展平名：model.language_model.* → model.*）
+// ---------------------------------------------------------------------------
+bool MuseGlimmer::load_weights(const LmfReader& lmf) {
+    const ModelConfig& c = cfg_;
+    const int H  = c.hidden_size;
+    const int nL = c.n_layers;
+    const int nh = c.n_heads;
+    const int nk = c.n_kv_heads;
+    const int hd = c.head_dim;
+
+    LHM_DEBUG("muse_glimmer: register weights {} MB", lmf.mmap_size() >> 20);
+    if (kernels::selected() != duma::BackendKind::Cpu)
+        kernels::register_weights(lmf.mmap_base(), lmf.mmap_size());
+
+    embed_ = find_wmat(lmf, "model.embed_tokens.weight");
+    if (embed_.rows < c.vocab_size || embed_.cols != H) {
+        LHM_ERROR("muse_glimmer: embed_tokens 尺寸不符 ({}x{}, 期望 {}x{})",
+                  embed_.rows, embed_.cols, c.vocab_size, H);
+        return false;
+    }
+    embed_.rows = c.vocab_size;
+
+    // tie_word_embeddings=false：独立 lm_head（(vocab, hidden)）
+    lm_head_ = find_wmat(lmf, "lm_head.weight");
+    if (lm_head_.rows == 0 && c.tie_embeddings) lm_head_ = embed_;
+    if (lm_head_.rows != c.vocab_size || lm_head_.cols != H) {
+        LHM_ERROR("muse_glimmer: lm_head 尺寸不符 ({}x{}, 期望 {}x{})",
+                  lm_head_.rows, lm_head_.cols, c.vocab_size, H);
+        return false;
+    }
+
+    if (!load_f32vec(lmf, "model.norm.weight", final_norm_) ||
+        (int)final_norm_.size() != H) {
+        LHM_ERROR("muse_glimmer: model.norm.weight 缺失或尺寸不符");
+        return false;
+    }
+
+    for (int li = 0; li < nL; ++li) {
+        Layer& L = layers_[(size_t)li];
+        const std::string p = "model.layers." + std::to_string(li) + ".";
+
+        // ---- 四个层内 norm（HF 原始权重，图内 plus_one=(1+w)）----------
+        if (!load_f32vec(lmf, p + "input_layernorm.weight", L.input_ln) ||
+            !load_f32vec(lmf, p + "post_attention_layernorm.weight",
+                         L.post_attn_ln) ||
+            !load_f32vec(lmf, p + "pre_feedforward_layernorm.weight",
+                         L.pre_ff_ln) ||
+            !load_f32vec(lmf, p + "post_feedforward_layernorm.weight",
+                         L.post_ff_ln)) {
+            LHM_ERROR("muse_glimmer: {} 层内 norm 缺失", p);
+            return false;
+        }
+        if ((int)L.input_ln.size() != H || (int)L.post_attn_ln.size() != H ||
+            (int)L.pre_ff_ln.size() != H || (int)L.post_ff_ln.size() != H) {
+            LHM_ERROR("muse_glimmer: {} 层内 norm 尺寸不符", p);
+            return false;
+        }
+
+        // ---- attention 投影 --------------------------------------------
+        const std::string q = p + "self_attn.";
+        L.q_proj    = find_wmat(lmf, q + "q_proj.weight");
+        L.k_proj    = find_wmat(lmf, q + "k_proj.weight");
+        L.v_proj    = find_wmat(lmf, q + "v_proj.weight");
+        L.o_proj    = find_wmat(lmf, q + "o_proj.weight");
+        L.attn_gate = find_wmat(lmf, q + "gate_proj.weight");
+        if (L.q_proj.rows != (int64_t)nh * hd || L.q_proj.cols != H ||
+            L.k_proj.rows != (int64_t)nk * hd || L.k_proj.cols != H ||
+            L.v_proj.rows != (int64_t)nk * hd || L.v_proj.cols != H ||
+            L.o_proj.rows != H || L.o_proj.cols != (int64_t)nh * hd ||
+            L.attn_gate.rows != (int64_t)nh * hd || L.attn_gate.cols != H) {
+            LHM_ERROR("muse_glimmer: {} attention 投影尺寸不符 "
+                      "(q {}x{} k {}x{} v {}x{} o {}x{} gate {}x{})",
+                      p, L.q_proj.rows, L.q_proj.cols, L.k_proj.rows,
+                      L.k_proj.cols, L.v_proj.rows, L.v_proj.cols,
+                      L.o_proj.rows, L.o_proj.cols, L.attn_gate.rows,
+                      L.attn_gate.cols);
+            return false;
+        }
+
+        // ---- QK-norm（转换器合成；缺失时按 qk_scale_factor 现场生成）----
+        if (!load_f32vec(lmf, q + "q_norm.weight", L.q_norm) ||
+            (int)L.q_norm.size() != hd) {
+            const float qs = c.qk_scale_factor > 0.0
+                                 ? (float)c.qk_scale_factor
+                                 : 1.f;
+            L.q_norm.assign((size_t)hd, qs);
+        }
+        if (!load_f32vec(lmf, q + "k_norm.weight", L.k_norm) ||
+            (int)L.k_norm.size() != hd) {
+            L.k_norm.assign((size_t)hd, 1.f);
+        }
+
+        // ---- SwiGLU MLP -------------------------------------------------
+        L.mlp_gate = find_wmat(lmf, p + "mlp.gate_proj.weight");
+        L.mlp_up   = find_wmat(lmf, p + "mlp.up_proj.weight");
+        L.mlp_down = find_wmat(lmf, p + "mlp.down_proj.weight");
+        if (L.mlp_gate.rows != L.inter || L.mlp_gate.cols != H ||
+            L.mlp_up.rows != L.inter || L.mlp_up.cols != H ||
+            L.mlp_down.rows != H || L.mlp_down.cols != L.inter) {
+            LHM_ERROR("muse_glimmer: {} mlp 尺寸不符 (gate {}x{} up {}x{} "
+                      "down {}x{}, 期望 inter={})",
+                      p, L.mlp_gate.rows, L.mlp_gate.cols, L.mlp_up.rows,
+                      L.mlp_up.cols, L.mlp_down.rows, L.mlp_down.cols,
+                      L.inter);
+            return false;
+        }
+    }
+
+    build_compute_graph();
+    if (!graph_ready_) {
+        LHM_ERROR("muse_glimmer::load_weights: 计算图构建失败");
+        return false;
+    }
+    if (host_kind_ == duma::BackendKind::Metal && graph_ready_) {
+        // 顺序预读填充页缓存 + warmup forward 编译 Metal pipeline
+        (void)lmf.prefetch_page_cache();
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)forward(std::vector<int>{1}, 0);
+        LHM_INFO("muse_glimmer: metal warmup forward {:.1f} ms",
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0).count());
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 计算图 emit：decode 图（含 LMHead）与 body 图（止于 final norm）
+//
+// 节点序列（每层）：
+//   RMSNorm(in) → Gemv q/k/v + Gemv gate → AttentionDecode{q,k,v,gate}
+//   → Gemv o → RMSNorm(post_attn) → ResidualAdd →
+//   RMSNorm(pre_ff) → Gemv2(gate,up) → SwiGLU → Gemv down →
+//   RMSNorm(post_ff) → ResidualAdd
+// ---------------------------------------------------------------------------
+void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
+                             int& fnorm_slot, int& logits_slot) {
+    const ModelConfig& c = cfg_;
+    const int H    = c.hidden_size;
+    const int nL   = c.n_layers;
+    const float eps      = (float)c.rms_eps;
+    const float post_eps = (float)c.post_norm_eps;
+    const float kq_scale = 1.f / std::sqrt((float)c.head_dim);
+
+    auto emit = [&](OpType op, std::vector<int> in, std::vector<int> out,
+                    Attrs a, StateRef st = {}) {
+        b.add_node(op, std::move(in), std::move(out), std::move(a), st);
+    };
+    auto mat = [](const WeightRef& w, const WeightRef* w2 = nullptr) {
+        return MatAttrs{&w, w2, (uint32_t)w.rows, (uint32_t)w.cols, 0};
+    };
+    auto norm_plus = [&](const std::vector<float>& w, int n, float e) {
+        NormAttrs a;
+        a.n = n; a.eps = e; a.weight = w.data(); a.plus_one = true;
+        return a;
+    };
+    auto norm_plain = [&](const std::vector<float>& w, int n, float e) {
+        NormAttrs a;
+        a.n = n; a.eps = e; a.weight = w.data(); a.plus_one = false;
+        return a;
+    };
+
+    // ---- 输入槽：embedding 行（外部输入）→ embd 无权重 RMSNorm ----
+    int emb = b.alloc(H);
+    b.mark_external_input(emb);
+    x_slot = emb;
+    int x = b.alloc(H);
+    emit(OpType::RMSNorm, {emb}, {x}, norm_plain(input_norm_, H, eps));
+
+    for (int li = 0; li < nL; ++li) {
+        Layer& L = layers_[(size_t)li];
+        const int hd     = L.hd;
+        const int nh     = L.nh;
+        const int nk     = L.nk;
+        const int kv_dim = L.kv_dim;
+        const int I      = L.inter;
+        const int lhalf  = hd / 2;
+
+        // ---- pre-attention norm（plus_one=(1+w)）----------------------
+        int h = b.alloc(H);
+        emit(OpType::RMSNorm, {x}, {h}, norm_plus(L.input_ln, H, eps));
+
+        // ---- attention 投影（gate 与 q 同宽，作用在 pre-attn hidden h）--
+        int q = b.alloc((size_t)nh * hd);
+        emit(OpType::Gemv, {h}, {q}, mat(L.q_proj));
+        int k = b.alloc((size_t)kv_dim);
+        emit(OpType::Gemv, {h}, {k}, mat(L.k_proj));
+        int v = b.alloc((size_t)kv_dim);
+        emit(OpType::Gemv, {h}, {v}, mat(L.v_proj));
+        int gate = b.alloc((size_t)nh * hd);
+        emit(OpType::Gemv, {h}, {gate}, mat(L.attn_gate));
+
+        int attn_o = b.alloc((size_t)nh * hd);
+        {
+            AttnAttrs ap;
+            ap.NH = nh; ap.NK = nk; ap.HD = hd; ap.half = lhalf;
+            ap.scale = kq_scale;          // 1/sqrt(head_dim)
+            ap.eps   = eps;               // QK-norm eps = rms_norm_eps
+            ap.q_norm_w = L.q_norm.data();
+            ap.k_norm_w = L.k_norm.data();
+            ap.k_cache  = L.k_cache.data();
+            ap.v_cache  = L.v_cache.data();
+            // sliding 层：旋转 RoPE；full 层：NoPE 恒等表
+            ap.rope_cos = L.full_attn ? rope_cos_none_.data()
+                                      : rope_cos_.data();
+            ap.rope_sin = L.full_attn ? rope_sin_none_.data()
+                                      : rope_sin_.data();
+            ap.window   = L.full_attn ? 0 : c.sliding_window;
+            ap.softcap  = 0.f;
+            ap.q_gate   = false;    // 无 [q|gate] 交织投影
+            ap.plain_norm = true;   // Q/K norm 为 plain w
+            ap.v_norm   = false;    // V 无 norm
+            ap.write_kv = true;
+            ap.out_gate = true;     // sigmoid(gate) * attn_out
+            StateRef st{(uint32_t)li, StateKind::KVCache,
+                        (int64_t)c.max_ctx * kv_dim};
+            emit(OpType::AttentionDecode, {q, k, v, gate}, {attn_o}, ap, st);
+        }
+        int ob = b.alloc(H);
+        emit(OpType::Gemv, {attn_o}, {ob}, mat(L.o_proj));
+        emit(OpType::RMSNorm, {ob}, {ob},
+             norm_plus(L.post_attn_ln, H, post_eps));
+        emit(OpType::ResidualAdd, {x, ob}, {x}, ElemAttrs{H});
+
+        // ---- SwiGLU FFN -------------------------------------------------
+        int h2 = b.alloc(H);
+        emit(OpType::RMSNorm, {x}, {h2}, norm_plus(L.pre_ff_ln, H, eps));
+        int gu = b.alloc((size_t)2 * I);
+        emit(OpType::Gemv2, {h2}, {gu}, mat(L.mlp_gate, &L.mlp_up));
+        emit(OpType::SwiGLU, {gu}, {gu}, ElemAttrs{I});
+        int ob2 = b.alloc(H);
+        emit(OpType::Gemv, {gu}, {ob2}, mat(L.mlp_down));
+        emit(OpType::RMSNorm, {ob2}, {ob2},
+             norm_plus(L.post_ff_ln, H, post_eps));
+        emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H});
+    }
+
+    // ---- final norm（plain w）+ LMHead（logit_scale → softcap）-------
+    int fnorm = b.alloc(H);
+    emit(OpType::RMSNorm, {x}, {fnorm}, norm_plain(final_norm_, H, eps));
+    fnorm_slot = fnorm;
+    logits_slot = -1;
+    if (with_lmhead) {
+        MatAttrs m = mat(lm_head_);
+        m.softcap = (float)c.final_logit_softcapping;
+        m.logit_scale = (float)c.output_multiplier;
+        const int logits = b.alloc((size_t)c.vocab_size);
+        emit(OpType::LMHead, {fnorm}, {logits}, m);
+        logits_slot = logits;
+    }
+}
+
+} // namespace lhm
+
+namespace lhm {
+
+// ---------------------------------------------------------------------------
+// 计算图构建（唯一执行路径）
+// ---------------------------------------------------------------------------
+void MuseGlimmer::build_compute_graph() {
+    graph_ready_ = false;
+
+    // decode 图（层堆栈 + final norm + LMHead）
+    {
+        ComputeGraph& g = decode_graph_;
+        g.clear();
+        GraphBuilder b(g);
+        int x = -1, fn = -1, lg = -1;
+        emit_stack(b, /*with_lmhead=*/true, x, fn, lg);
+        if (!b.finalize(false)) {
+            LHM_ERROR("muse_glimmer: decode 图 finalize 失败: {}", b.error());
+            return;
+        }
+        decode_x_slot_      = x;
+        decode_logits_slot_ = lg;
+        LHM_INFO("muse_glimmer: decode 图 {} 节点 / {} 槽", g.num_nodes(),
+                 g.pool().num_slots());
+    }
+
+    // body 图（无 LMHead，止于 final norm；forward_all 攒批走批量尾图）
+    {
+        ComputeGraph& g = body_graph_;
+        g.clear();
+        GraphBuilder b(g);
+        int x = -1, fn = -1, lg = -1;
+        emit_stack(b, /*with_lmhead=*/false, x, fn, lg);
+        if (!b.finalize(false)) {
+            LHM_ERROR("muse_glimmer: body 图 finalize 失败: {}", b.error());
+            return;
+        }
+        body_x_slot_     = x;
+        body_fnorm_slot_ = fn;
+        LHM_INFO("muse_glimmer: body 图 {} 节点 / {} 槽", g.num_nodes(),
+                 g.pool().num_slots());
+    }
+
+    host_kind_ = kernels::gemv_active(duma::BackendKind::Metal)
+                     ? duma::BackendKind::Metal
+                     : duma::BackendKind::Cpu;
+    decode_exec_ = std::make_unique<kernels::HostGraphExecutor>(
+        *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+    body_exec_ = std::make_unique<kernels::HostGraphExecutor>(
+        *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+    tail_exec_ = std::make_unique<kernels::HostGraphExecutor>(
+        *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+    if (!decode_exec_->freeze_plan(decode_graph_) ||
+        !body_exec_->freeze_plan(body_graph_)) {
+        LHM_ERROR("muse_glimmer: kernel 计划冻结失败（后端 {}）",
+                  (int)host_kind_);
+        return;
+    }
+    graph_ready_ = decode_graph_.num_nodes() > 0;
+    LHM_INFO("muse_glimmer: 执行后端={}",
+             host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
+}
+
+// 批量 LMHead 尾图：n 行 fnorm → (n, vocab) logits（Gemm + scale + softcap）
+void MuseGlimmer::build_gemm_tail(int n) {
+    ComputeGraph& g = tail_graph_;
+    g.clear();
+    GraphBuilder b(g);
+    MatAttrs m;
+    m.weight = &lm_head_;
+    m.rows   = (uint32_t)lm_head_.rows;
+    m.cols   = (uint32_t)lm_head_.cols;
+    m.n      = n;
+    m.softcap = (float)cfg_.final_logit_softcapping;
+    m.logit_scale = (float)cfg_.output_multiplier;
+    const int X = b.alloc((size_t)n * cfg_.hidden_size);
+    b.mark_external_input(X);
+    const int Y = b.alloc((size_t)n * cfg_.vocab_size);
+    b.add_node(OpType::Gemm, {X}, {Y}, m);
+    if (!b.finalize(false)) {
+        LHM_ERROR("muse_glimmer: 批量 LMHead 尾图 finalize 失败: {}", b.error());
+        tail_n_ = 0;
+        return;
+    }
+    tail_x_slot_   = X;
+    tail_out_slot_ = Y;
+    tail_n_        = n;
+    if (tail_exec_ && !tail_exec_->freeze_plan(tail_graph_)) {
+        LHM_ERROR("muse_glimmer: 批量 LMHead 尾图 kernel 计划冻结失败");
+        tail_n_ = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// forward
+// ---------------------------------------------------------------------------
+void MuseGlimmer::ensure_rope(int pos) {
+    if (rope_pos_ == pos) return;
+    const int hd = cfg_.head_dim;
+    ops::rope_tables(pos, hd / 2, hd, (float)cfg_.rope_theta,
+                     rope_cos_.data(), rope_sin_.data());
+    rope_pos_ = pos;
+}
+
+bool MuseGlimmer::graph_forward(int token, int pos, float* logits,
+                                float* fnorm_out) {
+    const ModelConfig& c = cfg_;
+    if (!graph_ready_ || !decode_exec_ || !body_exec_) return false;
+    if (token < 0 || token >= c.vocab_size || pos < 0 || pos >= c.max_ctx)
+        return false;
+    ComputeGraph& g = logits ? decode_graph_ : body_graph_;
+    const int x_slot = logits ? decode_x_slot_ : body_x_slot_;
+    auto& exec = logits ? decode_exec_ : body_exec_;
+    if (x_slot < 0) return false;
+
+    dequant_row(embed_, token, g.pool().ptr(x_slot));
+    ensure_rope(pos);
+
+    ExecContext ctx;
+    ctx.token      = token;
+    ctx.pos        = pos;
+    ctx.rope_cos   = rope_cos_.data();
+    ctx.rope_sin   = rope_sin_.data();
+    ctx.logits     = logits;
+    ctx.vocab_size = c.vocab_size;
+
+    graph_dev_failed_ = false;
+    if (!g.execute(*exec, ctx)) return false;
+    if (graph_dev_failed_) {
+        graph_dev_failed_ = false;
+        LHM_ERROR("muse_glimmer: 图 kernel 执行失败（后端 {}）",
+                  (int)host_kind_);
+        return false;
+    }
+    if (!logits && fnorm_out) {
+        std::memcpy(fnorm_out, g.pool().ptr(body_fnorm_slot_),
+                    sizeof(float) * (size_t)c.hidden_size);
+    }
+    return true;
+}
+
+bool MuseGlimmer::graph_lm_head_batch(const float* X, int n, float* Y) {
+    const ModelConfig& c = cfg_;
+    if (n <= 0 || !Y) return false;
+    if (tail_n_ != n || !tail_exec_) build_gemm_tail(n);
+    if (tail_n_ != n || !tail_exec_ || tail_x_slot_ < 0) return false;
+    std::memcpy(tail_graph_.pool().ptr(tail_x_slot_), X,
+                sizeof(float) * (size_t)n * (size_t)c.hidden_size);
+    ExecContext ctx;
+    ctx.token      = 0;
+    ctx.pos        = 0;
+    ctx.rope_cos   = rope_cos_.data();
+    ctx.rope_sin   = rope_sin_.data();
+    ctx.logits     = nullptr;
+    ctx.vocab_size = 0;
+    graph_dev_failed_ = false;
+    if (!tail_graph_.execute(*tail_exec_, ctx)) return false;
+    if (graph_dev_failed_) {
+        graph_dev_failed_ = false;
+        LHM_ERROR("muse_glimmer: 批量 LMHead 尾图执行失败");
+        return false;
+    }
+    std::memcpy(Y, tail_graph_.pool().ptr(tail_out_slot_),
+                sizeof(float) * (size_t)n * (size_t)c.vocab_size);
+    return true;
+}
+
+std::vector<float> MuseGlimmer::forward(const std::vector<int>& tokens,
+                                        int pos) {
+    const ModelConfig& c = cfg_;
+    std::vector<float> logits;
+    if (tokens.empty()) return logits;
+    if (!graph_ready_) {
+        LHM_ERROR("muse_glimmer::forward: 计算图未构建，无法执行");
+        return logits;
+    }
+    LHM_TRACE("muse_glimmer::forward: {} tokens @ pos {} (backend={})",
+              tokens.size(), pos,
+              host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
+
+    logits.resize((size_t)c.vocab_size);
+    for (size_t ti = 0; ti + 1 < tokens.size(); ++ti) {
+        const int tok = tokens[ti];
+        const int p   = pos + (int)ti;
+        if (!graph_forward(tok, p, nullptr, nullptr)) {
+            LHM_ERROR("muse_glimmer::forward: 前缀 token {} @pos {} 图执行失败",
+                      tok, p);
+            return {};
+        }
+    }
+    const int last = tokens.back();
+    const int lp   = pos + (int)tokens.size() - 1;
+    if (!graph_forward(last, lp, logits.data(), nullptr)) {
+        LHM_ERROR("muse_glimmer::forward: token {} @pos {} 图执行失败",
+                  last, lp);
+        return {};
+    }
+    return logits;
+}
+
+std::vector<float> MuseGlimmer::forward_all(const std::vector<int>& tokens,
+                                            int pos, int n_last) {
+    const ModelConfig& c = cfg_;
+    const int n = (int)tokens.size();
+    std::vector<float> logits;
+    if (n <= 0 || n_last <= 0 || n_last > n) return logits;
+    if (!graph_ready_) {
+        LHM_ERROR("muse_glimmer::forward_all: 计算图未构建，无法执行");
+        return logits;
+    }
+    LHM_DEBUG("muse_glimmer::forward_all: verify {} tokens @ pos {} "
+              "(n_last={})", n, pos, n_last);
+
+    // 逐 token 走 body 图推进 KV cache；尾部 n_last 个 token 的 final-norm
+    // 行攒成 (n_last, H) 后由批量尾图一次投影（摊薄反量化）。
+    const int first = n - n_last;
+    std::vector<float> fnorms((size_t)n_last * c.hidden_size);
+    for (int t = 0; t < n; ++t) {
+        const int rel = t - first;
+        float* row = rel >= 0
+                         ? fnorms.data() + (size_t)rel * c.hidden_size
+                         : nullptr;
+        if (!graph_forward(tokens[(size_t)t], pos + t, nullptr, row)) {
+            LHM_ERROR("muse_glimmer::forward_all: token {} @pos {} 图执行失败",
+                      tokens[(size_t)t], pos + t);
+            return {};
+        }
+    }
+    logits.resize((size_t)n_last * c.vocab_size);
+    if (!graph_lm_head_batch(fnorms.data(), n_last, logits.data())) {
+        LHM_ERROR("muse_glimmer::forward_all: 批量 LMHead 尾图失败");
+        return {};
+    }
+    return logits;
+}
+
+bool MuseGlimmer::supports_speculative() const {
+    if (kernels::device_resident(kernels::selected())) return false;
+    if (!graph_ready_ || !body_exec_ || !tail_exec_ ||
+        !body_exec_->plan_ready())
+        return false;
+    const duma::KernelTable& t = duma::KernelTable::instance();
+    for (const auto& nd : body_graph_.nodes()) {
+        const duma::KernelEntry* e = t.get(kernels::op_id(nd.op), host_kind_);
+        if (!e || !e->cap.snapshot_safe) return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// runtime memory
+// ---------------------------------------------------------------------------
+int64_t MuseGlimmer::runtime_memory() const {
+    const auto f32bytes = [](const auto& v) -> int64_t {
+        return (int64_t)v.size() * (int64_t)sizeof(float);
+    };
+    int64_t bytes = f32bytes(final_norm_) + f32bytes(input_norm_);
+    for (const auto& L : layers_) {
+        bytes += f32bytes(L.input_ln) + f32bytes(L.post_attn_ln);
+        bytes += f32bytes(L.pre_ff_ln) + f32bytes(L.post_ff_ln);
+        bytes += f32bytes(L.q_norm) + f32bytes(L.k_norm);
+        bytes += f32bytes(L.k_cache) + f32bytes(L.v_cache);
+    }
+    const auto graph_bytes = [](const ComputeGraph& g) -> int64_t {
+        return (int64_t)g.pool().total_elems() * (int64_t)sizeof(float);
+    };
+    bytes += graph_bytes(decode_graph_) + graph_bytes(body_graph_) +
+             graph_bytes(tail_graph_);
+    bytes += f32bytes(rope_cos_) + f32bytes(rope_sin_) +
+             f32bytes(rope_cos_none_) + f32bytes(rope_sin_none_);
+    return bytes;
+}
+
+int64_t MuseGlimmer::ctx_kv_bytes_per_token(const ModelConfig& c) const {
+    if (c.n_layers <= 0 || c.n_kv_heads <= 0 || c.head_dim <= 0) return 0;
+    // 所有层独立 KV cache（f32），每 token K + V 各一条
+    return (int64_t)c.n_layers * 2 * (int64_t)c.n_kv_heads *
+           (int64_t)c.head_dim * (int64_t)sizeof(float);
+}
+
+// ---------------------------------------------------------------------------
+// kernels::Host：转发到 ModelBase 通用能力
+// ---------------------------------------------------------------------------
+void MuseGlimmer::host_gemv(const WMat& w, const float* x, float* y) const {
+    wgemv(w, x, y);
+}
+void MuseGlimmer::host_gemv_perm(const WMat& w, const int32_t* perm,
+                                 int64_t rows, const float* x,
+                                 float* y) const {
+    wgemv_rows_perm(w, perm, rows, x, y);
+}
+MuseGlimmer::WMat MuseGlimmer::host_wmat_rows(const WMat& w, int64_t off,
+                                              int64_t rows) const {
+    return rows_slice(w, off, rows);
+}
+void MuseGlimmer::host_gemv2(const WMat& w1, const WMat& w2, const float* x,
+                             float* y1, float* y2) const {
+    wgemv2(w1, w2, x, y1, y2);
+}
+void MuseGlimmer::host_gemm(const WMat& w, const float* X, int n,
+                            float* Y) const {
+    wgemm(w, X, n, Y);
+}
+
+} // namespace lhm
+
+namespace lhm {
+
+namespace {
+
+// ATEM 协议流式过滤器。生成提示结束于 "<|start|>assistant"，模型后续输出
+// 一条或多条消息：" to=<recipient><|message|>{content}<|eom|>"，回合最后
+// 一条以 <|eot|> 结束。本过滤器剥离协议标记，并按 recipient 决定可见性：
+//   - 默认（think 关闭）：to=self 的私有推理隐藏，to=user / commentary 显示；
+//   - think 开启：所有 recipient 的正文都显示（仍剥离协议标记）。
+// 无 to= 的头部（"<|start|>assistant<|message|>"）按 user 处理。
+class AtemFilter final : public Model::StreamFilter {
+public:
+    explicit AtemFilter(bool show_reasoning)
+        : show_reasoning_(show_reasoning) {}
+
+    std::string feed(const std::string& piece) override {
+        buf_ += piece;
+        return drain(/*final_flush=*/false);
+    }
+
+    std::string flush() override {
+        std::string out = drain(/*final_flush=*/true);
+        // 残余缓冲：正文状态下按普通文本输出（截断在协议标记前缀上时
+        // 也不丢正文），头部/不可见段丢弃。
+        if (in_body_ && visible()) out += buf_;
+        buf_.clear();
+        header_.clear();
+        return out;
+    }
+
+private:
+    static constexpr int kNumMarkers = 4;
+
+    static const char* marker(int k) {
+        switch (k) {
+        case 0: return "<|start|>";
+        case 1: return "<|message|>";
+        case 2: return "<|eom|>";
+        default: return "<|eot|>";
+        }
+    }
+
+    struct Hit {
+        size_t pos;
+        size_t len;
+        int    kind;
+    };
+
+    static Hit find_next(const std::string& s) {
+        Hit best{std::string::npos, 0, -1};
+        for (int k = 0; k < kNumMarkers; ++k) {
+            const std::string m(marker(k));
+            const size_t p = s.find(m);
+            if (p != std::string::npos &&
+                (best.pos == std::string::npos || p < best.pos))
+                best = {p, m.size(), k};
+        }
+        return best;
+    }
+
+    // 末尾可能是一个未收全的协议标记前缀：返回需要保留的字节数。
+    static size_t partial_suffix_len(const std::string& s) {
+        size_t keep = 0;
+        for (int k = 0; k < kNumMarkers; ++k) {
+            const std::string m(marker(k));
+            const size_t n = std::min(m.size() - 1, s.size());
+            for (size_t l = n; l > 0; --l) {
+                if (s.compare(s.size() - l, l, m, 0, l) == 0) {
+                    keep = std::max(keep, l);
+                    break;
+                }
+            }
+        }
+        return keep;
+    }
+
+    static std::string parse_recipient(const std::string& header) {
+        const size_t p = header.find("to=");
+        if (p == std::string::npos) return "user";
+        size_t b = p + 3;
+        if (b < header.size() && (header[b] == '"' || header[b] == '\'')) ++b;
+        size_t e = b;
+        while (e < header.size()) {
+            const char ch = header[e];
+            if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' ||
+                ch == ',' || ch == '"' || ch == '\'')
+                break;
+            ++e;
+        }
+        if (e == b) return "user";
+        return header.substr(b, e - b);
+    }
+
+    bool visible() const {
+        if (show_reasoning_) return true;
+        return recipient_ != "self";
+    }
+
+    void emit_text(const std::string& t, std::string& out) {
+        if (t.empty()) return;
+        if (in_body_) {
+            if (visible()) out += t;
+        } else {
+            header_ += t;   // 头部（"assistant to=self"）不输出
+        }
+    }
+
+    void handle_marker(int kind) {
+        if (kind == 0) {          // <|start|>
+            in_body_ = false;
+            header_.clear();
+            recipient_ = "user";
+        } else if (kind == 1) {   // <|message|>
+            recipient_ = parse_recipient(header_);
+            header_.clear();
+            in_body_ = true;
+        } else {                  // <|eom|> / <|eot|>
+            in_body_ = false;
+            header_.clear();
+            recipient_ = "user";
+        }
+    }
+
+    std::string drain(bool final_flush) {
+        std::string out;
+        for (;;) {
+            const Hit h = find_next(buf_);
+            if (h.pos == std::string::npos) {
+                if (final_flush) break;
+                const size_t keep = partial_suffix_len(buf_);
+                const size_t n = buf_.size() - keep;
+                emit_text(buf_.substr(0, n), out);
+                buf_ = buf_.substr(n);
+                break;
+            }
+            if (h.pos > 0) emit_text(buf_.substr(0, h.pos), out);
+            buf_.erase(0, h.pos + h.len);
+            handle_marker(h.kind);
+        }
+        return out;
+    }
+
+    bool        show_reasoning_ = false;
+    std::string buf_;
+    std::string header_;
+    std::string recipient_ = "user";
+    bool        in_body_ = false;
+};
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// chat 模板（Muse Glimmer 1.5 ATEM 协议的简化版：无 tools / response_format）
+// ---------------------------------------------------------------------------
+// 官方 chat_template.jinja 渲染结果（messages = [user]）：
+//   <|begin_of_text|><|start|>system<|message|>
+//   You are an open source large language model trained by Meta
+//   Superintelligence Labs\n\n
+//   Knowledge cutoff: 2026-02-28.\n\n
+//   Current date: <YYYY-MM-DD>.\n\n
+//   Reasoning strength: 512.\n\n
+//   Use the appropriate recipient for each message: ...\n\n
+//   # Valid recipients: "self", "commentary", "user".
+//   <|eot|><|start|>user<|message|>{text}<|eot|><|start|>assistant
+std::string MuseGlimmer::build_chat_prompt(
+    const std::string& user_text) const {
+    std::string date;
+    {
+        std::time_t t = std::time(nullptr);
+        std::tm       tm{};
+        if (localtime_r(&t, &tm) != nullptr) {
+            char buf[32];
+            if (std::strftime(buf, sizeof(buf), "%Y-%m-%d", &tm) > 0)
+                date = buf;
+        }
+    }
+    std::string sys =
+        "You are an open source large language model trained by Meta "
+        "Superintelligence Labs";
+    sys += "\n\nKnowledge cutoff: 2026-02-28.";
+    if (!date.empty()) sys += "\n\nCurrent date: " + date + ".";
+    // reasoning_effort 缺省 xhigh → reasoning_effort_map['xhigh'] = 512
+    sys += "\n\nReasoning strength: 512.";
+    sys += "\n\nUse the appropriate recipient for each message:\n\n"
+           "- \"self\": private reasoning and tool planning.\n"
+           "- \"commentary\": user-visible intermediate updates while the "
+           "assistant will continue working, including messages sent to the "
+           "user before or between tool calls.\n"
+           "- \"user\": messages that end the assistant turn, such as a "
+           "completed response or clarification question that waits for the "
+           "user's reply; do not use for pre-tool updates or partial "
+           "responses.\n\n"
+           "# Valid recipients: \"self\", \"commentary\", \"user\".";
+    std::string p = "<|begin_of_text|><|start|>system<|message|>";
+    p += sys;
+    p += "<|eot|><|start|>user<|message|>";
+    p += user_text;
+    p += "<|eot|><|start|>assistant";
+    return p;
+}
+
+std::unique_ptr<Model::StreamFilter>
+MuseGlimmer::create_stream_filter() const {
+    return std::make_unique<AtemFilter>(think_on_);
+}
+
+} // namespace lhm

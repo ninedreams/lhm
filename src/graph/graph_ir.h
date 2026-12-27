@@ -137,6 +137,9 @@ struct MatAttrs {           // Gemv / Gemv2 / Gemm / LMHead
     const int32_t* row_perm = nullptr;
     // >0: LMHead 输出做 s = cap*tanh(s/cap)（final_logit_softcapping）
     float softcap = 0.f;
+    // LMHead / Gemm：logits 先乘该系数（Muse Glimmer output_multiplier），
+    // 再做 softcap；默认 1 表示无缩放（既有模型语义不变）
+    float logit_scale = 1.f;
 };
 struct AttnAttrs {          // AttentionDecode
     int NH = 0, NK = 0, HD = 0, half = 0;
@@ -157,6 +160,9 @@ struct AttnAttrs {          // AttentionDecode
     bool  plain_norm = false;  // Q/K norm 用 plain w（Gemma4）而非 (1+w)
     bool  v_norm     = false;  // V 过无权 RMSNorm（Gemma4）
     bool  write_kv   = true;   // false: YOCO 共享层只读源层 cache
+    // true: 额外输入槽 inputs[3] 是逐元素输出门（NH*HD，head-major），
+    // attention 输出 o *= sigmoid(gate)（Muse Glimmer gated attention）
+    bool  out_gate   = false;
 };
 struct DeltaAttrs {         // DeltaNetStep
     int nk = 0, nv = 0, dk = 0, dv = 0, kw = 0;

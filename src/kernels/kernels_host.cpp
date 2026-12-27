@@ -186,12 +186,14 @@ bool k_gemm(void* v) {
     const Call& c = *static_cast<const Call*>(v);
     const auto& p = attrs<MatAttrs>(c);
     if (!gemm_dispatch(c, *p.weight, in(c, 0), p.n, out(c, 0))) return false;
-    // 批量 LMHead：final_logit_softcapping（<=0 关闭）
-    if (p.softcap > 0.f) {
+    // 批量 LMHead：logit_scale（Muse Glimmer output_multiplier）+ softcap
+    if (p.logit_scale != 1.f || p.softcap > 0.f) {
         float* Y = out(c, 0);
         const int64_t total = (int64_t)p.n * (int64_t)p.weight->rows;
-        for (int64_t i = 0; i < total; ++i)
-            Y[i] = duma::ref::softcap(Y[i], p.softcap);
+        for (int64_t i = 0; i < total; ++i) {
+            float v = p.logit_scale != 1.f ? Y[i] * p.logit_scale : Y[i];
+            Y[i] = p.softcap > 0.f ? duma::ref::softcap(v, p.softcap) : v;
+        }
     }
     return true;
 }
@@ -205,6 +207,7 @@ bool k_attention_decode(void* v) {
         a.qbuf = in(c, 0);
         a.kbuf = in(c, 1);
         a.vbuf = in(c, 2);
+        a.out_gate = p.out_gate ? in(c, 3) : nullptr;
         a.out = out(c, 0);
         a.k_cache = p.k_cache;
         a.v_cache = p.v_cache;
@@ -236,6 +239,7 @@ bool k_attention_decode(void* v) {
     ap.window = p.window; ap.softcap = p.softcap; ap.q_gate = p.q_gate;
     ap.plain_norm = p.plain_norm; ap.v_norm = p.v_norm;
     ap.write_kv = p.write_kv;
+    ap.out_gate = p.out_gate ? in(c, 3) : nullptr;
     ops::attention_decode(ap, in(c, 0), in(c, 1), in(c, 2), out(c, 0),
                           c.ctx->pos, rc, rs, c.host->host_pool());
     return true;
@@ -296,11 +300,13 @@ bool k_lmhead(void* v) {
     if (!gemv_dispatch(c, *p.weight, in(c, 0), out(c, 0))) return false;
     // 后续 softcap / memcpy 在 CPU 读 GPU 输出，必须先等 gemv 完成。
     duma::metal::flush();
-    if (p.softcap > 0.f) {
+    if (p.logit_scale != 1.f || p.softcap > 0.f) {
         float* lg = out(c, 0);
         const int64_t n = p.weight->rows;
-        for (int64_t i = 0; i < n; ++i)
-            lg[i] = duma::ref::softcap(lg[i], p.softcap);
+        for (int64_t i = 0; i < n; ++i) {
+            float v = p.logit_scale != 1.f ? lg[i] * p.logit_scale : lg[i];
+            lg[i] = p.softcap > 0.f ? duma::ref::softcap(v, p.softcap) : v;
+        }
     }
     if (c.ctx->logits && c.ctx->vocab_size > 0)
         std::memcpy(c.ctx->logits, out(c, 0),

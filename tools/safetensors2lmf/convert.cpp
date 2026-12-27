@@ -229,6 +229,14 @@ std::string detect_arch(const json& config) {
         } else if (a.find("Gemma4") != std::string::npos) {
             // Gemma4ForConditionalGeneration / Gemma4ForCausalLM
             arch = "gemma4";
+        } else if (a.find("MuseGlimmer") != std::string::npos) {
+            // MuseGlimmerForConditionalGeneration（Muse Glimmer 1.5）：
+            // 文本栈走 lhm 的 muse_glimmer；DFlash drafter
+            // （MuseGlimmerAssistantModel）尚未支持，显式拒绝。
+            if (a.find("Assistant") != std::string::npos)
+                die("unsupported architecture: " + a +
+                    " (MuseGlimmer assistant/drafter not supported)");
+            arch = "muse_glimmer";
         } else {
             die("unsupported architecture: " + a);
         }
@@ -661,7 +669,8 @@ void write_moe_experts(
 
 // 写入 KV 元数据：arch / source / 内嵌资产 / vision_config / model.* 超参
 void write_kv_metadata(lhm::LmfWriter& w, const json& config,
-                       const std::string& model_dir, const Options& opts) {
+                       const std::string& model_dir, const Options& opts,
+                       const std::string& arch) {
     auto add_int = [&](const std::string& key, int64_t v) {
         lhm::LmfKV kv;
         kv.key = key; kv.type = lhm::LmfKVType::INT; kv.i = v;
@@ -678,7 +687,7 @@ void write_kv_metadata(lhm::LmfWriter& w, const json& config,
         w.add_kv(kv);
     };
 
-    add_str("arch", detect_arch(config));
+    add_str("arch", arch);
     add_str("source", "lhm-safetensors2lmf");
     if (!opts.quant.policy.empty())
         add_str("quant", opts.quant.policy);
@@ -823,7 +832,9 @@ void write_kv_metadata(lhm::LmfWriter& w, const json& config,
 size_t convert_tensors(lhm::LmfWriter& w,
                        const std::vector<std::string>& shard_paths,
                        const std::map<std::string, Meta>& tindex,
-                       const Options& opts) {
+                       const Options& opts,
+                       const std::string& arch, int head_dim,
+                       float qk_scale) {
     size_t n_tensors = 0;
     std::vector<char>        buf;
     std::vector<float>       f32buf;
@@ -869,7 +880,9 @@ size_t convert_tensors(lhm::LmfWriter& w,
             if (e.name.rfind("model.vision_tower.", 0) == 0 ||
                 e.name.rfind("model.audio_tower.", 0) == 0 ||
                 e.name.rfind("model.embed_vision.", 0) == 0 ||
-                e.name.rfind("model.embed_audio.", 0) == 0)
+                e.name.rfind("model.embed_audio.", 0) == 0 ||
+                e.name.rfind("model.vision_adapter.", 0) == 0 ||
+                e.name.rfind("model.vision_projection.", 0) == 0)
                 continue;
 
             std::string name = normalize_tensor_name(e.name);
@@ -1132,6 +1145,25 @@ size_t convert_tensors(lhm::LmfWriter& w,
                                 }
             }
             ++n_tensors;
+            // Muse Glimmer：Q/K 是无权重 RMSNorm × qk_scale_factor；
+            // 与 llama.cpp 转换一致合成 q_norm（常数 qk_scale_factor）与
+            // k_norm（全 1）权重，供 plain-w QK-norm 使用。
+            if (arch == "muse_glimmer" && head_dim > 0) {
+                static const std::string kQ = ".self_attn.q_proj.weight";
+                if (name.size() > kQ.size() &&
+                    name.compare(name.size() - kQ.size(), kQ.size(), kQ) == 0) {
+                    const std::string prefix =
+                        name.substr(0, name.size() - std::string("q_proj.weight").size());
+                    std::vector<float> qn((size_t)head_dim, qk_scale);
+                    std::vector<float> kn((size_t)head_dim, 1.f);
+                    const uint64_t nb = (uint64_t)head_dim * 4;
+                    w.begin_tensor(prefix + "q_norm.weight", {head_dim}, 0, nb);
+                    w.add_tensor_chunk(qn.data(), nb);
+                    w.begin_tensor(prefix + "k_norm.weight", {head_dim}, 0, nb);
+                    w.add_tensor_chunk(kn.data(), nb);
+                    n_tensors += 2;
+                }
+            }
         }
         s.file.close();
     }
@@ -1342,6 +1374,25 @@ size_t convert_model(const std::string& model_dir, const std::string& out_path,
         die(std::string("cannot parse config.json: ") + e.what());
     }
 
+    const std::string arch = detect_arch(config);
+
+    // Muse Glimmer 合成 QK-norm 所需：head_dim 与 qk_scale_factor
+    // （文本超参在 text_config 内，缺省回退顶层）。
+    int   head_dim = 0;
+    float qk_scale = 1.f;
+    {
+        const json& tc =
+            (config.contains("text_config") &&
+             config["text_config"].is_object())
+                ? config["text_config"]
+                : config;
+        if (tc.contains("head_dim") && tc["head_dim"].is_number_integer())
+            head_dim = tc["head_dim"].get<int>();
+        if (tc.contains("qk_scale_factor") &&
+            tc["qk_scale_factor"].is_number())
+            qk_scale = (float)tc["qk_scale_factor"].get<double>();
+    }
+
     auto shard_paths = discover_shards(model_dir);
     auto tindex      = scan_tensor_index(shard_paths);
     auto ple_shards  = collect_ple_shards(tindex);
@@ -1351,8 +1402,9 @@ size_t convert_model(const std::string& model_dir, const std::string& out_path,
     size_t n_tensors = 0;
     try {
         w.open(out_path);
-        write_kv_metadata(w, config, model_dir, opts);
-        n_tensors += convert_tensors(w, shard_paths, tindex, opts);
+        write_kv_metadata(w, config, model_dir, opts, arch);
+        n_tensors += convert_tensors(w, shard_paths, tindex, opts, arch,
+                                     head_dim, qk_scale);
         write_moe_experts(w, shard_paths, tindex, moe_groups, opts,
                           n_tensors);
         write_ple_embedding(w, shard_paths, tindex, ple_shards, opts);

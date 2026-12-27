@@ -6,6 +6,7 @@
 #include "lmf/lmf.h"
 #include "models/model.h"
 #include "src/models/gemma/gemma4.h"
+#include "src/models/muse-glimmer/muse_glimmer15.h"
 #include "src/models/qwen/qwen35.h"
 #include "src/models/qwen/qwen35_vl.h"
 #include "src/models/qwen/qwen4.h"
@@ -116,6 +117,25 @@ struct RegisterQwen35VL {
     }
 };
 static RegisterQwen35VL g_register_qwen35_vl;
+} // namespace
+
+// register muse-glimmer on first use（HF MuseGlimmerForConditionalGeneration，
+// text_config.model_type = muse_glimmer_text）
+namespace {
+struct RegisterMuseGlimmer {
+    RegisterMuseGlimmer() {
+        auto make = [] {
+            return std::unique_ptr<Model>(new MuseGlimmer());
+        };
+        auto& r = ModelRegistry::instance();
+        r.add("muse_glimmer", make);
+        r.add("muse-glimmer", make);
+        r.add("muse_glimmer_text", make);
+        r.add("muse-glimmer-1.5", make);
+        r.add("muse_glimmer_1_5", make);
+    }
+};
+static RegisterMuseGlimmer g_register_muse_glimmer;
 } // namespace
 
 } // namespace lhm
