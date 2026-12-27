@@ -353,39 +353,6 @@ bool Gemma4::init_device_state() {
     return ok;
 }
 
-// 顺序预读 lmf 文件填充页缓存：大模型 mmap 权重首次访问若逐页触发
-// major fault（GPU/CPU fault 路径），实测 1.6GB 有效权重也要数秒；
-// 顺序大块读可跑满磁盘带宽。仅在物理内存足以容纳整个文件（留 8GB
-// 余量）时启用，避免小内存机器用页缓存挤占系统内存；失败无副作用。
-static void prefetch_file_to_cache(const std::string& path, uint64_t size) {
-    if (size == 0) return;
-    uint64_t phys = 0;
-#if defined(__APPLE__)
-    size_t len = sizeof(phys);
-    if (sysctlbyname("hw.memsize", &phys, &len, nullptr, 0) != 0) phys = 0;
-#elif defined(_SC_PHYS_PAGES)
-    const long pages = sysconf(_SC_PHYS_PAGES);
-    const long psz = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && psz > 0) phys = (uint64_t)pages * (uint64_t)psz;
-#endif
-    if (phys != 0 && size + (8ull << 30) > phys) return;
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return;
-    const auto t0 = std::chrono::steady_clock::now();
-    constexpr size_t kChunk = 4u << 20;
-    std::vector<char> buf(kChunk);
-    uint64_t total = 0;
-    while (true) {
-        const ssize_t n = ::read(fd, buf.data(), kChunk);
-        if (n <= 0) break;
-        total += (uint64_t)n;
-    }
-    ::close(fd);
-    LHM_DEBUG("gemma4: prefetch {} MB in {:.1f} ms", total >> 20,
-              std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - t0).count());
-}
-
 bool Gemma4::load_weights(const LmfReader& lmf) {
     const ModelConfig& c = cfg_;
     const int H  = c.hidden_size;
@@ -639,7 +606,7 @@ bool Gemma4::load_weights(const LmfReader& lmf) {
         // 先顺序预读文件到页缓存（受内存余量保护），再 warmup forward
         // 编译全部 Metal pipeline 并触页；把冷启动成本从首 prompt 前移，
         // 之后每条 prompt 的 prefill 都保持满速。
-        prefetch_file_to_cache(lmf.path(), lmf.mmap_size());
+        (void)lmf.prefetch_page_cache();
         const auto t0 = std::chrono::steady_clock::now();
         (void)forward(std::vector<int>{1}, 0);
         LHM_INFO("gemma4: metal warmup forward {:.1f} ms",

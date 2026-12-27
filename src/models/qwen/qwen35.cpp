@@ -22,6 +22,7 @@
 //     输出 per-head gated RMSNorm：rmsnorm(o)*w*ops::silu(z)。
 //   - 卷积：深度可分离因果卷积（无 bias）+ silu，只在 qkv 通道上。
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -736,6 +737,21 @@ bool Qwen35::load_weights(const LmfReader& lmf) {
         // load 期冻结两套 kernel 计划并按需录制整图（执行器类在下方定义，
         // 故经这个后置函数统一调用）；缺 kernel 直接加载失败，不静默兜底。
         if (!freeze_executor_plans()) return false;
+    }
+    if (host_kind_ == duma::BackendKind::Metal && graph_ready_) {
+        // Metal 统一内存：先把 lmf 顺序预读到页缓存（受物理内存余量
+        // 保护），再做一次 warmup forward 编译 Metal pipeline 并触页，
+        // 把首次读盘/建管线的冷启动成本从首 prompt prefill 前移到
+        // 加载阶段。warmup 推进的递推状态在末尾复位，不影响真实请求。
+        const uint64_t prefetched = lmf.prefetch_page_cache();
+        const auto t0 = std::chrono::steady_clock::now();
+        const int warm_tok = c.vocab_size > 1 ? 1 : 0;
+        (void)forward(std::vector<int>{warm_tok}, 0);
+        reset_state();
+        LHM_INFO("qwen35: metal warmup forward {:.1f} ms (prefetch {} MB)",
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0).count(),
+                 prefetched >> 20);
     }
     return true;
 }

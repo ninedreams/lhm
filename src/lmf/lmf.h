@@ -124,6 +124,12 @@ public:
     uint64_t    mmap_size() const;
     // 文件路径（load 期顺序预读/诊断用）。
     const std::string& path() const;
+    // 顺序预读整个 lmf 文件填充页缓存：大模型 mmap 权重首次访问若逐页
+    // 触发 major fault 会把首轮 prefill 拖慢到磁盘带宽；顺序大块读可
+    // 跑满磁盘带宽，把冷启动成本前移到加载阶段。仅在物理内存足以容纳
+    // 整个文件（留 8GB 余量）时执行，失败无副作用。
+    // 返回实际预读字节数（0 = 未执行/无数据）。
+    uint64_t prefetch_page_cache() const;
 
 
 private:

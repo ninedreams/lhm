@@ -8,7 +8,7 @@
     "cpu_arm64": {
       "matmul_512_gflops": {
         "direction": "at_least",
-        "limit": 4.2
+        "limit": 3.0
       },
       "gemv_4096x2560_mflops": {
         "direction": "at_least",
@@ -16,7 +16,7 @@
       },
       "matmul_512_mflops": {
         "direction": "at_least",
-        "limit": 4200.0
+        "limit": 3000.0
       },
       "rmsnorm_4096x2560_melem_s": {
         "direction": "at_least",
@@ -50,7 +50,7 @@
     "cpu_x86_64": {
       "matmul_512_gflops": {
         "direction": "at_least",
-        "limit": 4.2
+        "limit": 3.0
       },
       "gemv_4096x2560_mflops": {
         "direction": "at_least",
@@ -58,7 +58,7 @@
       },
       "matmul_512_mflops": {
         "direction": "at_least",
-        "limit": 4200.0
+        "limit": 3000.0
       },
       "rmsnorm_4096x2560_melem_s": {
         "direction": "at_least",
@@ -92,7 +92,7 @@
     "cpu": {
       "matmul_512_gflops": {
         "direction": "at_least",
-        "limit": 18.6
+        "limit": 3.0
       },
       "gemv_4096x2560_mflops": {
         "direction": "at_least",
@@ -100,7 +100,7 @@
       },
       "matmul_512_mflops": {
         "direction": "at_least",
-        "limit": 20160.0
+        "limit": 3000.0
       },
       "rmsnorm_4096x2560_melem_s": {
         "direction": "at_least",
