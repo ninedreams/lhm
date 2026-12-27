@@ -3,13 +3,14 @@
 
     python3 ci/ci.py build          # 编译 + 单测 + e2e
     python3 ci/ci.py benchmark      # 编译 + 算子基准（build + ops）
-    python3 ci/ci.py base           # + cli(q4_k_m, 2 题, auto)
-    python3 ci/ci.py fast           # + server(q4_k_m, 2 题, auto)
-    python3 ci/ci.py mid            # + ops 基准 + 两种量化 × auto 设备 × 10 题 + 参数组合
-    python3 ci/ci.py full           # + 八种量化 × auto 设备 × 题集全量(30 题) + 完整参数组合
+    python3 ci/ci.py base           # + cli(q4_k_m, 2 题, 设备 auto)
+    python3 ci/ci.py fast           # + server(q4_k_m, 2 题, 设备 cuda,metal,cpu) + 两种 param_cases(greedy_base, spec_once)
+    python3 ci/ci.py mid            # + ops 基准 + 三种量化 × 设备 cuda,metal,cpu × 10 题 + 参数组合
+    python3 ci/ci.py full           # + 八种量化 × 设备 cuda,metal,cpu × 题集全量(30 题) + 完整参数组合
 
-所有档位的模型/参数测试统一使用 -device auto（由引擎选择当前机器最适配的后端），
-不再逐后端遍历；需要显式遍历时用 --devices all / --all-backends 覆盖。
+每档 profile 的 devices 是设备类型列表（cuda / metal / cpu），运行时按
+lhm-duma-smoke 探测到的可用后端过滤，未探测到的类型跳过并告警；
+auto / all 仍可用，--devices 可覆盖 profile 设置。
 
     python3 ci/ci.py model --tier mid --quant q4_k_m --clients server
     python3 ci/ci.py ops --update-baseline
@@ -385,12 +386,35 @@ def model_quants(cfg, spec):
     return [q for q in cfg["quants"] if q in own] or list(own)
 
 
-def resolve_devices(cfg, backends):
+def resolve_devices(cfg, backends, rep=None):
+    """解析设备矩阵：auto | all | 列表（cuda / metal / cpu）。
+
+    列表保持配置顺序并按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的
+    设备跳过并告警；过滤后为空时回退 auto。backends 尚未探测时不作过滤。
+    """
     d = cfg.get("devices", "auto")
     if d == "all":
-        return list(backends)
+        return list(backends or [])
     if isinstance(d, list):
-        return list(d)
+        want = list(dict.fromkeys(
+            str(x).strip() for x in d if str(x).strip()))
+        bad = [x for x in want if x not in KNOWN_BACKENDS]
+        if bad:
+            raise SystemExit("devices 只支持 %s / auto / all，未知: %s"
+                             % ("/".join(sorted(KNOWN_BACKENDS)),
+                                ",".join(bad)))
+        avail = list(backends or [])
+        if not avail:
+            return want
+        kept = [x for x in want if x in avail]
+        skipped = [x for x in want if x not in avail]
+        if skipped and rep is not None and not any(
+                it.get("group") == "setup" and it.get("name") == "devices"
+                for it in rep.items):
+            rep.add("setup", "devices", WARN,
+                    "本机未探测到后端 %s，跳过（可用: %s）" %
+                    (",".join(skipped), ",".join(avail)))
+        return kept or ["auto"]
     return [d]
 
 
@@ -845,7 +869,8 @@ OP_MAP = {
 }
 
 
-def parse_ops(out_ops, out_matmul, out_cuda, values):
+def parse_ops(duma_ops, out_matmul, out_cuda, values):
+    """duma_ops: {backend: lhm-bench-duma-ops 输出}，指标按 (backend, metric) 归档。"""
     for line in out_matmul.splitlines():
         f = line.split()
         if len(f) == 5 and f[1:4] == ["512", "512", "512"]:
@@ -853,21 +878,22 @@ def parse_ops(out_ops, out_matmul, out_cuda, values):
                 values.setdefault((f[0], "matmul_512_gflops"), []).append(float(f[4]))
             except ValueError:
                 pass
-    for line in out_ops.splitlines():
-        m = re.match(r"^(.{28})\s+([\d.]+)\s*(.*)$", line)
-        if not m:
-            continue
-        op, ms, rest = m.group(1).strip(), float(m.group(2)), m.group(3)
-        if op not in OP_MAP:
-            continue
-        key, src = OP_MAP[op]
-        val = ms
-        if src == "thr":
-            t = re.search(r"([\d.]+)", rest)
-            if not t:
+    for be, out_ops in duma_ops.items():
+        for line in out_ops.splitlines():
+            m = re.match(r"^(.{28})\s+([\d.]+)\s*(.*)$", line)
+            if not m:
                 continue
-            val = float(t.group(1))
-        values.setdefault(("cpu", key), []).append(val)
+            op, ms, rest = m.group(1).strip(), float(m.group(2)), m.group(3)
+            if op not in OP_MAP:
+                continue
+            key, src = OP_MAP[op]
+            val = ms
+            if src == "thr":
+                t = re.search(r"([\d.]+)", rest)
+                if not t:
+                    continue
+                val = float(t.group(1))
+            values.setdefault((be, key), []).append(val)
     if out_cuda:
         gf = [float(x) for x in re.findall(r"\s([\d.]+)\s*$", out_cuda, re.M)]
         if gf:
@@ -878,26 +904,37 @@ def judge_ops(rep, baselines, backends, update, samples=3, model_names=None):
     """每项取 best-of-N：at_least 取最大，at_most 取最小，抗瞬时负载噪声。"""
     samples = 1 if update else max(1, samples)
     samples_values, raws, err = {}, {}, None
+    duma_errs = {}
+    op_backends = [b for b in (backends or []) if b] or ["cpu"]
     for i in range(samples):
         rc, mm = run_cmd([BIN / "lhm-bench-matmul"], timeout=600)
         if rc != 0:
             err = "lhm-bench-matmul rc=%d" % rc
             break
-        rc, ops = run_cmd([BIN / "lhm-bench-duma-ops"], timeout=600)
+        raws["bench_matmul"] = mm
+        duma_ops = {}
+        for be in op_backends:
+            rcb, ob = run_cmd([BIN / "lhm-bench-duma-ops", "--backend", be],
+                              timeout=900)
+            if rcb != 0:
+                duma_errs[be] = "lhm-bench-duma-ops --backend %s rc=%d" % (
+                    be, rcb)
+                continue
+            duma_ops[be] = ob
+            raws["bench_duma_ops_%s" % be] = ob
         cu = ""
         if "cuda" in backends:
             rc2, cu = run_cmd([BIN / "lhm-bench-cuda"], timeout=900)
             if rc2 != 0:
                 cu = ""
-        raws["bench_matmul"] = mm
-        raws["bench_duma_ops"] = ops
         if cu:
             raws["bench_cuda"] = cu
-        if rc == 0:
-            parse_ops(ops, mm, cu, samples_values)
+        parse_ops(duma_ops, mm, cu, samples_values)
     (OUT / "logs").mkdir(parents=True, exist_ok=True)
     for name, text in raws.items():
         (OUT / "logs" / (name + ".txt")).write_text(text, encoding="utf-8")
+    for be, msg in sorted(duma_errs.items()):
+        rep.add("ops", "collect/%s" % be, WARN, msg)
     if err:
         rep.add("ops", "collect", FAIL, err)
         return
@@ -1057,7 +1094,7 @@ def step_model(rep, cfg, baselines, backends, update, model_names=None):
     if raw.isdigit() and int(raw) > len(qs):
         rep.add("setup", "questions", WARN,
                 "题集只有 %d 题，少于请求的 %d 题" % (len(qs), int(raw)))
-    devs = resolve_devices(cfg, backends)
+    devs = resolve_devices(cfg, backends, rep)
     for spec in cfg["models"]:
         for quant in model_quants(cfg, spec):
             model, err = ensure_model(cfg, spec, quant, rep)
@@ -1145,8 +1182,8 @@ def step_params(rep, cfg, backends):
 # 入口
 # ---------------------------------------------------------------------------
 
-def print_matrix(cfg, backends):
-    devs = resolve_devices(cfg, backends)
+def print_matrix(cfg, backends, rep=None):
+    devs = resolve_devices(cfg, backends, rep)
     qs = load_json(cfg["questions_file"])
     print("arch=%s  tier=%s  stages=%s" %
           (host_arch(), cfg["_tier"], ",".join(cfg["stages"])))
@@ -1240,7 +1277,7 @@ def main():
         backends = backends or detect_backends(rep)
         print(" ".join(backends))
         return 0
-    print_matrix(cfg, backends or [])
+    print_matrix(cfg, backends or [], rep)
     if args.step == "config" or args.dry_run:
         return 0
 
