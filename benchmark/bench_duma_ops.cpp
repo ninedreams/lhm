@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "cpu/ops_cpu.h"
@@ -34,15 +36,31 @@ std::vector<float> rand_vec(size_t n, std::mt19937& rng) {
     return v;
 }
 
+// 后端选择：`--backend <name>` / `-b <name>` / 首个位置参数，默认 cpu。
+std::string pick_backend(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if ((a == "--backend" || a == "-b") && i + 1 < argc)
+            return argv[i + 1];
+    }
+    if (argc > 1 && argv[1][0] != '-') return argv[1];
+    return "cpu";
+}
+
 } // namespace
 
-int main() {
-    Context ctx("cpu");
+int main(int argc, char** argv) {
+    const std::string backend = pick_backend(argc, argv);
+    Context ctx(backend);
     std::mt19937 rng(42);
+    printf("# backend: %s\n", backend.c_str());
     printf("%-28s %12s %14s\n", "op", "ms", "throughput");
+    auto skipped = [](const char* name, const std::exception& e) {
+        printf("%-28s %12s (%s)\n", name, "skipped", e.what());
+    };
 
     // ---- gemv: (4096, 2560) @ (2560,) —— decode 权重投影形状 -----------
-    {
+    try {
         const int64_t M = 4096, K = 2560;
         auto          a = t32(ctx, {M, K}, rand_vec(M * K, rng));
         auto          x = t32(ctx, {K}, rand_vec(K, rng));
@@ -55,10 +73,10 @@ int main() {
         const double ms = ms_since(t0) / rep;
         printf("%-28s %12.3f %13.2f Mflop/s\n", "gemv 4096x2560", ms,
                2.0 * M * K / ms / 1e3);
-    }
+    } catch (const std::exception& e) { skipped("gemv 4096x2560", e); }
 
     // ---- matmul: 512^3 -------------------------------------------------
-    {
+    try {
         const int64_t n = 512;
         auto          a = t32(ctx, {n, n}, rand_vec(n * n, rng));
         auto          b = t32(ctx, {n, n}, rand_vec(n * n, rng));
@@ -69,10 +87,10 @@ int main() {
         const double ms = ms_since(t0);
         printf("%-28s %12.3f %13.2f Mflop/s\n", "matmul 512^3", ms,
                2.0 * n * n * n / ms / 1e3);
-    }
+    } catch (const std::exception& e) { skipped("matmul 512^3", e); }
 
     // ---- rmsnorm: (4096, 2560) ------------------------------------------
-    {
+    try {
         const int64_t rows = 4096, n = 2560;
         auto          x = t32(ctx, {rows, n}, rand_vec(rows * n, rng));
         auto          w = t32(ctx, {n}, rand_vec(n, rng));
@@ -85,10 +103,10 @@ int main() {
         const double ms = ms_since(t0) / rep;
         printf("%-28s %12.3f %13.2f Melem/s\n", "rmsnorm 4096x2560", ms,
                (double)rows * n / ms / 1e3);
-    }
+    } catch (const std::exception& e) { skipped("rmsnorm 4096x2560", e); }
 
-    // ---- softmax / silu / add: 1M 元素 ----------------------------------
-    {
+    // ---- silu / add: 1M 元素 --------------------------------------------
+    try {
         const int64_t n = 1 << 20;
         auto          a = t32(ctx, {n}, rand_vec(n, rng));
         auto          b = t32(ctx, {n}, rand_vec(n, rng));
@@ -98,18 +116,25 @@ int main() {
         ctx.backend()->dispatch(OpCode::SILU, ins2, {});
         printf("%-28s %12.3f\n", "silu 1M", ms_since(t0));
 
-        t0 = Clock::now();
-        ctx.backend()->dispatch(OpCode::SOFTMAX, ins2, {});
-        printf("%-28s %12.3f\n", "softmax 1M", ms_since(t0));
-
         std::vector<Tensor*> ins3{a.get(), b.get(), y.get()};
         t0 = Clock::now();
         ctx.backend()->dispatch(OpCode::ADD, ins3, {});
         printf("%-28s %12.3f\n", "add 1M", ms_since(t0));
-    }
+    } catch (const std::exception& e) { skipped("silu/add 1M", e); }
+
+    // ---- softmax: (4096, 256) = 1M 元素（2D 以适配 metal/cuda） ----------
+    try {
+        const int64_t rows = 4096, cols = 256;
+        auto          a = t32(ctx, {rows, cols}, rand_vec(rows * cols, rng));
+        auto          y = ctx.tensor(DType::F32, {rows, cols});
+        std::vector<Tensor*> ins{a.get(), y.get()};
+        auto t0 = Clock::now();
+        ctx.backend()->dispatch(OpCode::SOFTMAX, ins, {});
+        printf("%-28s %12.3f\n", "softmax 1M", ms_since(t0));
+    } catch (const std::exception& e) { skipped("softmax 1M", e); }
 
     // ---- copy: f32 -> f16（1M 元素 cast）--------------------------------
-    {
+    try {
         const int64_t n = 1 << 20;
         auto          a = t32(ctx, {n}, rand_vec(n, rng));
         auto          d = ctx.tensor(DType::F16, {n});
@@ -117,10 +142,10 @@ int main() {
         auto t0 = Clock::now();
         ctx.backend()->dispatch(OpCode::COPY, ins, {});
         printf("%-28s %12.3f\n", "copy f32->f16 1M", ms_since(t0));
-    }
+    } catch (const std::exception& e) { skipped("copy f32->f16 1M", e); }
 
     // ---- transpose_2d: 1024^2（8x8 分块）--------------------------------
-    {
+    try {
         const int64_t n = 1024;
         auto          a = t32(ctx, {n, n}, rand_vec(n * n, rng));
         auto          d = ctx.tensor(DType::F32, {n, n});
@@ -132,10 +157,10 @@ int main() {
         const double ms = ms_since(t0) / rep;
         printf("%-28s %12.3f %13.1f MB/s\n", "transpose_2d 1024^2", ms,
                2.0 * n * n * 4 / 1024 / 1024 / (ms / 1000));
-    }
+    } catch (const std::exception& e) { skipped("transpose_2d 1024^2", e); }
 
     // ---- Buffer 内存池：同尺寸 alloc/free 循环 ---------------------------
-    {
+    try {
         const size_t bytes = 256 * 1024;  // 256KB
         const int    rep = 10000;
         auto t0 = Clock::now();
@@ -144,7 +169,7 @@ int main() {
         }
         const double ms = ms_since(t0);
         printf("%-28s %12.3f ms / %d alloc\n", "buffer pool 256KB", ms, rep);
-    }
+    } catch (const std::exception& e) { skipped("buffer pool 256KB", e); }
 
     printf("lhm-bench-duma-ops: DONE\n");
     return 0;

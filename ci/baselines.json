@@ -131,13 +131,120 @@
         "limit": 0.9
       }
     },
-    "metal": {
+    "metal_arm64": {
       "matmul_512_gflops": {
         "direction": "at_least",
         "limit": 153.8
+      },
+      "gemv_4096x2560_mflops": {
+        "direction": "at_least",
+        "limit": 3215.025
+      },
+      "matmul_512_mflops": {
+        "direction": "at_least",
+        "limit": 54616.785
+      },
+      "rmsnorm_4096x2560_melem_s": {
+        "direction": "at_least",
+        "limit": 18548.91
+      },
+      "transpose_2d_1024_mb_s": {
+        "direction": "at_least",
+        "limit": 18960.225
+      },
+      "silu_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.8
+      },
+      "softmax_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.8
+      },
+      "add_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.6
+      },
+      "buffer_pool_256kb_ms": {
+        "direction": "at_most",
+        "limit": 28.633
       }
     },
-    "cuda": {}
+    "cuda_arm64": {
+      "matmul_512_gflops": {
+        "direction": "at_least",
+        "limit": 153.8
+      },
+      "gemv_4096x2560_mflops": {
+        "direction": "at_least",
+        "limit": 3215.025
+      },
+      "matmul_512_mflops": {
+        "direction": "at_least",
+        "limit": 54616.785
+      },
+      "rmsnorm_4096x2560_melem_s": {
+        "direction": "at_least",
+        "limit": 18548.91
+      },
+      "transpose_2d_1024_mb_s": {
+        "direction": "at_least",
+        "limit": 18960.225
+      },
+      "silu_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.8
+      },
+      "softmax_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.8
+      },
+      "add_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.6
+      },
+      "buffer_pool_256kb_ms": {
+        "direction": "at_most",
+        "limit": 28.633
+      }
+    },
+    "cuda_x86_64": {
+      "matmul_512_gflops": {
+        "direction": "at_least",
+        "limit": 153.8
+      },
+      "gemv_4096x2560_mflops": {
+        "direction": "at_least",
+        "limit": 3215.025
+      },
+      "matmul_512_mflops": {
+        "direction": "at_least",
+        "limit": 54616.785
+      },
+      "rmsnorm_4096x2560_melem_s": {
+        "direction": "at_least",
+        "limit": 18548.91
+      },
+      "transpose_2d_1024_mb_s": {
+        "direction": "at_least",
+        "limit": 18960.225
+      },
+      "silu_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.8
+      },
+      "softmax_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.8
+      },
+      "add_1m_ms": {
+        "direction": "at_most",
+        "limit": 0.6
+      },
+      "buffer_pool_256kb_ms": {
+        "direction": "at_most",
+        "limit": 28.633
+      }
+    }
   },
   "model": {
     "default": {

@@ -66,32 +66,32 @@ python3 ci/ci.py fetch --quant q6_k_m
 
 ## 4. 四档矩阵
 
-配置见 `ci/config.json:profiles`。所有档位统一 `devices=auto`，即只跑 `-device auto`（由引擎选择当前机器最适配的后端），不再逐后端遍历；`all` 仅在显式传 `--devices all` / `--all-backends` 时展开为 `lhm-duma-smoke` 探测到的全部后端。
+配置见 `ci/config.json:profiles`。各档 `devices` 是待跑设备类型列表（支持 `cuda` / `metal` / `cpu`），运行时按 `lhm-duma-smoke` 探测到的可用后端过滤，未探测到的类型跳过并告警，过滤后为空回退 `auto`；`auto` 仍可选（引擎自动选最适配后端），`all` 表示探测到的全部后端。`--devices` 可覆盖 profile 设置。
 
 | 档 | stages | clients | quants | devices | questions | param_cases | ops |
 |---|---|---|---|---|---|---|---|
 | `base` | build, model | cli | q4_k_m | auto | 2 | 无 | 否 |
-| `fast` | build, model | cli, server | q4_k_m | auto | 2 | 无 | 否 |
-| `mid` | build, ops, model, params | cli, server | q4_k_m, q6_k_m | auto | 10（7 中 3 英） | 5 个 | 是 |
-| `full` | build, ops, model, params | cli, server | 8 种 | auto | `all`（题集全量，当前 30） | 9 个 | 是 |
+| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal, cpu | 2 | 2 个 | 否 |
+| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal, cpu | 10（7 中 3 英） | 5 个 | 是 |
+| `full` | build, ops, model, params | cli, server | 8 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 9 个 | 是 |
 
 full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s`。
 
-矩阵规模 = `len(quants) × len(devices) × len(clients)` 个 model case，以及 `len(param_cases) × len(params_clients) × len(params_devices)` 个 params case（默认 `devices=auto`，设备维长度为 1）：
+矩阵规模 = `len(quants) × len(devices) × len(clients)` 个 model case，以及 `len(param_cases) × len(params_clients) × len(params_devices)` 个 params case（`params_devices` 默认 `["auto"]`，设备维长度为 1；`devices=auto` 设备维长度为 1，`all` 与列表按本机探测到的可用后端过滤后计数）：
 
 | 档 | model cases | params cases | 说明 |
 |---|---|---|---|
-| base | 1 | 0 | 2 题 |
-| fast | 2 | 0 | 2 题 |
-| mid | 8 | 10 | 每题 10 个问题 |
-| full | 32 | 18 | 每题 30 个问题，约 960 次问答 |
+| base | 1 | 0 | 2 题（`devices=auto`） |
+| fast | 12 | 4 | 2 题（cuda、metal、cpu 三种设备；params 跑 greedy_base、spec_once） |
+| mid | 36 | 10 | 每题 10 个问题（cuda、metal、cpu 三种设备） |
+| full | 96 | 18 | 每题 30 个问题（cuda、metal、cpu 三种设备） |
 
 `--dry-run` 输出示例（mid）：
 
 ```
 tier=mid  stages=build,ops,model,params
 models=qwen3.5-4b[hf=Qwen/Qwen3.5-4B ... quants=q4_k_m,q6_k_m], gemma4-e2b-it[hf=google/gemma-4-E2B-it ... quants=q4_k_m,q6_k_m]
-quants=q4_k_m,q6_k_m  clients=cli,server  devices=auto
+quants=q4_k_m,q5_k_m,q6_k_m  clients=cli,server  devices=auto
 questions=10 (题集 30, 中/英 20/10; 取题 中/英 7/3; request=10, balanced=True)  models_dir=~/.lhm/models
 param_cases=greedy_base,spec_once,sampling_low,sampling_mid,sampling_high  params_clients=cli,server  params_devices=auto
 model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
@@ -192,14 +192,14 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 采集三个 benchmark 的输出并解析为 `(backend, metric)` 数值：
 
 - `lhm-bench-matmul`：各后端 512³ matmul（GFLOPS）；
-- `lhm-bench-duma-ops`：CPU 参考 kernel 的 9 项指标（GFLOPS/MFLOPS/Melem/s/ms/MB/s）；
+- `lhm-bench-duma-ops --backend <cpu|metal|cuda>`：逐后端采集 9 项指标（GFLOPS/MFLOPS/Melem/s/ms/MB/s）；默认 `cpu`，后端不支持的算子记为 `skipped` 并跳过；
 - `lhm-bench-cuda`：仅当探测到 cuda 时跑，取最小 GFLOPS。
 
 **best-of-N 抗噪**：默认 `--ops-samples 3`，`at_least` 指标取多次最大值、`at_most` 取最小值，避免刚构建完的瞬时负载造成假失败；`--update-baseline` 时只采 1 次。
 
-逐项对照 `baselines.json:ops[backend][metric]` 的 `direction`（`at_least` / `at_most`）与 `limit`。两类情况记 **WARN** 而非通过：采到数值但基线未定义；基线已定义却本次没采到（后端不可用或 benchmark 跳过）。原始输出存 `ci/out/logs/bench_*.txt`。
+逐项对照 `baselines.json:ops[<backend>_<arch>][metric]` 的 `direction`（`at_least` / `at_most`）与 `limit`；每个探测到的后端单独测、单独判（如 `cpu_arm64` / `metal_arm64` / `cuda_x86_64`），互不混用低门槛的 CPU 基线。`cuda_*` 初始门槛暂与 `metal_arm64` 保持一致，待 CUDA 机器上 `--update-baseline` 校准。两类情况记 **WARN** 而非通过：采到数值但基线未定义；基线已定义却本次没采到（后端不可用或 benchmark 跳过）。原始输出存 `ci/out/logs/bench_*.txt`。
 
-校准：`python3 ci/ci.py ops --tier mid --update-baseline`，按实测值留 `tolerance.ops_headroom_pct`（默认 25%）余量写回 `baselines.json`。
+校准：`python3 ci/ci.py ops --tier mid --update-baseline`，按各后端实测值留 `tolerance.ops_headroom_pct`（默认 25%）余量写回 `baselines.json`（按 `<backend>_<arch>` 键，逐后端独立写入）。
 
 ### 6.3 model — 模型基准矩阵
 
@@ -244,7 +244,7 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 
 ### 6.5 后端发现
 
-`detect_backends()` 运行 `build/bin/lhm-duma-smoke`，从 `(backends: cpu metal)` 解析名字；解析不到则 WARN 并回退 `cpu`。`--backends cpu,metal` 可覆盖探测结果；模型/参数矩阵默认只跑 `-device auto`（当前机器最适配后端），不展开后端维度；仅显式 `--devices all` / `--all-backends` 时才把探测列表展开为矩阵的一维。ops 阶段在探测到 `cuda` 时额外跑 `lhm-bench-cuda`。
+`detect_backends()` 运行 `build/bin/lhm-duma-smoke`，从 `(backends: cpu metal)` 解析名字；解析不到则 WARN 并回退 `cpu`。`--backends cpu,metal` 可覆盖探测结果；模型矩阵按 profile 的 `devices` 列表（`cuda` / `metal` / `cpu`）展开，列表会与探测结果取交集，未探测到的类型跳过并告警；`auto` 不展开后端维度，`all` / `--all-backends` 展开为探测到的全部后端。参数组合默认只跑 `params_devices=["auto"]`。ops 阶段在探测到 `cuda` 时额外跑 `lhm-bench-cuda`。
 
 ## 7. 配置详解
 
@@ -284,7 +284,7 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
  "quants": ["q4_k_m"], "note": "交织 qkvz，验证 row_perm 窄投影"}
 ```
 
-`profiles.<tier>` 字段：`stages`、`clients`、`quants`、`devices`（`auto` / `all` / 列表）、`questions`（正整数或 `all`）、`balanced_languages`、`param_cases`、`params_clients`、`params_devices`（默认 `["auto"]`）、`ops`（仅作标记，实际是否跑 ops 由 `stages` 决定）。
+`profiles.<tier>` 字段：`stages`、`clients`、`quants`、`devices`（`auto` / `all` / `cuda`/`metal`/`cpu` 列表）、`questions`（正整数或 `all`）、`balanced_languages`、`param_cases`、`params_clients`、`params_devices`（默认 `["auto"]`）、`ops`（仅作标记，实际是否跑 ops 由 `stages` 决定）。
 
 `param_cases.<name>`：`flags`（各启动期 flags）与可选 `same_as`。`flags` 里 cli 支持 `repeat_penalty`，server 不支持（由 `SERVER_FLAGS` / `CLI_FLAGS` 白名单过滤）。
 
