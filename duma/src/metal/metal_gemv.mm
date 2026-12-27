@@ -11,6 +11,7 @@
 // 数值与 CPU NEON 快路径一致：f = d*sc/7.5（或 /31.5），val = (q-mid)*f。
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "duma/metal_gemv.h"
 
@@ -77,8 +79,11 @@ struct MetalCtx {
     id<MTLDevice>       device = nil;
     id<MTLCommandQueue> queue  = nil;
     id<MTLLibrary>      lib    = nil;
-    // 已注册共享内存：基址 -> MTLBuffer（保活用；指针即 GPU 地址）
+    // 已注册共享内存：段基址 -> MTLBuffer（保活用；指针即 GPU 地址）
     std::map<const void*, id<MTLBuffer>> regs;
+    // 原始注册基址 -> 该次注册切出的所有段基址（超 maxBufferLength
+    // 时分段包装；unregister_shared 按组回收）
+    std::map<const void*, std::vector<const void*>> reg_groups;
     // pipeline 缓存
     std::map<std::string, id<MTLComputePipelineState>> pipes;
     // 批处理：连续 GPU dispatch 累积到同一 command buffer/encoder，
@@ -1359,27 +1364,53 @@ bool register_shared(const void* base, size_t bytes) {
     const size_t ps = (size_t)getpagesize();
     if ((uintptr_t)base % ps != 0) return false;
     std::lock_guard<std::mutex> lk(g_mutex);
-    auto it = c.regs.find(base);
-    if (it != c.regs.end()) return true;   // 幂等
-    const size_t len = ((bytes + ps - 1) / ps) * ps;
-    id<MTLBuffer> buf = [c.device
-        newBufferWithBytesNoCopy:const_cast<void*>(base)
-                          length:len
-                         options:MTLResourceStorageModeShared
-                     deallocator:nil];
-    if (!buf) {
+    if (c.reg_groups.find(base) != c.reg_groups.end()) return true;  // 幂等
+    // 单个 MTLBuffer 长度受 device.maxBufferLength 限制（M4 Max 实测
+    // 约 21.06 GiB），超过上限的大权重 mmap（如 qwen3.8-27b q6_k_m
+    // 约 22.25 GiB）必须按页对齐切成多个相邻段分别包装；seg_of 按段
+    // 基址二分查找，对多段透明。
+    const size_t dev_max = (size_t)[c.device maxBufferLength];
+    const size_t max_chunk = (dev_max / ps) * ps;
+    if (max_chunk == 0) {
+        std::fprintf(stderr,
+                     "duma::metal: register_shared %p (%zuB) 失败："
+                     "maxBufferLength=%zu 无效\n",
+                     base, bytes, dev_max);
+        return false;
+    }
+    const size_t total = ((bytes + ps - 1) / ps) * ps;
+    std::vector<const void*> keys;
+    bool ok = true;
+    for (size_t off = 0; off < total; off += max_chunk) {
+        const size_t len = std::min(max_chunk, total - off);
+        const uint8_t* ptr = static_cast<const uint8_t*>(base) + off;
+        id<MTLBuffer> buf = [c.device
+            newBufferWithBytesNoCopy:const_cast<uint8_t*>(ptr)
+                              length:len
+                             options:MTLResourceStorageModeShared
+                         deallocator:nil];
+        if (!buf) { ok = false; break; }
+        c.regs[ptr] = buf;
+        keys.push_back(ptr);
+    }
+    if (!ok) {
+        // 回滚本次已注册的段，避免半注册状态被 seg_of 命中
+        for (const void* k : keys) c.regs.erase(k);
         std::fprintf(stderr, "duma::metal: register_shared %p (%zuB) 失败\n",
                      base, bytes);
         return false;
     }
-    c.regs[base] = buf;
+    c.reg_groups[base] = std::move(keys);
     return true;
 }
 
 void unregister_shared(const void* base) {
     MetalCtx& c = ctx();
     std::lock_guard<std::mutex> lk(g_mutex);
-    c.regs.erase(base);
+    auto git = c.reg_groups.find(base);
+    if (git == c.reg_groups.end()) return;
+    for (const void* k : git->second) c.regs.erase(k);
+    c.reg_groups.erase(git);
 }
 
 bool gemv_q4k(const uint8_t* w, const float* x, float* y,
