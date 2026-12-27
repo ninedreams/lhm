@@ -140,6 +140,7 @@ model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 | `lhm-graph-dump/tiny_f32` | `lhm-graph-dump -m tests/tiny_e2e/tiny.lmf` 与 `ci/golden/graph_tiny_f32.txt` 逐行一致 | `python3 ci/check_graph.py --update-golden` |
 | `lhm-graph-dump/gemma4_f32` | 同上，对 `tests/tiny_e2e/tiny_gemma4.lmf`（`tests/make_tiny_gemma4.py` 生成，混合注意力 + PLE + GeGLU + KV 共享） | 同上 |
 | `lhm-graph-dump/qwen4_f32` | 同上，对 `tests/tiny_e2e/tiny_qwen4.lmf`（`tests/make_tiny_qwen4.py` 生成，超连接 + interleaved qkvz + DeltaNet） | 同上 |
+| `lhm-graph-dump/qwen38_f32` | 同上，对 `tests/tiny_e2e/tiny_qwen38.lmf`（`tests/make_tiny_qwen38.py` 生成，Qwen3.8 `output_gate_type=swish` + partial RoPE） | 同上 |
 | `lhm-graph-dump/qwen35_4b_q4km` | 同上，对 `~/.lhm/models/qwen3.5-4b-q4_k_m.lmf`（本机 410 节点 / 315 槽 / 6564KB）；模型缺失记 SKIP 不判失败 | 同上 |
 
 `lhm-graph-dump` 输出字段固定、不含指针地址（设备指针仅以 `devmask` 表示是否绑定），因此同一模型在 cpu/metal/cuda 下应得到同一份 dump。

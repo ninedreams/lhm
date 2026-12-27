@@ -52,6 +52,12 @@ struct ModelConfig {
     int lin_key_dim       = 0;  // key head dim
     int lin_value_dim     = 0;  // value head dim
     int lin_conv_kernel   = 4;  // short causal conv kernel
+    // Gated DeltaNet 输出门（gated RMSNorm / 官方 Qwen3_5RMSNormGated 的
+    // gate）激活类型，来自 HF 配置 output_gate_type（展平为
+    // model.output_gate_type）：
+    //   false = swish/silu（Qwen3.5、Qwen3.8-27B，缺省）
+    //   true  = sigmoid（Qwen4-35B-A3B）
+    bool lin_gate_sigmoid = false;
 
     // ---- Gemma4 配置（键名同 HF Gemma4 text_config）---------------------
     // 混合注意力层：sliding_window 层只 attend 最近 sliding_window 个

@@ -245,16 +245,26 @@ bool Qwen35VL::load_weights(const LmfReader& lmf) {
             return false;
         }
     }
-    // merger：norm -> 4*hidden 拼接 -> linear_fc1 -> gelu_tanh ->
-    // linear_fc2 -> out_hidden（=文本 hidden）
-    if (!grab("visual.merger.linear_fc1.weight", m_fc1_,
-              "visual.merger.linear_fc1.bias", m_fc1_b_,
-              vcfg_.inter))
+    // merger：norm -> mg*mg*hidden 拼接 -> linear_fc1 -> gelu_tanh ->
+    // linear_fc2 -> out_hidden（=文本 hidden）。
+    // fc1 输出维随模型不同（Qwen3.5-4B = vision intermediate_size 4096，
+    // Qwen3.8-27B = 2*out_hidden 4608），必须由权重形状推导而不是假设
+    // vcfg_.inter；fc2 输入维必须与 fc1 输出维一致。
+    m_fc1_ = find_wmat(lmf, "visual.merger.linear_fc1.weight");
+    if (m_fc1_.rows <= 0 ||
+        m_fc1_.cols != (int64_t)vcfg_.merge * vcfg_.merge * vcfg_.hidden ||
+        !load_f32vec(lmf, "visual.merger.linear_fc1.bias", m_fc1_b_) ||
+        (int64_t)m_fc1_b_.size() != m_fc1_.rows) {
+        LHM_ERROR("qwen35_vl: missing/bad visual.merger.linear_fc1");
         return false;
+    }
     if (!grab("visual.merger.linear_fc2.weight", m_fc2_,
               "visual.merger.linear_fc2.bias", m_fc2_b_,
-              vcfg_.out_hidden))
+              vcfg_.out_hidden) ||
+        m_fc2_.cols != m_fc1_.rows) {
+        LHM_ERROR("qwen35_vl: missing/bad visual.merger.linear_fc2");
         return false;
+    }
     if (!load_f32vec(lmf, "visual.merger.norm.weight", m_norm_w_) ||
         !load_f32vec(lmf, "visual.merger.norm.bias", m_norm_b_) ||
         (int)m_norm_w_.size() != vcfg_.hidden ||
@@ -344,6 +354,9 @@ static void layer_norm(const float* x, const float* w, const float* b,
         out[i] = ((x[i] - (float)mean) * inv) * w[i] + b[i];
 }
 
+// 精确 GELU（erf 版）唯一实现在 duma::ref::gelu_erf：Qwen3_5VisionPatchMerger
+// 内部固定用 nn.GELU() 默认近似（erf），与 block MLP 的
+// config.hidden_act=gelu_pytorch_tanh 不同，合并处不能复用 tanh 近似。
 // gelu_pytorch_tanh（vision_config.hidden_act 实测值）。
 // 唯一实现在 L0 duma::ref::gelu_tanh（与文本栈 GeGLU 共用同一份常数，
 // 避免视觉塔与文本栈的 tanh 近似常数漂移）；下面直接用 ref 的版本。
@@ -403,15 +416,61 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
             }
         }
     }
+    // 位置编码：表是 (side x side, hidden) 的方形可学习网格（
+    // side = sqrt(num_position_embeddings)，Qwen3.8-27B = 48），
+    // 按 bilinear + align_corners=True 插值到实际 (ph, pw) 网格
+    //（对齐 HF get_vision_interpolation_indices_and_weights：src =
+    // idx * (side-1) / (size-1)，tap 越界按边界 clamp）。
+    const int side = (int)std::lround(std::sqrt((double)vcfg_.max_pos));
+    if (side <= 0 || side * side != vcfg_.max_pos) {
+        LHM_ERROR("qwen35_vl: pos_embed num_position_embeddings {} is not "
+                  "a perfect square", vcfg_.max_pos);
+        return false;
+    }
+    std::vector<float> pe_grid((size_t)ph * pw * (size_t)vcfg_.hidden);
+    parallel_for((int64_t)ph, 1, [&](int64_t y0, int64_t y1) {
+        for (int64_t py = y0; py < y1; ++py) {
+            const float sy = ph > 1
+                ? (float)py * (float)(side - 1) / (float)(ph - 1) : 0.f;
+            const int   y_lo = (int)std::floor(sy);
+            const int   y0i  = std::min(std::max(y_lo, 0), side - 1);
+            const int   y1i  = std::min(y_lo + 1, side - 1);
+            const float wy   = sy - (float)y_lo;
+            for (int px = 0; px < pw; ++px) {
+                const float sx = pw > 1
+                    ? (float)px * (float)(side - 1) / (float)(pw - 1) : 0.f;
+                const int   x_lo = (int)std::floor(sx);
+                const int   x0i  = std::min(std::max(x_lo, 0), side - 1);
+                const int   x1i  = std::min(x_lo + 1, side - 1);
+                const float wx   = sx - (float)x_lo;
+                const float* t00 = pos_embed_.data() +
+                    (size_t)(y0i * side + x0i) * (size_t)vcfg_.hidden;
+                const float* t01 = pos_embed_.data() +
+                    (size_t)(y0i * side + x1i) * (size_t)vcfg_.hidden;
+                const float* t10 = pos_embed_.data() +
+                    (size_t)(y1i * side + x0i) * (size_t)vcfg_.hidden;
+                const float* t11 = pos_embed_.data() +
+                    (size_t)(y1i * side + x1i) * (size_t)vcfg_.hidden;
+                float* dst = pe_grid.data() +
+                    (size_t)(py * pw + px) * (size_t)vcfg_.hidden;
+                const float w00 = (1 - wy) * (1 - wx);
+                const float w01 = (1 - wy) * wx;
+                const float w10 = wy * (1 - wx);
+                const float w11 = wy * wx;
+                for (int j = 0; j < vcfg_.hidden; ++j)
+                    dst[j] = w00 * t00[j] + w01 * t01[j] +
+                             w10 * t10[j] + w11 * t11[j];
+            }
+        }
+    });
+
     std::vector<float> x((size_t)n_patch * (size_t)vcfg_.hidden);
     wgemm(patch_w_, X.data(), n_patch, x.data());
     parallel_for(n_patch, 64, [&](int64_t r0, int64_t r1) {
         for (int64_t i = r0; i < r1; ++i) {
-            // Conv3d + bias，再加加性位置编码 pos_embed
-            //（patch 网格 row-major 索引；每个时间槽复用同一张表，
-            // 索引只取 (py*pw+px)）
-            const int g = (int)(i % (ph * pw));   // 槽内网格位置
-            const float* pe = pos_embed_.data() +
+            // Conv3d + bias + 插值位置编码（槽内网格 row-major 位置）
+            const int g = (int)(i % (ph * pw));
+            const float* pe = pe_grid.data() +
                               (size_t)g * (size_t)vcfg_.hidden;
             float* row = x.data() + (size_t)i * (size_t)vcfg_.hidden;
             for (int j = 0; j < vcfg_.hidden; ++j)
@@ -419,9 +478,32 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
         }
     });
 
-    // ---- 视觉塔 blocks（无 rope：位置信息全部在 pos_embed）-------------
+    // ---- 视觉塔 blocks ------------------------------------------------
     const int  hidden = vcfg_.hidden;
     const int  hd     = hidden / vcfg_.num_heads;
+    // 视觉 axial 2D RoPE（对齐 HF Qwen3_5VisionRotaryEmbedding）：
+    // 每 head 全维旋转；频率组长度 hd/4，角度向量按 [row*inv, col*inv]
+    // 拼成长度 hd/2，apply 时按 rotate_half 成对旋转 (d, d + hd/2)。
+    const int rd = hd / 2;
+    const int rq = hd / 4;
+    std::vector<float> v_inv((size_t)rq);
+    for (int j = 0; j < rq; ++j)
+        v_inv[(size_t)j] = duma::ref::rope_freq(j, rd, 10000.f);
+    std::vector<float> rope_cos((size_t)n_patch * (size_t)rd);
+    std::vector<float> rope_sin((size_t)n_patch * (size_t)rd);
+    for (int64_t i = 0; i < n_patch; ++i) {
+        const int g   = (int)(i % (ph * pw));
+        const int row = g / pw, col = g % pw;
+        float* c = rope_cos.data() + (size_t)i * rd;
+        float* s = rope_sin.data() + (size_t)i * rd;
+        for (int d = 0; d < rd; ++d) {
+            const float ang = (d < rq)
+                ? (float)row * v_inv[(size_t)d]
+                : (float)col * v_inv[(size_t)(d - rq)];
+            c[d] = std::cos(ang);
+            s[d] = std::sin(ang);
+        }
+    }
     std::vector<float> normed((size_t)n_patch * (size_t)hidden);
     std::vector<float> qkv((size_t)n_patch * (size_t)(3 * hidden));
     std::vector<float> att((size_t)n_patch * (size_t)hidden);
@@ -440,25 +522,44 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
                            b.norm1_b.data(), hidden,
                            normed.data() + (size_t)i * hidden);
         });
-        // qkv 投影（批量 gemm：所有 patch 一次）+ bias
+        // qkv 投影（批量 gemm：所有 patch 一次）+ bias + 视觉 RoPE（q/k）
         wgemm(b.qkv, normed.data(), n_patch, qkv.data());
-        parallel_for(n_patch, 256, [&](int64_t r0, int64_t r1) {
+        parallel_for(n_patch, 64, [&](int64_t r0, int64_t r1) {
             for (int64_t i = r0; i < r1; ++i) {
                 float* row = qkv.data() +
                              (size_t)i * (size_t)(3 * hidden);
                 for (int j = 0; j < 3 * hidden; ++j) row[j] += b.qkv_b[j];
+                const float* c = rope_cos.data() + (size_t)i * rd;
+                const float* s = rope_sin.data() + (size_t)i * rd;
+                for (int hh = 0; hh < vcfg_.num_heads; ++hh) {
+                    for (int part = 0; part < 2; ++part) {   // q, k
+                        float* v = row +
+                            (size_t)(part * hidden + hh * hd);
+                        for (int d = 0; d < rd; ++d) {
+                            const float x0 = v[d], x1 = v[d + rd];
+                            const float co = c[d], si = s[d];
+                            v[d]      = x0 * co - x1 * si;
+                            v[d + rd] = x1 * co + x0 * si;
+                        }
+                    }
+                }
             }
         });
-        // 全注意力（scale = 1/sqrt(hd)；位置信息在 pos_embed，无 rope）
+        // 注意力（scale = 1/sqrt(hd)）：每个时间槽单独一段（cu_seqlens
+        // 按帧切分，视频多帧不跨帧互相注意）
         const float scale = 1.f / std::sqrt((float)hd);
+        const int frame_patches = ph * pw;
         parallel_for(vcfg_.num_heads, 1, [&](int64_t h0, int64_t h1) {
             for (int64_t hh = h0; hh < h1; ++hh) {
                 float* sc = scores.data() + (size_t)hh * (size_t)n_patch;
                 for (int64_t i = 0; i < n_patch; ++i) {
+                    const int64_t j0 =
+                        (i / frame_patches) * (int64_t)frame_patches;
+                    const int64_t j1 = j0 + frame_patches;
                     const float* q = qkv.data() +
                                      (size_t)i * (size_t)(3 * hidden) +
                                      (size_t)(hh * hd);
-                    for (int64_t j = 0; j < n_patch; ++j) {
+                    for (int64_t j = j0; j < j1; ++j) {
                         const float* k = qkv.data() +
                                          (size_t)j * (size_t)(3 * hidden) +
                                          (size_t)(hidden + hh * hd);
@@ -466,11 +567,12 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
                     }
                     // softmax 走 L0 唯一实现；累加仍用 double（视觉塔
                     // patch 数大，历史上就是 double 求和，保持零漂移）
-                    duma::ref::softmax_row<double>(sc, n_patch, sc);
+                    duma::ref::softmax_row<double>(
+                        sc + j0, (int64_t)frame_patches, sc + j0);
                     float* o = att.data() + (size_t)i * (size_t)hidden +
                                (size_t)(hh * hd);
                     for (int d = 0; d < hd; ++d) o[d] = 0;
-                    for (int64_t j = 0; j < n_patch; ++j) {
+                    for (int64_t j = j0; j < j1; ++j) {
                         const float  w  = sc[(size_t)j];
                         const float* v  = qkv.data() +
                                           (size_t)j * (size_t)(3 * hidden) +
@@ -517,16 +619,19 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
         });
     }
 
-    // ---- merger：norm -> mg*mg 空间拼接 -> linear_fc1(+bias) -> gelu_tanh
+    // ---- merger：norm -> mg*mg 空间拼接 -> linear_fc1(+bias) -> gelu(erf)
     //      -> linear_fc2(+bias) -> (tokens, out_hidden=文本 hidden) -------
     const int mg  = vcfg_.merge;
     const int oph = ph / mg, opw = pw / mg;
     const int n_tok = nt * oph * opw;
     const int oh  = vcfg_.out_hidden;
     out.assign((size_t)n_tok * (size_t)oh, 0.f);
+    // h1 行数取 merger fc1 实际输出维（vcfg_.inter 仅用于 vision block
+    // MLP，不代表 merger 隐藏维：Qwen3.8-27B 为 4608 != 4304）
     std::vector<float> merged((size_t)mg * mg * (size_t)hidden);
     std::vector<float> lnout((size_t)hidden);
-    std::vector<float> h1((size_t)vcfg_.inter);
+    const int mh = (int)m_fc1_.rows;
+    std::vector<float> h1((size_t)mh);
     for (int s = 0; s < nt; ++s) {
         for (int oy = 0; oy < oph; ++oy) {
             for (int ox = 0; ox < opw; ++ox) {
@@ -547,12 +652,12 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
                                     lnout.data(), sizeof(float) * hidden);
                     }
                 }
-                // linear_fc1 (inter, mg*mg*hidden) -> gelu_tanh
+                // linear_fc1 (mh, mg*mg*hidden) -> gelu(erf)
                 wgemv(m_fc1_, merged.data(), h1.data());
-                for (int j = 0; j < vcfg_.inter; ++j)
+                for (int j = 0; j < mh; ++j)
                     h1[(size_t)j] =
-                        duma::ref::gelu_tanh(h1[(size_t)j] + m_fc1_b_[(size_t)j]);
-                // linear_fc2 (out_hidden, inter) -> 文本 hidden
+                        duma::ref::gelu_erf(h1[(size_t)j] + m_fc1_b_[(size_t)j]);
+                // linear_fc2 (out_hidden, mh) -> 文本 hidden
                 wgemv(m_fc2_, h1.data(), dst);
                 for (int j = 0; j < oh; ++j)
                     dst[(size_t)j] += m_fc2_b_[(size_t)j];

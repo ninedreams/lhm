@@ -375,12 +375,18 @@ std::vector<int> Tokenizer::encode(const std::string& text) const {
     std::vector<int> ids;
     if (!loaded_) return ids;
 
-    // special tokens present in vocab (sorted by length desc for greedy match)
+    // added tokens（含 special=false 的 <think>/</think> 等）全部按
+    // 原子匹配：HF 的 tokenizer 对 added_tokens 一律走原子 trie，
+    // 只有 special 标志控制 decode 时是否隐藏（is_special）。若只原子
+    // 匹配 special=true，chat 模板里的 </think> 会被拆成多个 BPE 片段，
+    // 与训练时的 token 序列不一致（Qwen3.8-27B 非思考模板会直接输出
+    // im_end）。按长度降序做贪心匹配。
     std::vector<std::pair<std::string, int>> specials;
-    for (auto& [tok, id] : vocab_) {
-        auto sit = special_.find(id);
-        if (sit != special_.end() && sit->second)
-            specials.emplace_back(tok, id);
+    for (auto& [id, sp] : special_) {
+        (void)sp;
+        if (id < 0 || (size_t)id >= id_to_token_.size()) continue;
+        const std::string& tok = id_to_token_[(size_t)id];
+        if (!tok.empty()) specials.emplace_back(tok, id);
     }
     std::sort(specials.begin(), specials.end(),
               [](auto& a, auto& b) { return a.first.size() > b.first.size(); });

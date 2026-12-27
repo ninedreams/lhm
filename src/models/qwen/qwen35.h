@@ -239,6 +239,11 @@ private:
     std::vector<float> rope_cos_, rope_sin_;
 
     bool think_on_ = false;   // think 开关（Engine 经 set_think_enabled 下发）
+    // 内嵌 chat_template.jinja 是否带 reasoning_effort 指令（Qwen3.8 官方
+    // 模板：thinking 开启时 system 段追加 reasoning effort 说明，默认
+    // xhigh）。旧 lmf（Qwen3.5-4B）无该 asset 或模板不含该变量时保持
+    // 原有 Qwen3.5 提示词不变。
+    bool reasoning_effort_prompt_ = false;
 
     // ---- L0 设备持久状态 ------------------------------------------------
     // KV cache / DeltaNet 递推状态 / 设备端小权重 / rope 表 / pos 变量 /

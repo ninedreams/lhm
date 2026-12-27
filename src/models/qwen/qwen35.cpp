@@ -76,6 +76,20 @@ ModelConfig Qwen35::parse_config(const LmfReader& lmf) const {
     //（显式 head_dim 键由基类默认解析读取）
     if (lmf.get_float("model.partial_rotary_factor", d))
         c.rot_factor = d;
+    // Gated DeltaNet 输出门（gated RMSNorm gate）激活类型：HF 配置
+    // output_gate_type（Qwen3.8-27B 显式写出 "swish"，等价 silu/缺省；
+    // "sigmoid" 为 Qwen4 语义，本类当前只服务 Qwen3.5/3.8 家族）。
+    std::string gate_type;
+    if (lmf.get_string("model.output_gate_type", gate_type)) {
+        if (gate_type == "swish" || gate_type == "silu") {
+            c.lin_gate_sigmoid = false;
+        } else if (gate_type == "sigmoid") {
+            c.lin_gate_sigmoid = true;
+        } else {
+            LHM_WARN("qwen35: 未知 model.output_gate_type='{}'，按 swish/silu "
+                     "处理", gate_type);
+        }
+    }
     // hybrid linear-attention config (Qwen3-Next style keys)
     if (lmf.get_int("model.linear_attention_layer_interval", v))
         c.lin_attn_interval = (int)v;
@@ -434,6 +448,7 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
                 dp.nk = c.lin_num_k_heads; dp.nv = nv; dp.dk = dk;
                 dp.dv = dv; dp.kw = KW;
                 dp.eps = (float)c.rms_eps;
+                dp.z_sigmoid = c.lin_gate_sigmoid;  // output_gate_type
                 dp.conv_w = D.conv_w.data();
                 dp.a_log  = D.a_log.data();
                 dp.dt_bias = D.dt_bias.data();
@@ -586,6 +601,16 @@ bool Qwen35::load_weights(const LmfReader& lmf) {
     LHM_DEBUG("qwen35: register weights {} MB", lmf.mmap_size() >> 20);
     if (kernels::selected() != duma::BackendKind::Cpu)
         kernels::register_weights(lmf.mmap_base(), lmf.mmap_size());
+
+    // 内嵌 chat_template.jinja（converter 写入 asset）：带 reasoning_effort
+    // 变量的模板 = Qwen3.8 官方模板，thinking 开启时需追加 reasoning
+    // effort 系统段；Qwen3.5-4B 模板不含该变量，行为保持不变。
+    {
+        std::string tmpl;
+        reasoning_effort_prompt_ =
+            lmf.read_asset("chat_template.jinja", tmpl) &&
+            tmpl.find("reasoning_effort") != std::string::npos;
+    }
 
     embed_ = find_wmat(lmf, "model.embed_tokens.weight");
     if (embed_.rows == 0) return false;
@@ -1253,8 +1278,22 @@ std::string Qwen35::build_chat_prompt(
     // 思考再输出正文。
     constexpr const char* kThinkOpen  = "<think>";
     constexpr const char* kThinkClose = "</think>";
-    std::string prompt = "<|im_start|>user\n" + user_text
-                       + "<|im_end|>\n<|im_start|>assistant\n";
+    // Qwen3.8 官方模板：thinking 开启时在 system 段追加 reasoning effort
+    // 指令（reasoning_effort 缺省 xhigh，与模板 default('xhigh') 一致）；
+    // 关闭 thinking 时不追加（模板只有 enable_thinking 为真才生成该段）。
+    constexpr const char* kReasoningEffortXhigh =
+        "Reasoning effort is set to xhigh. Please think carefully through "
+        "the task, validate key assumptions, consider plausible "
+        "alternatives, and prioritize correctness, consistency, and "
+        "clarity in the final answer.";
+    std::string prompt;
+    if (think_on_ && reasoning_effort_prompt_) {
+        prompt += "<|im_start|>system\n";
+        prompt += kReasoningEffortXhigh;
+        prompt += "<|im_end|>\n";
+    }
+    prompt += "<|im_start|>user\n" + user_text
+            + "<|im_end|>\n<|im_start|>assistant\n";
     prompt += think_on_ ? (std::string(kThinkOpen) + "\n")
                         : (std::string(kThinkOpen) + "\n\n" + kThinkClose
                            + "\n\n");

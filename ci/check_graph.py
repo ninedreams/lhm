@@ -27,6 +27,10 @@ CASES = [
      "golden": "graph_gemma4_f32.txt", "required": True},
     {"name": "qwen4_f32", "model": "tests/tiny_e2e/tiny_qwen4.lmf",
      "golden": "graph_qwen4_f32.txt", "required": True},
+    # Qwen3.8（Qwen3.5 家族 + output_gate_type=swish / partial RoPE）：
+    # DeltaNetStep z_sigmoid 与 partial RoPE 维度的冻结
+    {"name": "qwen38_f32", "model": "tests/tiny_e2e/tiny_qwen38.lmf",
+     "golden": "graph_qwen38_f32.txt", "required": True},
     {"name": "qwen35_4b_q4km",
      "model": "~/.lhm/models/qwen3.5-4b-q4_k_m.lmf",
      "golden": "graph_qwen35_4b_q4km.txt", "required": False},

@@ -204,13 +204,28 @@ std::string detect_arch(const json& config) {
             // Qwen4MoeFor*（Qwen3.8-Flash-Next，llama.cpp "qwen4exp"）
             arch = "qwen4";
         } else if (a.find("Qwen3.5") != std::string::npos ||
-                   a.find("Qwen3_5") != std::string::npos) {
-            arch = "qwen3.5";
+                   a.find("Qwen3_5") != std::string::npos ||
+                   a.find("Qwen3.8") != std::string::npos ||
+                   a.find("Qwen3_8") != std::string::npos) {
+            // Qwen3.8-27B 的 HF 架构名仍是 Qwen3_5ForConditionalGeneration
+            // （model_type=qwen3_5），靠 text_config.output_gate_type 区分
+            // Qwen3.8 系列（Qwen3.5-4B 无该键）。两者共用 lhm 的 Qwen35
+            // 实现，仅 arch 名不同（registry 对两组名字都注册）。
+            const bool has_gate_type =
+                config.contains("text_config") &&
+                config["text_config"].is_object() &&
+                config["text_config"].contains("output_gate_type");
+            const bool qwen38 =
+                a.find("Qwen3.8") != std::string::npos ||
+                a.find("Qwen3_8") != std::string::npos || has_gate_type;
             // Qwen3.5-4B 本身是多模态模型（config.json 内嵌
             // vision_config，Qwen3_5ForConditionalGeneration）：
             // 带视觉塔的标 VL arch，走 Qwen35VL（视觉塔 + 文本栈）
-            if (config.contains("vision_config"))
-                arch = "qwen35_vl";
+            const bool vl = config.contains("vision_config");
+            if (qwen38)
+                arch = vl ? "qwen38_vl" : "qwen3.8";
+            else
+                arch = vl ? "qwen35_vl" : "qwen3.5";
         } else if (a.find("Gemma4") != std::string::npos) {
             // Gemma4ForConditionalGeneration / Gemma4ForCausalLM
             arch = "gemma4";
@@ -693,6 +708,10 @@ void write_kv_metadata(lhm::LmfWriter& w, const json& config,
              {model_dir + "/preprocessor_config.json"}},
             {"video_preprocessor_config.json",
              {model_dir + "/video_preprocessor_config.json"}},
+            // 官方 chat 模板：Qwen3.8 模板带 reasoning_effort 变量，
+            // Qwen35 据此在 thinking 开启时追加 reasoning effort 系统段
+            {"chat_template.jinja",
+             {model_dir + "/chat_template.jinja"}},
     };
     std::vector<std::string> components = {"text"};
     for (auto& [key, paths] : embed_files) {
