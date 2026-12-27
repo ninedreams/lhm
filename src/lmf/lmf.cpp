@@ -1,9 +1,12 @@
 #include "lmf/lmf.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <vector>
 
 #include "common/log.h"
+#include "common/sysinfo.h"
 #include <cstring>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -492,6 +495,31 @@ const void* LmfReader::mmap_base() const { return impl_->map; }
 const std::string& LmfReader::path() const { return impl_->path; }
 
 uint64_t LmfReader::mmap_size() const { return impl_->map_size; }
+
+uint64_t LmfReader::prefetch_page_cache() const {
+    const uint64_t size = mmap_size();
+    if (size == 0 || impl_->path.empty()) return 0;
+    // 物理内存余量保护：不因页缓存把小内存机器挤进 swap
+    const int64_t phys = sysinfo::total_physical_memory();
+    constexpr uint64_t kMemReserve = 8ull << 30;
+    if (phys > 0 && (uint64_t)phys < size + kMemReserve) return 0;
+    const int fd = ::open(impl_->path.c_str(), O_RDONLY);
+    if (fd < 0) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr size_t kChunk = 4u << 20;
+    std::vector<char> buf(kChunk);
+    uint64_t total = 0;
+    while (true) {
+        const ssize_t n = ::read(fd, buf.data(), kChunk);
+        if (n <= 0) break;
+        total += (uint64_t)n;
+    }
+    ::close(fd);
+    LHM_DEBUG("lmf: prefetch {} MB in {:.1f} ms", total >> 20,
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t0).count());
+    return total;
+}
 
 const void* LmfReader::asset_data(const std::string& key,
                                   uint64_t* bytes) const {
