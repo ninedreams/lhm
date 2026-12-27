@@ -31,6 +31,10 @@ CASES = [
     # DeltaNetStep z_sigmoid 与 partial RoPE 维度的冻结
     {"name": "qwen38_f32", "model": "tests/tiny_e2e/tiny_qwen38.lmf",
      "golden": "graph_qwen38_f32.txt", "required": True},
+    # Muse Glimmer 1.5 文本栈（sliding/full + NoPE full 层 + out_gate +
+    # QK plain norm + logit_scale）
+    {"name": "muse_glimmer_f32", "model": "tests/tiny_e2e/tiny_muse_glimmer.lmf",
+     "golden": "graph_muse_glimmer_f32.txt", "required": True},
     {"name": "qwen35_4b_q4km",
      "model": "~/.lhm/models/qwen3.5-4b-q4_k_m.lmf",
      "golden": "graph_qwen35_4b_q4km.txt", "required": False},

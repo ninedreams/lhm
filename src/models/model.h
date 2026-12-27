@@ -114,6 +114,15 @@ struct ModelConfig {
     double attn_logit_softcapping  = 0.0;
     double final_logit_softcapping = 0.0;
 
+    // ---- Muse Glimmer（HF MuseGlimmerForConditionalGeneration）----------
+    // qk_scale_factor（>0）：QK 无权重 RMSNorm 后乘的缩放（转换器合成为
+    // q_norm 权重；lmf 缺 q/k norm 张量时模型侧按此生成）。
+    double qk_scale_factor   = 0.0;
+    // post-attention / post-FFN norm 的 eps（与 rms_norm_eps 不同，1e-8）
+    double post_norm_eps     = 1e-8;
+    // 输出 logits 先乘 output_multiplier 再做 final_logit_softcapping
+    double output_multiplier = 1.0;
+
     // ---- Qwen4（Qwen3.8-Flash-Next / llama.cpp "qwen4exp"）-------------
     // 超连接（hyper-connections）：hc_mult 个并行残差流取代层 norm 与
     // final norm；每模块低秩 down/up 投影 + 块输出 scatter 权重。

@@ -137,6 +137,11 @@ void attention_decode(const AttnDecodeParams& p, const float* qbuf,
                 const float* gate = qsrc + HD;
                 for (int d = 0; d < HD; ++d)
                     oi[d] = oh[(size_t)d] / duma::ref::sigmoid_denom(gate[d]);
+            } else if (p.out_gate) {
+                // Muse Glimmer：独立 gate 投影的 sigmoid 输出门
+                const float* gate = p.out_gate + (size_t)i * HD;
+                for (int d = 0; d < HD; ++d)
+                    oi[d] = oh[(size_t)d] / duma::ref::sigmoid_denom(gate[d]);
             } else {
                 std::memcpy(oi, oh.data(), sizeof(float) * (size_t)HD);
             }

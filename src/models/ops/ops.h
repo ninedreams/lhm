@@ -291,6 +291,9 @@ struct AttnDecodeParams {
     bool  plain_norm = false;// Q/K norm 用 plain w（Gemma4）
     bool  v_norm   = false;  // V 过无权 RMSNorm（Gemma4）
     bool  write_kv = true;   // false: 只读共享 cache（YOCO）
+    // 非空：逐元素输出门（NH*HD head-major），o *= sigmoid(gate)
+    // （Muse Glimmer gated attention；nullptr = 无）
+    const float* out_gate = nullptr;
 };
 
 void attention_decode(const AttnDecodeParams& p, const float* qbuf,

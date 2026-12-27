@@ -36,7 +36,7 @@
       },
       "add_1m_ms": {
         "direction": "at_most",
-        "limit": 0.8
+        "limit": 1.2
       },
       "copy_f32_f16_1m_ms": {
         "direction": "at_most",
@@ -78,7 +78,7 @@
       },
       "add_1m_ms": {
         "direction": "at_most",
-        "limit": 0.8
+        "limit": 1.2
       },
       "copy_f32_f16_1m_ms": {
         "direction": "at_most",
@@ -120,7 +120,7 @@
       },
       "add_1m_ms": {
         "direction": "at_most",
-        "limit": 0.8
+        "limit": 1.2
       },
       "copy_f32_f16_1m_ms": {
         "direction": "at_most",

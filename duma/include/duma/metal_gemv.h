@@ -154,6 +154,7 @@ bool deltanet_step(const DeltaNetArgs& args);
 // 维度超限等），调用方回退 CPU 路径。
 struct AttnArgs {
     const float* qbuf;      // (NH, HD*(q_gate?2:1))，q_gate 时每头 [q|gate]
+    const float* out_gate = nullptr;  // 非空：独立输出门 (NH, HD)（Muse Glimmer）
     const float* kbuf;      // (NK, HD) 仅 write_kv
     const float* vbuf;      // (NK, HD) 仅 write_kv
     float*       out;       // (NH, HD)

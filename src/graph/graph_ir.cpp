@@ -120,6 +120,7 @@ std::string attr_extra(const GraphNode& nd) {
         // n 已在定长列，无额外字段
     } else if (auto* p = std::get_if<MatAttrs>(&nd.attrs)) {
         if (p->softcap > 0.f) e.f("cap", p->softcap);
+        if (p->logit_scale != 1.f) e.f("ls", p->logit_scale);
         if (p->row_perm) {   // 行间接寻址：条数 + 指纹（错了会静默换行序）
             e.i("perm", p->rows);
             e.h("permh", fnv1a32(p->row_perm, sizeof(int32_t) * (size_t)p->rows));
@@ -131,6 +132,7 @@ std::string attr_extra(const GraphNode& nd) {
         e.i("pn", p->plain_norm ? 1 : 0);
         e.i("vn", p->v_norm ? 1 : 0);
         e.i("wkv", p->write_kv ? 1 : 0);
+        if (p->out_gate) e.i("og", 1);
         e.p("qnw", p->q_norm_w);
         e.p("knw", p->k_norm_w);
         e.p("kc", p->k_cache);
@@ -509,9 +511,13 @@ bool GraphBuilder::check_shapes() {
             // Gemma4 无 gate，Qwen3.5/Qwen4 有。
             const int64_t q = (int64_t)p->NH * p->HD * (p->q_gate ? 2 : 1);
             const int64_t kv = (int64_t)p->NK * p->HD;
+            const int64_t og = (int64_t)p->NH * p->HD;
             ok = p->NH > 0 && p->NK > 0 && p->HD > 0 && nd.inputs.size() >= 3 &&
                  i0 >= q && cap(g, nd.inputs[1]) >= kv &&
-                 cap(g, nd.inputs[2]) >= kv && o0 >= (int64_t)p->NH * p->HD;
+                 cap(g, nd.inputs[2]) >= kv && o0 >= og;
+            if (p->out_gate)
+                ok = ok && nd.inputs.size() >= 4 &&
+                     cap(g, nd.inputs[3]) >= og;
         } else if (auto* p = std::get_if<DeltaAttrs>(&nd.attrs)) {
             const int64_t c = 2 * (int64_t)p->nk * p->dk +
                               (int64_t)p->nv * p->dv;

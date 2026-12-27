@@ -193,6 +193,24 @@ target_compile_definitions(test_qwen38 PRIVATE
 target_link_libraries(test_qwen38 PRIVATE duma ${LHM_CUDA_LINK} lhm_common gtest_main)
 add_test(NAME qwen38 COMMAND test_qwen38)
 
+# Muse Glimmer 1.5 文本栈：tiny_muse_glimmer.lmf 由
+# tests/make_tiny_muse_glimmer.py 生成（sliding/full 混合 + NoPE full 层
+# + gated attention + QK plain norm）
+add_executable(test_muse_glimmer test_muse_glimmer.cpp
+    $<TARGET_OBJECTS:lhm_models>
+    $<TARGET_OBJECTS:lhm_media>
+    $<TARGET_OBJECTS:lhm_graph>
+    $<TARGET_OBJECTS:lhm_lmf>
+    $<TARGET_OBJECTS:lhm_quant>)
+target_include_directories(test_muse_glimmer PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/duma/include)
+target_compile_definitions(test_muse_glimmer PRIVATE
+    LHM_TEST_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/tiny_e2e")
+target_link_libraries(test_muse_glimmer PRIVATE duma ${LHM_CUDA_LINK} lhm_common gtest_main)
+add_test(NAME muse_glimmer COMMAND test_muse_glimmer)
+
 # L0 能力位语义 / L2 设备执行器契约（fail-closed 默认值 + 路径形态位）
 add_executable(test_backend_caps test_backend_caps.cpp
     $<TARGET_OBJECTS:lhm_models>

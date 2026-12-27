@@ -274,9 +274,12 @@ bool Tokenizer::load_from_memory(const std::string& json_text) {
     // 停止 token 家族回退链：不同架构的 EOT / turn 结束符不同。
     //   Qwen： / <|im_end|>（Qwen family defaults 兜底）
     //   Gemma4：<eos> / <turn|>；Gemma3：<eos> / <end_of_turn>
+    //   Muse Glimmer：<|end_of_text|> / <|eot|>（ATEM 回合结束符）
+    if (eot_id_ < 0) eot_id_ = find_id("<|end_of_text|>");
     if (eot_id_ < 0) eot_id_ = find_id("<eos>");
     if (eot_id_ < 0) eot_id_ = 151643;      // Qwen family defaults
     if (im_start_id_ < 0) im_start_id_ = 151644;
+    if (im_end_id_ < 0) im_end_id_ = find_id("<|eot|>");
     if (im_end_id_ < 0) im_end_id_ = find_id("<end_of_turn>");
     if (im_end_id_ < 0) im_end_id_ = find_id("<turn|>");
     if (im_end_id_ < 0) im_end_id_ = 151645;
