@@ -176,6 +176,23 @@ target_compile_definitions(test_qwen4 PRIVATE
 target_link_libraries(test_qwen4 PRIVATE duma ${LHM_CUDA_LINK} lhm_common gtest_main)
 add_test(NAME qwen4 COMMAND test_qwen4)
 
+# Qwen3.8（Qwen3.5 HF 架构家族 + output_gate_type / reasoning_effort
+# 模板）：tiny_qwen38*.lmf 由 tests/make_tiny_qwen38.py 生成
+add_executable(test_qwen38 test_qwen38.cpp
+    $<TARGET_OBJECTS:lhm_models>
+    $<TARGET_OBJECTS:lhm_media>
+    $<TARGET_OBJECTS:lhm_graph>
+    $<TARGET_OBJECTS:lhm_lmf>
+    $<TARGET_OBJECTS:lhm_quant>)
+target_include_directories(test_qwen38 PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/duma/include)
+target_compile_definitions(test_qwen38 PRIVATE
+    LHM_TEST_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/tiny_e2e")
+target_link_libraries(test_qwen38 PRIVATE duma ${LHM_CUDA_LINK} lhm_common gtest_main)
+add_test(NAME qwen38 COMMAND test_qwen38)
+
 # L0 能力位语义 / L2 设备执行器契约（fail-closed 默认值 + 路径形态位）
 add_executable(test_backend_caps test_backend_caps.cpp
     $<TARGET_OBJECTS:lhm_models>

@@ -191,7 +191,79 @@ Gemma4 官方推荐值，也是 **lhm 的默认值**：
 
 ---
 
-## 4. 新增模型的登记要求
+## 4. Qwen3.8（qwen3.8 / qwen38_vl）
+
+### 4.1 模型概况
+
+| 项目 | 值 |
+| --- | --- |
+| 架构名（arch） | `qwen3.8`（纯文本）/ `qwen38_vl`（带视觉塔，Qwen3.8-27B 转换产物）；别名 `qwen3_8` / `qwen38` / `qwen3.8-vl` / `qwen3_8_vl` |
+| 实现文件 | 与 Qwen3.5 共用 `src/models/qwen/qwen35.{h,cpp}`、`qwen35_vl.{h,cpp}`（HF 架构名同为 `Qwen3_5ForConditionalGeneration` / `model_type=qwen3_5`） |
+| 注意力结构 | 混合架构：64 层 dense，每 4 层一个 gated full-attention（24 Q / 4 KV，head_dim 256，partial RoPE 0.25，per-head q/k RMSNorm + `[q\|gate]` sigmoid 输出门），其余为 Gated DeltaNet（16 K / 48 V heads，key/value dim 128，conv kernel 4） |
+| MLP | dense SwiGLU（intermediate 17408，`tie_word_embeddings=false`） |
+| 视觉塔 | 27 层 ViT（hidden 1152 / 16 heads / intermediate 4304 / patch 16 / temporal 2 / spatial_merge 2 / out_hidden 5120） |
+| think 模式 | 支持（`-think` 开启；默认关闭） |
+| tokenizer | Qwen2Tokenizer，内嵌于 lmf（248320 vocab）；`chat_template.jinja` 作为 lmf asset 内嵌 |
+
+与 Qwen3.5-4B 的配置差异：
+
+- `model.output_gate_type`：Qwen3.8-27B 显式写 `"swish"`（等价 Qwen3.5 的
+  silu 缺省）；`"sigmoid"` 为 Qwen4 语义。图 IR 中体现为
+  `DeltaNetStep` 的 `a=zs=0/1`；
+- `model.partial_rotary_factor` 0.25（head_dim 256 只旋转 64 维）；
+- 内嵌 `chat_template.jinja` 含 `reasoning_effort` 变量：thinking 开启时
+  在 user 段前追加 `Reasoning effort is set to xhigh...` 系统段（缺省
+  xhigh，与官方模板 `reasoning_effort|default('xhigh')` 一致）；thinking
+  关闭时不追加。旧 lmf 无该 asset 或模板不含该变量时提示词保持 Qwen3.5
+  原样。
+
+### 4.2 推荐采样参数
+
+官方 model card / `generation_config.json`（temperature 1.0 / top_k 20 /
+top_p 0.95，`eos_token_id=[248046, 248044]`）：
+
+| 模式 | temperature | top_p | top_k | 说明 |
+| --- | --- | --- | --- | --- |
+| 非思考（Instruct，默认） | **0.7** | **0.80** | **20** | lhm-cli / lhm-server 默认值 |
+| 思考模式（`-think`） | 1.0 | 0.95 | 20 | 官方推荐 |
+| greedy（`-temp 0`） | 0 | - | - | 确定性输出 |
+
+### 4.3 转换
+
+`safetensors` 目录直接量化（`detect_arch` 依据
+`text_config.output_gate_type` 区分为 `qwen38_vl`，并把
+`chat_template.jinja` 内嵌为 asset）：
+
+```sh
+./build/bin/lhm-safetensors-quantize \
+    ~/.lhm/models/sources/modelscope/qwen3.8-27b \
+    ~/.lhm/models/qwen3.8-27b-q4_k_m.lmf -q q4_k_m
+```
+
+Qwen3.8-27B q4_k_m 产物：1199 张量 / 16.12 GiB（视觉塔行宽不整除
+Q4_K 超块 256 的张量按既有规则降级为 Q4_0 或保持原 dtype）。
+
+### 4.4 自动化覆盖
+
+- `unittests/test_qwen38.cpp`（7 例：注册别名 / swish 与 sigmoid 配置
+  解析 / 图 IR `zs=0|1` / logits 有限性 / prefill≡逐 token /
+  reasoning_effort 提示词分支）；
+- `tests/make_tiny_qwen38.py` 生成 `tests/tiny_e2e/tiny_qwen38.lmf` 与
+  `tiny_qwen38_sigmoid.lmf`；
+- `ci/golden/graph_qwen38_f32.txt`。
+
+### 4.5 验证状态
+
+- 转换：Qwen3.8-27B 18 分片 safetensors → q4_k_m lmf 成功（1199 张量）；
+  arch 识别为 `qwen38_vl`，`chat_template.jinja` /
+  `preprocessor_config.json` / `video_preprocessor_config.json` asset
+  均已内嵌；
+- 端到端生成：真实权重生成验证待补（本次会话运行环境终端调度故障，
+  未能完成 CLI/服务端推理）。
+
+---
+
+## 5. 新增模型的登记要求
 
 接入新模型时，在本文档追加一节，必须包含：
 

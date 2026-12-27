@@ -46,16 +46,20 @@ std::string parse_arch(const LmfReader& lmf) {
     return {};
 }
 
-// register qwen3.5 on first use
+// register qwen3.5 on first use（Qwen3.8-27B 同属 Qwen3_5 HF 架构家族，
+// 共用 Qwen35 实现；arch 名 "qwen3.8"/"qwen3_8"/"qwen38" 为同义别名）
 namespace {
 struct RegisterQwen35 {
     RegisterQwen35() {
-        ModelRegistry::instance().add("qwen3.5", [] {
+        auto make = [] {
             return std::unique_ptr<Model>(new Qwen35());
-        });
-        ModelRegistry::instance().add("qwen3_5", [] {
-            return std::unique_ptr<Model>(new Qwen35());
-        });
+        };
+        auto& r = ModelRegistry::instance();
+        r.add("qwen3.5", make);
+        r.add("qwen3_5", make);
+        r.add("qwen3.8", make);
+        r.add("qwen3_8", make);
+        r.add("qwen38", make);
     }
 };
 static RegisterQwen35 g_register;
@@ -104,6 +108,11 @@ struct RegisterQwen35VL {
         r.add("qwen35_vl", make);
         r.add("qwen3.5-vl", make);
         r.add("qwen3_5_vl", make);
+        // Qwen3.8-27B 为 Qwen3.5 家族 VL 变体（HF 架构名
+        // Qwen3_5ForConditionalGeneration + output_gate_type）
+        r.add("qwen38_vl", make);
+        r.add("qwen3.8-vl", make);
+        r.add("qwen3_8_vl", make);
     }
 };
 static RegisterQwen35VL g_register_qwen35_vl;

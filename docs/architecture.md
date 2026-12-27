@@ -59,8 +59,9 @@ N 个 kernel + 1 份 `BackendCapability` 描述；后端能力由 `KernelTable::
 
 L3 的只读观测口是 `Model::dump_compute_graph()`：它返回 decode 图的文本
 快照（dump v2：定长列 + `|st=` 图外状态 + `|a=` 全量 attrs 投影），
-`lhm-graph-dump` 与 `ci/check_graph.py` 据此对每个模型族（Qwen3.5 /
-Gemma4 / Qwen4）冻结图结构，工具不再写死单一模型族的成员指针。
+`lhm-graph-dump` 与 `ci/check_graph.py` 据此对每个模型族（Qwen3.5 家族
+含 Qwen3.8 / Gemma4 / Qwen4）冻结图结构，工具不再写死单一模型族的
+成员指针。
 
 ## 数据流
 

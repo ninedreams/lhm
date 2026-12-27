@@ -36,6 +36,11 @@ inline float gelu_tanh(float x) {
     const float inner = c * (x + 0.044715f * x * x * x);
     return 0.5f * x * (1.f + std::tanh(inner));
 }
+// erf 精确版 GELU（HF nn.GELU() 默认近似，与 gelu_tanh 不同）：
+// 0.5x(1+erf(x/sqrt(2)))。视觉塔 merger 使用。
+inline float gelu_erf(float x) {
+    return 0.5f * x * (1.f + std::erf(x * 0.70710678118654752f));
+}
 inline float softplus(float x) {
     return x > 20.f ? x : std::log1p(std::exp(x));
 }
