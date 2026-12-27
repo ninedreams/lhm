@@ -11,6 +11,7 @@
 // 数值与 CPU NEON 快路径一致：f = d*sc/7.5（或 /31.5），val = (q-mid)*f。
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "duma/metal_gemv.h"
 
@@ -77,8 +79,18 @@ struct MetalCtx {
     id<MTLDevice>       device = nil;
     id<MTLCommandQueue> queue  = nil;
     id<MTLLibrary>      lib    = nil;
-    // 已注册共享内存：基址 -> MTLBuffer（保活用；指针即 GPU 地址）
+    // 已注册共享内存：段基址 -> MTLBuffer（保活用；指针即 GPU 地址）
     std::map<const void*, id<MTLBuffer>> regs;
+    // 原始注册基址 -> 该次注册切出的所有段基址（超 maxBufferLength
+    // 时分段包装；unregister_shared 按组回收）
+    std::map<const void*, std::vector<const void*>> reg_groups;
+    // 原始注册基址 -> 页对齐后的总字节数（跨段按需绑定用）
+    std::map<const void*, size_t> reg_ranges;
+    // 跨段按需绑定：页对齐起点 -> 覆盖该请求区间的 MTLBuffer 及其归属
+    // 注册基址。分段边界可能切进某个大张量（如 qwen3.8-27b q6_k_m 的
+    // lm_head 跨段），此时按请求区间另包一个独立的 MTLBuffer。
+    struct ExtraSeg { id<MTLBuffer> buf = nil; size_t len = 0; const void* owner = nullptr; };
+    std::map<const void*, ExtraSeg> reg_extras;
     // pipeline 缓存
     std::map<std::string, id<MTLComputePipelineState>> pipes;
     // 批处理：连续 GPU dispatch 累积到同一 command buffer/encoder，
@@ -1209,6 +1221,53 @@ id<MTLBuffer> seg_of(const void* p, size_t* off) {
     return it->second;
 }
 
+// 查 [p, p+need) 所在的 MTLBuffer：现有分段完整覆盖时直接复用；
+// 跨段时（分段边界切进某个大张量）在原始注册区间内按页对齐起止另包
+// 一个不超过 maxBufferLength 的 MTLBuffer（按页对齐起点缓存），使大
+// 张量的投影仍落在单个连续 buffer 内。调用方须持有 g_mutex。
+// 未注册 / 越界 / 区间超过 maxBufferLength 返回 nil（调用方回退 CPU）。
+id<MTLBuffer> seg_of_range(const void* p, size_t need, size_t* off) {
+    MetalCtx& c = ctx();
+    if (!c.ok || need == 0) return seg_of(p, off);
+    // 快速路径：现有分段已完整覆盖请求区间
+    if (auto it = c.regs.upper_bound(p); it != c.regs.begin()) {
+        --it;
+        const size_t o = (size_t)((uintptr_t)p - (uintptr_t)it->first);
+        const size_t len = (size_t)it->second.length;
+        if (o < len && need <= len - o) {
+            *off = o;
+            return it->second;
+        }
+    }
+    if (c.reg_ranges.empty()) return nil;
+    auto rit = c.reg_ranges.upper_bound(p);
+    if (rit == c.reg_ranges.begin()) return nil;
+    --rit;
+    const size_t ro = (size_t)((uintptr_t)p - (uintptr_t)rit->first);
+    if (ro > rit->second || need > rit->second - ro) return nil;  // 越界
+    const size_t ps = (size_t)getpagesize();
+    const uintptr_t start = (uintptr_t)p & ~(uintptr_t)(ps - 1);
+    const uintptr_t end = ((uintptr_t)p + need + ps - 1) & ~(uintptr_t)(ps - 1);
+    const size_t len = (size_t)(end - start);
+    if (len > (size_t)[c.device maxBufferLength]) return nil;
+    auto eit = c.reg_extras.find((const void*)start);
+    if (eit != c.reg_extras.end() && eit->second.owner == rit->first &&
+        eit->second.len >= len) {
+        *off = (size_t)((uintptr_t)p - start);
+        return eit->second.buf;
+    }
+    id<MTLBuffer> buf = [c.device
+        newBufferWithBytesNoCopy:const_cast<void*>((const void*)start)
+                          length:len
+                         options:MTLResourceStorageModeShared
+                     deallocator:nil];
+    if (!buf) return nil;
+    // 旧条目只替换不释放（与 regs 同约定：可能仍被未完成的命令缓冲引用）。
+    c.reg_extras[(const void*)start] = {buf, len, rit->first};
+    *off = (size_t)((uintptr_t)p - start);
+    return buf;
+}
+
 void flush_locked(MetalCtx& c);
 
 // 已解析的绑定参数：buffer + 段内偏移。
@@ -1261,7 +1320,8 @@ void encode_locked(MetalCtx& c, id<MTLComputePipelineState> p,
 // （setBytes，落在 [[buffer(n)]]）。GPU 侧不使用 CPU 虚拟地址。
 bool run_bound(const char* fn, const void* const* ptrs, size_t nptrs,
                const void* cdata, size_t cbytes,
-               uint32_t grid, uint32_t tg, size_t wbytes = 0) {
+               uint32_t grid, uint32_t tg, size_t wbytes = 0,
+               const size_t* needs = nullptr) {
     MetalCtx& c = ctx();
     if (!c.ok) return false;
     id<MTLComputePipelineState> p = pipe(fn);
@@ -1274,7 +1334,9 @@ bool run_bound(const char* fn, const void* const* ptrs, size_t nptrs,
     static std::map<std::string, int> warned;   // 每个指针只告警一次
     for (size_t i = 0; i < nptrs; ++i) {
         size_t off = 0;
-        id<MTLBuffer> buf = seg_of(ptrs[i], &off);
+        const size_t need = needs ? needs[i] : 0;
+        id<MTLBuffer> buf = need ? seg_of_range(ptrs[i], need, &off)
+                                 : seg_of(ptrs[i], &off);
         if (!buf) {
             char key[64];
             std::snprintf(key, sizeof key, "%s:%p", fn, ptrs[i]);
@@ -1282,7 +1344,7 @@ bool run_bound(const char* fn, const void* const* ptrs, size_t nptrs,
                 std::fprintf(stderr,
                              "duma::metal: %s ptr[%zu]=%p unregistered "
                              "(fallback CPU)\n", fn, i, ptrs[i]);
-            return false;   // 未注册指针：回退 CPU
+            return false;   // 未注册/跨段不可绑定指针：回退 CPU
         }
         bb[i] = {buf, off};
     }
@@ -1359,27 +1421,66 @@ bool register_shared(const void* base, size_t bytes) {
     const size_t ps = (size_t)getpagesize();
     if ((uintptr_t)base % ps != 0) return false;
     std::lock_guard<std::mutex> lk(g_mutex);
-    auto it = c.regs.find(base);
-    if (it != c.regs.end()) return true;   // 幂等
-    const size_t len = ((bytes + ps - 1) / ps) * ps;
-    id<MTLBuffer> buf = [c.device
-        newBufferWithBytesNoCopy:const_cast<void*>(base)
-                          length:len
-                         options:MTLResourceStorageModeShared
-                     deallocator:nil];
-    if (!buf) {
+    if (c.reg_groups.find(base) != c.reg_groups.end()) return true;  // 幂等
+    // 单个 MTLBuffer 长度受 device.maxBufferLength 限制（M4 Max 实测
+    // 约 21.06 GiB），超过上限的大权重 mmap（如 qwen3.8-27b q6_k_m
+    // 约 22.25 GiB）必须按页对齐切成多个相邻段分别包装；seg_of 按段
+    // 基址二分查找，对多段透明。
+    size_t dev_max = (size_t)[c.device maxBufferLength];
+    // 测试/排障用：允许用环境变量把分段上限压小，覆盖跨段路径的用例。
+    if (const char* e = std::getenv("LHM_METAL_CHUNK_BYTES")) {
+        const long long v = std::atoll(e);
+        if (v > 0 && (size_t)v < dev_max) dev_max = (size_t)v;
+    }
+    const size_t max_chunk = (dev_max / ps) * ps;
+    if (max_chunk == 0) {
+        std::fprintf(stderr,
+                     "duma::metal: register_shared %p (%zuB) 失败："
+                     "maxBufferLength=%zu 无效\n",
+                     base, bytes, dev_max);
+        return false;
+    }
+    const size_t total = ((bytes + ps - 1) / ps) * ps;
+    std::vector<const void*> keys;
+    bool ok = true;
+    for (size_t off = 0; off < total; off += max_chunk) {
+        const size_t len = std::min(max_chunk, total - off);
+        const uint8_t* ptr = static_cast<const uint8_t*>(base) + off;
+        id<MTLBuffer> buf = [c.device
+            newBufferWithBytesNoCopy:const_cast<uint8_t*>(ptr)
+                              length:len
+                             options:MTLResourceStorageModeShared
+                         deallocator:nil];
+        if (!buf) { ok = false; break; }
+        c.regs[ptr] = buf;
+        keys.push_back(ptr);
+    }
+    if (!ok) {
+        // 回滚本次已注册的段，避免半注册状态被 seg_of 命中
+        for (const void* k : keys) c.regs.erase(k);
         std::fprintf(stderr, "duma::metal: register_shared %p (%zuB) 失败\n",
                      base, bytes);
         return false;
     }
-    c.regs[base] = buf;
+    c.reg_groups[base] = std::move(keys);
+    c.reg_ranges[base] = total;
     return true;
 }
 
 void unregister_shared(const void* base) {
     MetalCtx& c = ctx();
     std::lock_guard<std::mutex> lk(g_mutex);
-    c.regs.erase(base);
+    for (auto it = c.reg_extras.begin(); it != c.reg_extras.end();) {
+        if (it->second.owner == base)
+            it = c.reg_extras.erase(it);
+        else
+            ++it;
+    }
+    c.reg_ranges.erase(base);
+    auto git = c.reg_groups.find(base);
+    if (git == c.reg_groups.end()) return;
+    for (const void* k : git->second) c.regs.erase(k);
+    c.reg_groups.erase(git);
 }
 
 bool gemv_q4k(const uint8_t* w, const float* x, float* y,
@@ -1437,7 +1538,10 @@ bool gemv_dtype(uint32_t dtype, const uint8_t* w, const float* x, float* y,
     // 小工作组建驻留更多组提升延迟隐藏。
     // TODO
     const uint32_t tg = (dtype == 12) ? 32u : 128u;
-    return run_bound(fn, ptrs, 3, dims, sizeof(dims), rows, tg, wbytes);
+    // 权重区间 wbytes 交给 run_bound：大张量跨分段边界时按区间重新绑定
+    const size_t needs[3] = {wbytes, 0, 0};
+    return run_bound(fn, ptrs, 3, dims, sizeof(dims), rows, tg, wbytes,
+                     needs);
 }
 
 bool gemv2_dtype(uint32_t dtype, const uint8_t* w1, const uint8_t* w2,
@@ -1476,7 +1580,11 @@ bool gemv2_dtype(uint32_t dtype, const uint8_t* w1, const uint8_t* w2,
         case 14: wbytes = (size_t)rows * (cols >> 8) * 404; break;
         case 15: wbytes = (size_t)rows * (cols >> 8) * 516; break;
     }
-    return run_bound(fn, ptrs, 5, dims, sizeof(dims), rows, 128, wbytes);
+    // wbytes 是两个同形状矩阵的总字节数：每个矩阵各占一半区间
+    const size_t half = wbytes / 2;
+    const size_t needs[5] = {half, half, 0, 0, 0};
+    return run_bound(fn, ptrs, 5, dims, sizeof(dims), rows, 128, wbytes,
+                     needs);
 }
 
 // ---------------------------------------------------------------------------
@@ -1503,8 +1611,10 @@ bool rmsnorm(const float* x, const float* w, float* y, uint32_t rows,
     id<MTLBuffer> xb = seg_of(x, &xo);
     id<MTLBuffer> yb = seg_of(y, &yo);
     if (!xb || !yb) return false;
-    id<MTLBuffer> wb = seg_of(w, &wo);
-    if (!wb) {   // norm 权重通常是未注册的宿主 f32 向量：暂存一份
+    // 权重可能位于大权重 mmap 的尾段跨分段边界处：按完整区间查找；
+    // 未注册/不可绑定时暂存一份（通常是宿主 f32 向量）。
+    id<MTLBuffer> wb = seg_of_range(w, (size_t)cols * sizeof(float), &wo);
+    if (!wb) {
         wb = stage_buffer(w, (size_t)cols * sizeof(float));
         wo = 0;
         if (!wb) return false;
@@ -1614,7 +1724,12 @@ bool moe_gate_up_geglu_q4k(const uint8_t* w, const float* x, float* out,
     if (!p) return false;
     std::lock_guard<std::mutex> lk(g_mutex);
     size_t wo = 0, xo = 0, oo = 0;
-    id<MTLBuffer> wb = seg_of(w, &wo);
+    uint32_t max_row = 0;
+    for (uint32_t j = 0; j < nk; ++j) max_row = std::max(max_row, row_offs[j]);
+    // 权重覆盖区间：最高专家起始行 + 2*inter 行（gate/up 各 inter 行）
+    const size_t wbytes = (size_t)(max_row + 2u * inter) *
+                          (size_t)(cols >> 8) * 138u;
+    id<MTLBuffer> wb = seg_of_range(w, wbytes, &wo);
     id<MTLBuffer> xb = seg_of(x, &xo);
     id<MTLBuffer> ob = seg_of(out, &oo);
     if (!wb || !xb || !ob) return false;
@@ -1644,7 +1759,12 @@ bool moe_down_mix_q4_0(const uint8_t* w, const float* xs, float* out,
     if (!p) return false;
     std::lock_guard<std::mutex> lk(g_mutex);
     size_t wo = 0, xo = 0, oo = 0;
-    id<MTLBuffer> wb = seg_of(w, &wo);
+    uint32_t max_row = 0;
+    for (uint32_t j = 0; j < nk; ++j) max_row = std::max(max_row, row_offs[j]);
+    // 权重覆盖区间：最高专家起始行 + hidden 行（每专家 hidden 行）
+    const size_t wbytes = (size_t)(max_row + hidden) *
+                          (size_t)(cols >> 5) * 18u;
+    id<MTLBuffer> wb = seg_of_range(w, wbytes, &wo);
     id<MTLBuffer> xb = seg_of(xs, &xo);
     id<MTLBuffer> ob = seg_of(out, &oo);
     if (!wb || !xb || !ob) return false;
@@ -1694,7 +1814,7 @@ static bool moe_topk_dev(const float* logits, const float* ex_scale,
 static bool moe_gate_up_geglu_q4k_dev(const uint8_t* w, const float* x,
                                       float* out, const float* idx,
                                       uint32_t inter, uint32_t cols,
-                                      uint32_t nk) {
+                                      uint32_t nk, uint32_t n_experts) {
     MetalCtx& c = ctx();
     if (!c.ok) return false;
     if (nk == 0 || nk > 16 || inter == 0 || cols == 0) return false;
@@ -1703,7 +1823,10 @@ static bool moe_gate_up_geglu_q4k_dev(const uint8_t* w, const float* x,
     if (!p) return false;
     std::lock_guard<std::mutex> lk(g_mutex);
     size_t wo = 0, xo = 0, oo = 0, io = 0;
-    id<MTLBuffer> wb = seg_of(w, &wo);
+    // 权重覆盖区间：全部专家 × 每专家 2*inter 行
+    const size_t wbytes = (size_t)n_experts * 2u * inter *
+                          (size_t)(cols >> 8) * 138u;
+    id<MTLBuffer> wb = seg_of_range(w, wbytes, &wo);
     id<MTLBuffer> xb = seg_of(x, &xo);
     id<MTLBuffer> ob = seg_of(out, &oo);
     id<MTLBuffer> ib = seg_of(idx, &io);
@@ -1718,7 +1841,8 @@ static bool moe_gate_up_geglu_q4k_dev(const uint8_t* w, const float* x,
 static bool moe_down_mix_q4_0_dev(const uint8_t* w, const float* xs,
                                   float* out, const float* idx,
                                   const float* wts, uint32_t hidden,
-                                  uint32_t cols, uint32_t nk) {
+                                  uint32_t cols, uint32_t nk,
+                                  uint32_t n_experts) {
     MetalCtx& c = ctx();
     if (!c.ok) return false;
     if (nk == 0 || nk > 16 || hidden == 0 || cols == 0) return false;
@@ -1727,7 +1851,10 @@ static bool moe_down_mix_q4_0_dev(const uint8_t* w, const float* xs,
     if (!p) return false;
     std::lock_guard<std::mutex> lk(g_mutex);
     size_t wo = 0, xo = 0, oo = 0, io = 0, wto = 0;
-    id<MTLBuffer> wb = seg_of(w, &wo);
+    // 权重覆盖区间：全部专家 × 每专家 hidden 行
+    const size_t wbytes = (size_t)n_experts * hidden *
+                          (size_t)(cols >> 5) * 18u;
+    id<MTLBuffer> wb = seg_of_range(w, wbytes, &wo);
     id<MTLBuffer> xb = seg_of(xs, &xo);
     id<MTLBuffer> ob = seg_of(out, &oo);
     id<MTLBuffer> ib = seg_of(idx, &io);
@@ -1761,10 +1888,10 @@ bool moe_router_gate_up_down(const MoeArgs& a) {
     if (!rmsnorm(a.x, a.pre_norm_w, a.xin, 1, a.hidden, a.eps, false))
         return false;
     if (!moe_gate_up_geglu_q4k_dev(a.gate_up_w, a.xin, a.gu, a.topk_idx,
-                                   a.inter, a.hidden, a.top_k))
+                                   a.inter, a.hidden, a.top_k, a.n_experts))
         return false;
     if (!moe_down_mix_q4_0_dev(a.down_w, a.gu, a.out, a.topk_idx, a.topk_w,
-                               a.hidden, a.inter, a.top_k))
+                               a.hidden, a.inter, a.top_k, a.n_experts))
         return false;
     return true;
 }
@@ -1822,30 +1949,35 @@ bool deltanet_step(const DeltaNetArgs& a) {
     if (!hist_b) return false;
     const size_t hist_o = o;
 
-    // 小常量权重：通常未注册，暂存一份（按指针缓存，权重稳定）。
+    // 小常量权重：通常未注册，暂存一份（按指针缓存，权重稳定）；
+    // 已注册时按完整区间查找，兼容大 mmap 尾段跨分段边界。
     size_t cw_o = 0;
-    id<MTLBuffer> cw_b = seg_of(a.conv_w, &cw_o);
+    id<MTLBuffer> cw_b = seg_of_range(
+        a.conv_w, (size_t)C * (size_t)a.kw * sizeof(float), &cw_o);
     if (!cw_b) {
         cw_b = stage_buffer(a.conv_w, (size_t)C * (size_t)a.kw * sizeof(float));
         cw_o = 0;
         if (!cw_b) return false;
     }
     size_t al_o = 0;
-    id<MTLBuffer> al_b = seg_of(a.a_log, &al_o);
+    id<MTLBuffer> al_b =
+        seg_of_range(a.a_log, (size_t)a.nv * sizeof(float), &al_o);
     if (!al_b) {
         al_b = stage_buffer(a.a_log, (size_t)a.nv * sizeof(float));
         al_o = 0;
         if (!al_b) return false;
     }
     size_t db_o = 0;
-    id<MTLBuffer> db_b = seg_of(a.dt_bias, &db_o);
+    id<MTLBuffer> db_b =
+        seg_of_range(a.dt_bias, (size_t)a.nv * sizeof(float), &db_o);
     if (!db_b) {
         db_b = stage_buffer(a.dt_bias, (size_t)a.nv * sizeof(float));
         db_o = 0;
         if (!db_b) return false;
     }
     size_t gn_o = 0;
-    id<MTLBuffer> gn_b = seg_of(a.gnorm, &gn_o);
+    id<MTLBuffer> gn_b =
+        seg_of_range(a.gnorm, (size_t)a.dv * sizeof(float), &gn_o);
     if (!gn_b) {
         gn_b = stage_buffer(a.gnorm, (size_t)a.dv * sizeof(float));
         gn_o = 0;
@@ -1964,9 +2096,11 @@ bool attention_decode(const AttnArgs& a) {
     if (!vcb) return false;
     const size_t vco = o;
 
-    // 常量权重：未注册则暂存一份（按指针缓存）。
+    // 常量权重：未注册则暂存一份（按指针缓存）；已注册时按完整区间
+    // 查找，兼容大 mmap 尾段跨分段边界。
     size_t qn_o = 0;
-    id<MTLBuffer> qnb = seg_of(a.q_norm_w, &qn_o);
+    id<MTLBuffer> qnb =
+        seg_of_range(a.q_norm_w, (size_t)a.HD * sizeof(float), &qn_o);
     if (!qnb) {
         qnb = stage_buffer(a.q_norm_w, (size_t)a.HD * sizeof(float));
         qn_o = 0;
@@ -1975,7 +2109,7 @@ bool attention_decode(const AttnArgs& a) {
     id<MTLBuffer> knb = nil;
     size_t kn_o = 0;
     if (a.write_kv) {
-        knb = seg_of(a.k_norm_w, &kn_o);
+        knb = seg_of_range(a.k_norm_w, (size_t)a.HD * sizeof(float), &kn_o);
         if (!knb) {
             knb = stage_buffer(a.k_norm_w, (size_t)a.HD * sizeof(float));
             kn_o = 0;

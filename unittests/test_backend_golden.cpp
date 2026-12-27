@@ -309,6 +309,46 @@ TEST(BackendGolden, MetalGemvKernelMatchesCpu) {
     std::free(base);
 }
 
+// 分段注册的跨段权重：分段上限小于注册区间时，跨段大张量（如 lm_head）
+// 必须按请求区间单独绑定，gemv 结果与 CPU 参考一致（否则越界读 → 损坏）。
+TEST(BackendGolden, MetalSegmentedBufferCrossingGemvMatchesCpu) {
+    if (!metal::gemv_supported()) GTEST_SKIP() << "metal backend 不可用";
+    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    const uint32_t rows = 4, cols = 256;
+    // 把分段上限压到 2 页，制造分段边界
+    const std::string chunk = std::to_string(2 * ps);
+    setenv("LHM_METAL_CHUNK_BYTES", chunk.c_str(), 1);
+    const size_t total = 8 * ps;
+    void* base = nullptr;
+    ASSERT_EQ(0, posix_memalign(&base, ps, total));
+    ASSERT_TRUE(metal::register_shared(base, total)) << "共享内存注册失败";
+    unsetenv("LHM_METAL_CHUNK_BYTES");
+
+    // 权重起点落在第 2 页尾部、跨过 2 页边界（Q4_K 每行 138B）
+    uint8_t* w = (uint8_t*)base + 2 * ps - 200;
+    const size_t wbytes = (size_t)rows * (cols >> 8) * 138;
+    ASSERT_GT(wbytes, (size_t)200);
+    float* x = (float*)((uint8_t*)base + 4 * ps);
+    float* y = (float*)((uint8_t*)base + 5 * ps);
+    for (size_t i = 0; i < cols; ++i) x[i] = rnd();
+    std::vector<float> src((size_t)rows * cols);
+    for (auto& v : src) v = rnd();
+    quant::quantize_f32(Type::Q4_K, src.data(), (int)((size_t)rows * cols), w);
+    std::vector<float> deq((size_t)rows * cols);
+    quant::dequant_f32(Type::Q4_K, w, (int)((size_t)rows * cols), deq.data());
+
+    ASSERT_TRUE(metal::gemv_dtype((uint32_t)Type::Q4_K, w, x, y, rows, cols))
+        << "跨段权重 gemv 未执行";
+    for (uint32_t r = 0; r < rows; ++r) {
+        float ref = 0.f;
+        for (uint32_t i = 0; i < cols; ++i) ref += deq[r * cols + i] * x[i];
+        const float tol = 2e-2f * std::max(1.f, std::fabs(ref));
+        EXPECT_NEAR(ref, y[r], tol) << "segment-crossing row " << r;
+    }
+    metal::unregister_shared(base);
+    std::free(base);
+}
+
 // 直接给 CUDA gemv/gemv2/gemm kernel 一个 CPU golden（覆盖 f16 + 全部
 // 量化 dtype）：CUDA 设备端量化投影必须与 CPU 参考逐行数值一致。
 TEST(BackendGolden, CudaGemvKernelMatchesCpu) {
