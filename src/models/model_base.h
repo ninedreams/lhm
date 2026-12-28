@@ -29,93 +29,24 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
+#include "duma/memory_plane.h"
 #include "graph/graph_ir.h"
 #include "kernels/kernel_host.h"
 #include "models/model.h"
 #include "models/thread_pool.h"
 #include "quant/quant.h"
 #include "duma/kernel_table.h"
-#include "duma/metal_gemv.h"
 #include "duma/state_manager.h"
 
 namespace lhm {
 
 namespace kernels { class DeviceGraphExecutor; class HostGraphExecutor; }
 
-// 页对齐 f32 缓冲：Apple Silicon 统一内存下，Metal gemv 的输入/输出
-// 必须位于 GPU 可访问的共享内存（页对齐基址 + 注册）。assign 时注册；
-// CPU 模式（注册失败）退化为普通堆缓冲，语义不变。
-class FBuf {
-public:
-    FBuf() = default;
-    ~FBuf() { destroy(); }
-    FBuf(const FBuf&)            = delete;
-    FBuf& operator=(const FBuf&) = delete;
-    // 可移动：便于作为 std::vector<Layer> 成员（非拷贝，仅转移所有权）。
-    FBuf(FBuf&& o) noexcept : p_(o.p_), n_(o.n_), cap_(o.cap_) {
-        o.p_ = nullptr;
-        o.n_ = 0;
-        o.cap_ = 0;
-    }
-    FBuf& operator=(FBuf&& o) noexcept {
-        if (this != &o) {
-            destroy();
-            p_   = o.p_;
-            n_   = o.n_;
-            cap_ = o.cap_;
-            o.p_ = nullptr;
-            o.n_ = 0;
-            o.cap_ = 0;
-        }
-        return *this;
-    }
-
-    // 分配/复用 n 个 f32 并填充 v（容量足够时仅重填，不重新分配）。
-    void assign(size_t n, float v = 0.f) {
-        if (n > cap_) {
-            destroy();
-            // 注意：Apple Silicon 页大小为 16KB，Metal register_shared 按
-            // getpagesize() 做对齐检查，必须按真实页大小对齐分配。
-            const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-            const size_t bytes = ((n * sizeof(float) + ps - 1) / ps) * ps;
-            void* p = nullptr;
-            if (posix_memalign(&p, ps, bytes) != 0 || !p)
-                std::abort();
-            p_   = (float*)p;
-            cap_ = bytes / sizeof(float);
-            duma::metal::register_shared(p_, bytes);
-        }
-        n_ = n;
-        float* q = p_;
-        for (size_t i = 0; i < n; ++i) q[i] = v;
-    }
-
-    size_t  size() const { return n_; }
-    float&  operator[](size_t i)       { return p_[i]; }
-    float   operator[](size_t i) const { return p_[i]; }
-    float*  data()       { return p_; }
-    const float* data() const { return p_; }
-    // 迭代器：兼容 std::fill(buf.begin(), buf.end(), v) 等既有用法。
-    float*       begin()       { return p_; }
-    float*       end()         { return p_ ? p_ + n_ : p_; }
-    const float* begin() const { return p_; }
-    const float* end()   const { return p_ ? p_ + n_ : p_; }
-
-private:
-    void destroy() {
-        if (p_) duma::metal::unregister_shared(p_);
-        std::free(p_);
-        p_ = nullptr;
-        n_ = cap_ = 0;
-    }
-
-    float* p_   = nullptr;
-    size_t n_   = 0;
-    size_t cap_ = 0;
-};
+// 页对齐共享 f32 缓冲由 L0 duma::SharedBuffer 承担（含 Metal 共享内存
+// 注册细节）；模型层只依赖通用内存抽象，不出现裸设备 API。
+using FBuf = duma::SharedBuffer;
 
 // 点积 a[0:n) · b[0:n)：
 //   - arm64：NEON 双累加器 8-lane FMA；
@@ -227,6 +158,7 @@ protected:
     bool capture_and_discard(kernels::DeviceGraphExecutor& exec,
                              ComputeGraph& graph,
                              duma::StateManager& state,
+                             const std::vector<duma::StateZeroSpan>& trial_spans,
                              const char* tag);
 
     // forward 主循环骨架：前缀逐 token 无 logits，末 token 出 logits；

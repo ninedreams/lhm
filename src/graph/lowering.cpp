@@ -34,28 +34,10 @@ std::vector<duma::OpCode> lower(OpType op) {
             return {OpCode::GELU, OpCode::MUL};
         case OpType::Scale:
             return {OpCode::SCALE};
-        case OpType::PlePrepare:
-            // 投影 → 逐层 RMSNorm → 与 per-layer embedding 融合
-            return {OpCode::GEMV, OpCode::RMSNORM, OpCode::ADD, OpCode::MUL};
-        case OpType::HcMix:
-            // grouped RMSNorm → 低秩下投影 → silu → 上投影 → 门控均值
-            return {OpCode::RMSNORM, OpCode::GEMV, OpCode::SILU,
-                    OpCode::GEMV, OpCode::MUL, OpCode::ADD};
-        case OpType::HcCombine:
-            return {OpCode::MUL, OpCode::ADD};
-        case OpType::MoeFfn:
-            // router softmax → top-k 专家 GEMM → silu 门控 → 加权求和
-            return {OpCode::GEMV, OpCode::SOFTMAX, OpCode::GEMV, OpCode::SILU,
-                    OpCode::MUL, OpCode::GEMV, OpCode::ADD, OpCode::MUL};
-        case OpType::PleStep:
-            // 嵌入投影/门控 → 膨胀卷积 → RMSNorm → 残差
-            return {OpCode::GEMV, OpCode::SILU, OpCode::ADD, OpCode::MUL,
-                    OpCode::RMSNORM, OpCode::COPY};
-        case OpType::QsaAttn:
-            // indexer 选块 → KV 写入 → 打分 → softmax → 加权求和 → gate
-            return {OpCode::RMSNORM, OpCode::ROPE, OpCode::KV_CACHE_APPEND,
-                    OpCode::GEMV, OpCode::SOFTMAX, OpCode::MUL,
-                    OpCode::GEMV, OpCode::MUL};
+        // 单架构 fused 算子不在此表：由 L3 注册的 ExtensionOp::lower 给出
+        // 各自的 L0 投影，finalize 对 Extension 节点校验该字段非空。
+        case OpType::Extension:
+            return {};
     }
     return {};   // 未知 op：finalize 显式失败
 }

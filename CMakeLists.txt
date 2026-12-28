@@ -157,6 +157,7 @@ add_library(lhm_models OBJECT
     src/models/model_base.cpp
     src/models/model_registry.cpp
     src/models/ops/ops.cpp
+    src/models/ops/ext_ops.cpp
     src/models/gemma/gemma4.cpp
     src/models/muse-glimmer/muse_glimmer15.cpp
     src/models/qwen/qwen35.cpp
@@ -165,6 +166,7 @@ add_library(lhm_models OBJECT
 
     # 注册式 kernel 实现。放在 lhm_models OBJECT 库中，
     # 保证所有链接 lhm_models 的最终目标都带上静态注册器符号。
+    src/kernels/fused_backend.cpp
     src/kernels/graph_exec.cpp
     src/kernels/graph_exec_cuda.cpp
     src/kernels/kernels_host.cpp

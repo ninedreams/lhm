@@ -37,6 +37,7 @@
 #include "kernels/graph_exec.h"
 #include "kernels/kernel_host.h"
 #include "models/model_base.h"
+#include "models/ops/ext_ops.h"
 #include "models/thread_pool.h"
 
 namespace lhm {
@@ -215,6 +216,7 @@ private:
 
     // RoPE 缓存（主注意力 + indexer 各一套）
     RopeCache rope_, idx_rope_;
+    ext::RopePair idx_rope_pair_{};  // 图内 QSA 节点每 token 读取的 indexer RoPE 表
 
     // 递推状态快照（save/restore；KV cache 按位置覆写无需快照）
     struct Snapshot {

@@ -488,7 +488,7 @@ TEST(KernelTable, CoversAllOpsAndBackends) {
         OpType::RMSNorm, OpType::ResidualAdd, OpType::Gemv, OpType::Gemv2,
         OpType::Gemm, OpType::AttentionDecode, OpType::DeltaNetStep,
         OpType::SwiGLU, OpType::LMHead, OpType::GeGLU, OpType::Scale,
-        OpType::PlePrepare,
+        OpType::Extension,
     };
     int registered = 0;
     for (int i = 0; i < (int)lhm::kOpTypeCount; ++i) {
@@ -512,9 +512,8 @@ TEST(KernelTable, CoversAllOpsAndBackends) {
         ASSERT_NE(e->fn, nullptr);
         ++cuda_registered;
     }
-    EXPECT_EQ(cuda_registered, 12) << "设备端已下沉的 12 个算子"
-                                   << "（Qwen3.5 9 个 + Gemma4 GeGLU/Scale/"
-                                      "PlePrepare）";
+    EXPECT_EQ(cuda_registered, 12) << "设备端已下沉的 11 个通用算子 + "
+                                      "Extension trampoline";
     EXPECT_EQ(t.get(63, duma::BackendKind::Cpu), nullptr)
         << "未注册 op 不得静默兜底";
 }

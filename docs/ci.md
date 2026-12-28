@@ -147,7 +147,7 @@ model cases=24  params cases=8  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 
 `lhm-graph-dump` 输出字段固定、不含指针地址（设备指针仅以 `devmask` 表示是否绑定），因此同一模型在 cpu/metal/cuda 下应得到同一份 dump。
 
-dump 格式为 **v2**：每行在原有的定长列后追加两个投影列——`|st=` 图外状态声明（`id:kind:elems:shared_of`，Gemma4 YOCO 的 KV 跨层共享即靠 `shared_of` 体现），`|a=attrs 明细`（13 类 attrs 全部投影：维度、开关位、`softcap`、`row_perm` 条数与指纹、以及每个指针是否在场）。v1 只投影 5 类 attrs，Gemma4/Qwen4 新增的 8 类在 golden 里被压成 0，属于结构性盲区，故升级为 v2 并重冻全部 golden。
+dump 格式为 **v2**：每行在原有的定长列后追加两个投影列——`|st=` 图外状态声明（`id:kind:elems:shared_of`，Gemma4 YOCO 的 KV 跨层共享即靠 `shared_of` 体现），`|a=attrs 明细`（8 类 attrs 全部投影：维度、开关位、`softcap`、`row_perm` 条数与指纹、以及每个指针是否在场；`ExtensionAttrs` 由 L3 描述符的 `dump_attrs` 投影，输出与原先 typed attrs 逐字一致）。
 
 golden 共 5 份：`check_graph.py` 冻结 4 份（tiny 29 行 / gemma4 122 行 / qwen4 28 行 / qwen35-4b 412 行），第 5 份量化 tiny（`graph_tiny_quant_q4km.txt`，29 行）由 `ctest` 的 `backend_golden` 比对——量化 fixture 在测试进程内确定性生成到 `build/unittests/`，不入库，所以它不能进 `check_graph.py` 的 case 列表（没有稳定的 .lmf 路径）。`backend_golden` 同时校验 CPU→Metal 数值一致性。维护入口：`python3 ci/check_graph.py --update-golden` 刷前 4 份，`LHM_UPDATE_GOLDEN=1 ./build/bin/test_backend_golden` 刷量化那份。
 
@@ -155,7 +155,7 @@ golden 共 5 份：`check_graph.py` 冻结 4 份（tiny 29 行 / gemma4 122 行 
 
 **判定语义**：`check_layers.py` 新增违规即 FAIL；违规数下降时提示收紧基线（不判失败），这样重构每完成一步都能把 ratchet 拧低一格，且任何回退都会被立刻发现。`--json` 输出供 `ci.py` 展开成逐项报告。
 
-`model_no_op_switch` 与 `modelbase_no_backend_bools` 两条基线均已收紧，后续若再出现 `case OpType::` 或 `metal_gemv_/cuda_gemv_` 会立即 FAIL。`ctest` 的 `backend_golden` 另有两例 `KernelTable` 判据：表单元覆盖（17 个 OpType × {Cpu, Metal} = 34 格，CUDA 已下沉的 9 个算子单独断言）与能力位、以及 `kernels::Plan` 按节点顺序冻结 / 缺 kernel 显式失败。
+`model_no_op_switch` 与 `modelbase_no_backend_bools` 两条基线均已收紧，后续若再出现 `case OpType::` 或 `metal_gemv_/cuda_gemv_` 会立即 FAIL。`ctest` 的 `backend_golden` 另有两例 `KernelTable` 判据：表单元覆盖（12 个 OpType × {Cpu, Metal} = 24 格，CUDA 侧 12 个算子单独断言）与能力位、以及 `kernels::Plan` 按节点顺序冻结 / 缺 kernel 显式失败。
 
 另有 3 条 ratchet 归零：`graph_header_no_duma`、
 `graph_api_no_backend_name`、`runtime_no_device_api`（runtime
@@ -170,11 +170,17 @@ dump、liveness 压缩、中性 capture/launch API、clear 后重建）。
 qwen35-4b 412 行）逐行一致，生产用 `finalize(false)`，liveness 压缩
 只由单测显式开启。
 
-`model_no_raw_device_state` 也已收紧——至此 10 条规则、4 条 ratchet
-**全部为 0**；`src/models/{qwen,gemma,ops}/` 再出现
+`model_no_raw_device_state` 也已收紧——至此 11 条规则、4 条 ratchet
+**全部为 0**；`src/models/**`（含 ModelBase）再出现
 `alloc_dev / h2d / d2h / gemv_dev / begin_capture / end_capture` 立即 FAIL
 （只认 L0 的设备 API 名；`device_resident / graph_capture` 是
 `BackendCapability` 字段，模型层读能力位是允许的，不计违规）。
+另有 `hard` 规则 `model_no_backend_include`：`src/models/**` 不得
+`#include` `duma/cuda_* / duma/metal_*`——模型层要设备加速只能走
+`kernels/fused_backend.h` 的中性接口（`gemv_dispatch` /
+`ple_prepare_device` / `bind_moe_accel`），Metal MoE 融合与 CUDA PLE
+预计算的实现都留在 `src/kernels/fused_backend.cpp`。这条规则是
+按照“Extension 把 fused 算子下放到 L3”之后的边界新加的，0 容忍。
 另有 `hard` 规则 `model_no_executor`：`Executor` 实现只能落在
 `src/kernels/`（CUDA 执行器已从 `qwen35.cpp` 迁到
 `graph_exec_cuda.cpp`），模型层再定义执行器立即 FAIL。
@@ -183,7 +189,8 @@ qwen35-4b 412 行）逐行一致，生产用 `finalize(false)`，liveness 压缩
 sigmoid / GELU 常数 / RoPE 频率等数学原语（须委托 `duma::ref`），
 必须委托 `duma::ref`，防止唯一化之后再次分叉。
 新增 ctest 目标 `lowering`（`unittests/test_lowering.cpp`，8 例）：
-`lower()` 覆盖全部 17 个 OpType、融合节点展开成 L0 OpCode、未知 op 被
+`lower()` 覆盖全部 12 个 OpType（`Extension` 的 L0 投影由 L3 描述符的
+`lower` 提供，`finalize` 校验其非空）、融合节点展开成 L0 OpCode、未知 op 被
 `finalize` 拒；以及 `duma::cpu`(OpCode) ↔ `lhm::ops`(fused) ↔
 `duma::ref` 的跨实现数值一致性（silu / rmsnorm / softmax / add / mul /
 rope，误差 <1e-4）。`test_duma_cpu` 的 15 例继续作为 OpCode kernel 的

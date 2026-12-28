@@ -155,72 +155,10 @@ std::string attr_extra(const GraphNode& nd) {
     } else if (auto* p = std::get_if<ScaleAttrs>(&nd.attrs)) {
         e.i("sn", p->n);
         e.f("ss", p->s);
-    } else if (auto* p = std::get_if<PlePrepAttrs>(&nd.attrs)) {
-        e.i("hid", p->hidden);
-        e.i("pd", p->ple_dim);
-        e.i("nl", p->n_layers);
-        e.f("pe", p->pe_scale);
-        e.f("ish", p->inv_sqrt_h);
-        e.p("pnw", p->norm_w);
-        e.w("pproj", p->proj);
-    } else if (auto* p = std::get_if<HcAttrs>(&nd.attrs)) {
-        e.i("hid", p->hidden);
-        e.i("hc", p->hc);
-        e.i("lr", p->low_rank);
-        e.p("hnw", p->norm_w);
-        e.w("down", p->down);
-        e.w("up", p->up);
-        e.w("inj", p->inject);
-    } else if (auto* p = std::get_if<MoeAttrs>(&nd.attrs)) {
-        e.i("hid", p->hidden);
-        e.i("inter", p->inter);
-        e.i("E", p->n_experts);
-        e.i("topk", p->top_k);
-        e.w("rtr", p->router);
-        e.w("gu", p->gate_up);
-        e.w("g", p->gate);
-        e.w("u", p->up);
-        e.w("d", p->down);
-        e.w("sgu", p->sh_gate_up);
-        e.w("sg", p->sh_gate);
-        e.w("su", p->sh_up);
-        e.w("sd", p->sh_down);
-        e.p("sgv", p->sh_gate_v);
-    } else if (auto* p = std::get_if<PleStepAttrs>(&nd.attrs)) {
-        e.i("hid", p->hidden);
-        e.i("hc", p->hc);
-        e.i("kw", p->kw);
-        e.i("dil", p->dil);
-        e.i("hd", p->head_dim);
-        e.i("nh", p->n_heads);
-        e.w("key", p->key);
-        e.w("val", p->value);
-        e.p("psnk", p->norm_key);
-        e.p("psnq", p->norm_query);
-        e.p("psnc", p->norm_conv);
-        e.p("pscw", p->conv_w);
-        e.i("hl", p->hist_len);
-        e.p("psch", p->conv_hist);
-    } else if (auto* p = std::get_if<QsaAttrs>(&nd.attrs)) {
-        e.i("qNH", p->NH);
-        e.i("qNK", p->NK);
-        e.i("qHD", p->HD);
-        e.i("qhalf", p->half);
-        e.f("qscale", p->scale);
-        e.i("nih", p->nih);
-        e.i("idm", p->idm);
-        e.i("topk", p->top_k);
-        e.i("ratio", p->ratio);
-        e.w("iqk", p->index_qk_proj);
-        e.p("iqn", p->index_q_norm);
-        e.p("ikn", p->index_k_norm);
-        e.p("ikc", p->idx_k_cache);
-        e.p("irc", p->idx_rope_cos);
-        e.p("irs", p->idx_rope_sin);
-        e.p("qkc", p->k_cache);
-        e.p("qvc", p->v_cache);
-        e.p("qrc", p->rope_cos);
-        e.p("qrs", p->rope_sin);
+    } else if (auto* p = std::get_if<ExtensionAttrs>(&nd.attrs)) {
+        // 扩展算子的 attrs 摘要由 L3 自己的 dump_attrs 回调生成。
+        if (p->op && p->op->dump_attrs)
+            return p->op->dump_attrs(p->params);
     }
     return e.s;
 }
@@ -350,7 +288,7 @@ std::string ComputeGraph::dump() const {
                  "|n=%d|rows=%u|cols=%u|eps=%.9g|scale=%.9g"
                  "|NH=%d|NK=%d|HD=%d|half=%d|fa=%d"
                  "|nk=%d|nv=%d|dk=%d|dv=%d|kw=%d|dn=%d|devmask=%x",
-                 i, op_name(nd.op), join(nd.inputs).c_str(),
+                 i, node_op_name(nd), join(nd.inputs).c_str(),
                  join(nd.outputs).c_str(), f.w.c_str(), f.w2.c_str(),
                  f.n, f.rows, f.cols, (double)f.eps, (double)f.scale,
                  f.NH, f.NK, f.HD, f.half, f.fa, f.nk, f.nv, f.dk, f.dv,
@@ -370,19 +308,24 @@ std::string ComputeGraph::dump() const {
 // GraphBuilder
 // ---------------------------------------------------------------------------
 // 允许原地写（out 槽 == 某个 input 槽）的算子：语义上就是"就地改写"。
-static bool is_inplace_op(OpType op) {
+static bool is_inplace_op(OpType op, const ExtensionOp* ext) {
+    if (ext) return ext->inplace;
     switch (op) {
         case OpType::RMSNorm:      // ref 实现先累计 ss 再写，in-place 安全
         case OpType::ResidualAdd:
         case OpType::SwiGLU:
         case OpType::GeGLU:
         case OpType::Scale:
-        case OpType::HcCombine:
-        case OpType::PleStep:
             return true;
         default:
             return false;
     }
+}
+
+static const ExtensionOp* extension_of(const GraphNode& nd) {
+    if (nd.op != OpType::Extension) return nullptr;
+    const auto* p = std::get_if<ExtensionAttrs>(&nd.attrs);
+    return p ? p->op : nullptr;
 }
 
 bool GraphBuilder::fail(const std::string& msg) {
@@ -405,15 +348,30 @@ bool GraphBuilder::check_structure() {
     for (size_t i = 0; i < nodes.size(); ++i) {
         const GraphNode& nd = nodes[i];
         const std::string at = "node " + std::to_string(i) +
-                               "(" + op_name(nd.op) + ")";
+                               "(" + node_op_name(nd) + ")";
         // 图词汇表必须在 L0 OpCode 上有投影（可选 lowering 的完备性）。
         // 放在 attrs 匹配之前：未知 op 先报词汇表错误，根因更明确。
-        if (lower(nd.op).empty())
+        // 扩展算子由 L3 描述符自带 lower。
+        if (nd.op != OpType::Extension && lower(nd.op).empty())
             return fail(at + ": L0 OpCode 词汇表无 lowering");
         // op ↔ typed attrs 必须匹配
         if ((int)nd.attrs.index() != expected_attrs(nd.op))
             return fail(at + ": attrs 与 op 类型不符 (index=" +
                         std::to_string(nd.attrs.index()) + ")");
+        const ExtensionOp* ext = extension_of(nd);
+        if (nd.op == OpType::Extension) {
+            if (!ext || !ext->name || !ext->kernel || ext->lower.empty())
+                return fail(at + ": 扩展算子未注册或 L0 OpCode 投影为空");
+            // 参数是 L3 私有结构的不透明句柄：必须是深拷贝进图节点的那份。
+            // 缺 clone_params 时节点只存了调用方指针（常见于栈上临时值），
+            // 图活过构造作用域即悬空；params 为空则 check_shapes 直接解引用。
+            const auto* ep = std::get_if<ExtensionAttrs>(&nd.attrs);
+            if (!ext->clone_params)
+                return fail(at + ": 扩展算子未提供 clone_params（参数生命周期"
+                                 "无法由图节点担保）");
+            if (!ep || !ep->params)
+                return fail(at + ": 扩展算子参数为空");
+        }
         // slot 越界
         for (int s : nd.inputs)
             if (s < 0 || s >= ns)
@@ -438,7 +396,7 @@ bool GraphBuilder::check_structure() {
         // in-place 别名：只允许明确声明为原地语义的算子
         for (int o : nd.outputs) {
             if (!contains(nd.inputs, o)) continue;
-            if (!is_inplace_op(nd.op))
+            if (!is_inplace_op(nd.op, ext))
                 return fail(at + ": 非法 in-place 别名槽 " +
                             std::to_string(o));
         }
@@ -460,7 +418,7 @@ bool GraphBuilder::check_shapes() {
     for (size_t i = 0; i < nodes.size(); ++i) {
         const GraphNode& nd = nodes[i];
         const std::string at = "node " + std::to_string(i) +
-                               "(" + op_name(nd.op) + ")";
+                               "(" + node_op_name(nd) + ")";
         const int64_t i0 = nd.inputs.empty() ? -1 : cap(g, nd.inputs[0]);
         const int64_t o0 = nd.outputs.empty() ? -1 : cap(g, nd.outputs[0]);
         bool ok = true;
@@ -534,55 +492,19 @@ bool GraphBuilder::check_shapes() {
                  o0 >= p->n;
         } else if (auto* p = std::get_if<ScaleAttrs>(&nd.attrs)) {
             ok = p->n > 0 && nd.inputs[0] == nd.outputs[0] && i0 >= p->n;
-        } else if (auto* p = std::get_if<PlePrepAttrs>(&nd.attrs)) {
-            const int64_t total = (int64_t)p->n_layers * p->ple_dim;
-            ok = p->hidden > 0 && p->ple_dim > 0 && p->n_layers > 0 &&
-                 nd.inputs.size() >= 2 && i0 >= p->hidden &&
-                 cap(g, nd.inputs[1]) >= total && o0 >= total &&
-                 p->norm_w != nullptr && p->proj != nullptr &&
-                 p->proj->rows == total && p->proj->cols == p->hidden;
-        } else if (auto* p = std::get_if<HcAttrs>(&nd.attrs)) {
-            const int64_t hh = (int64_t)p->hidden * p->hc;
-            ok = p->hidden > 0 && p->hc > 0 && p->low_rank > 0 &&
-                 i0 >= hh;
-            if (nd.op == OpType::HcMix) {
-                ok = ok && nd.outputs.size() >= 2 && o0 >= p->hidden &&
-                     cap(g, nd.outputs[1]) >= p->hc &&
-                     p->down != nullptr && p->up != nullptr &&
-                     p->down->rows == p->low_rank &&
-                     p->down->cols == hh && p->up->rows == hh &&
-                     p->up->cols == p->low_rank;
-            } else {  // HcCombine：res(原地) += scatter(block, inject)
-                ok = ok && nd.inputs.size() >= 3 &&
-                     nd.inputs[0] == nd.outputs[0] &&
-                     cap(g, nd.inputs[1]) >= p->hidden &&
-                     cap(g, nd.inputs[2]) >= p->hc;
+        } else if (auto* p = std::get_if<ExtensionAttrs>(&nd.attrs)) {
+            // L1 只校验通用不变量（描述符存在、输入输出个数下界、槽位容量
+            // 合法）；模型特有的维度/权重/状态前提由 L3 的 check_shapes 负责。
+            const ExtensionOp* ext = p->op;
+            ok = ext != nullptr &&
+                 (int)nd.inputs.size() >= ext->min_inputs &&
+                 (int)nd.outputs.size() >= ext->min_outputs &&
+                 i0 >= 0 && o0 >= 0;
+            if (ok && ext->check_shapes) {
+                std::string why;
+                if (!ext->check_shapes(g, nd, &why))
+                    return fail(at + ": " + why);
             }
-        } else if (auto* p = std::get_if<MoeAttrs>(&nd.attrs)) {
-            ok = p->hidden > 0 && p->inter > 0 && p->n_experts > 0 &&
-                 p->top_k > 0 && p->top_k <= p->n_experts && i0 >= p->hidden &&
-                 o0 >= p->hidden && p->router != nullptr &&
-                 p->router->rows == p->n_experts &&
-                 p->router->cols == p->hidden;
-        } else if (auto* p = std::get_if<PleStepAttrs>(&nd.attrs)) {
-            const int64_t hh = (int64_t)p->hidden * p->hc;
-            ok = p->hidden > 0 && p->hc > 0 && p->kw > 1 && p->hist_len >= 1 &&
-                 nd.inputs.size() >= 2 && i0 >= hh &&
-                 nd.inputs[0] == nd.outputs[0] &&
-                 cap(g, nd.inputs[1]) >=
-                     (int64_t)p->n_heads * p->head_dim;
-        } else if (auto* p = std::get_if<QsaAttrs>(&nd.attrs)) {
-            const int64_t q  = (int64_t)p->NH * 2 * p->HD;
-            const int64_t kv = (int64_t)p->NK * p->HD;
-            // k_qsa 会读取 in(c, 3)（indexer 输入）并解引用 index_qk_proj，
-            // finalize 必须把这些前提全部校验掉，否则 3 输入图会越界访问。
-            ok = p->NH > 0 && p->NK > 0 && p->HD > 0 && p->idm > 0 &&
-                 p->nih > 0 && p->ratio > 0 && nd.inputs.size() >= 4 &&
-                 i0 >= q && cap(g, nd.inputs[1]) >= kv &&
-                 cap(g, nd.inputs[2]) >= kv &&
-                 p->index_qk_proj != nullptr &&
-                 cap(g, nd.inputs[3]) >= p->index_qk_proj->cols &&
-                 o0 >= (int64_t)p->NH * p->HD;
         }
         if (!ok)
             return fail(at + ": 形状/attrs 与槽位容量不符 (i0=" +
@@ -596,18 +518,18 @@ bool GraphBuilder::check_shapes() {
 bool GraphBuilder::check_states() {
     ComputeGraph& g = *graph_;
     std::set<std::pair<int, uint32_t>> seen;
-    std::vector<uint32_t> last_id(3, 0);
-    std::vector<bool> has_id(3, false);
+    const size_t n_kinds = (size_t)StateKind::PleState + 1;
+    std::vector<uint32_t> last_id(n_kinds, 0);
+    std::vector<bool> has_id(n_kinds, false);
     for (size_t i = 0; i < g.nodes().size(); ++i) {
         const GraphNode& nd = g.nodes()[i];
         const StateRef& st = nd.state;
         StateKind want = StateKind::None;
         if (nd.op == OpType::AttentionDecode) want = StateKind::KVCache;
-        if (nd.op == OpType::QsaAttn)         want = StateKind::KVCache;
         if (nd.op == OpType::DeltaNetStep)    want = StateKind::DeltaState;
-        if (nd.op == OpType::PleStep)         want = StateKind::PleState;
+        if (const ExtensionOp* ext = extension_of(nd)) want = ext->state_kind;
         const std::string at = "node " + std::to_string(i) +
-                               "(" + op_name(nd.op) + ")";
+                               "(" + node_op_name(nd) + ")";
         if (st.kind != want)
             return fail(at + ": StateRef kind 与 op 不符");
         if (want == StateKind::None) {

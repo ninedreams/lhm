@@ -398,7 +398,7 @@ void moe_ffn(const MoeParams& p, const float* x, float* out,
     probs.assign((size_t)E, 0.f);
     if (p.gemv_fn != nullptr) {
         p.gemv_fn(p.gemv_ctx, *p.router, rinput, probs.data());
-        duma::metal::flush();   // CPU 读 router 输出前等 GPU 完成
+        duma::flush_shared();   // CPU 读 router 输出前等 GPU 完成
     } else {
         host.host_gemv(*p.router, rinput, probs.data());
     }
@@ -476,7 +476,7 @@ void moe_ffn(const MoeParams& p, const float* x, float* out,
             }
         }
         if (!act_gpu) {
-            duma::metal::flush();   // CPU 读 gate_up 结果前等 GPU 完成
+            duma::flush_shared();   // CPU 读 gate_up 结果前等 GPU 完成
             for (int j = 0; j < K; ++j) {
                 float* gu = gu_all.data() + (size_t)j * gu_e;
                 if (p.gelu_gate) {
@@ -512,7 +512,7 @@ void moe_ffn(const MoeParams& p, const float* x, float* out,
             }
         }
         if (!acc_gpu) {
-            duma::metal::flush();   // CPU 读 down 结果前等 GPU 完成
+            duma::flush_shared();   // CPU 读 down 结果前等 GPU 完成
             std::fill(out, out + p.hidden, 0.f);
             for (int j = 0; j < K; ++j) {
                 const int e = order[(size_t)j];

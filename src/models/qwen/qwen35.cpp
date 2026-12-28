@@ -39,6 +39,13 @@
 
 namespace lhm {
 
+namespace {
+// L0 StateManager 只按名提供设备视图；命名与布局约定由本模型持有。
+std::string sk(const char* prefix, int idx) {
+    return std::string(prefix) + std::to_string(idx);
+}
+} // namespace
+
 Qwen35::Qwen35() = default;
 Qwen35::~Qwen35() = default;   // graph_exec_ 在此可见完整类型
 
@@ -362,7 +369,7 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
         int norm = b.alloc(H);
         {
             kernels::DeviceView v;
-            if (dev) v.norm_w = state_.weight_input_ln((int)li);
+            if (dev) v.norm_w = state_.f32(sk("norm.input.", (int)li));
             emit(OpType::RMSNorm, {x}, {norm},
                  NormAttrs{H, (float)c.rms_eps, L.input_ln.data()}, {}, v);
         }
@@ -392,10 +399,10 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
                 ap.v_cache = A.v_cache.data();
                 kernels::DeviceView dv;
                 if (dev) {
-                    dv.q_norm_w = state_.q_norm(fa_idx);
-                    dv.k_norm_w = state_.k_norm(fa_idx);
-                    dv.k_cache  = state_.k_cache(fa_idx);
-                    dv.v_cache  = state_.v_cache(fa_idx);
+                    dv.q_norm_w = state_.f32(sk("q_norm.", fa_idx));
+                    dv.k_norm_w = state_.f32(sk("k_norm.", fa_idx));
+                    dv.k_cache  = state_.f32(sk("kv.k.", fa_idx));
+                    dv.v_cache  = state_.f32(sk("kv.v.", fa_idx));
                 }
                 emit(OpType::AttentionDecode, {q, k, v}, {attn_o}, ap,
                      StateRef{(uint32_t)fa_idx, StateKind::KVCache,
@@ -432,12 +439,12 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
                 dp.dn_conv_hist = D.conv_hist.data();
                 kernels::DeviceView dv;
                 if (dev) {
-                    dv.conv_w   = state_.weight_conv(dn_idx);
-                    dv.a_log    = state_.weight_a_log(dn_idx);
-                    dv.dt_bias  = state_.weight_dt_bias(dn_idx);
-                    dv.gnorm    = state_.weight_gnorm(dn_idx);
-                    dv.dn_state = state_.dn_state(dn_idx);
-                    dv.dn_conv_hist = state_.dn_conv_hist(dn_idx);
+                    dv.conv_w   = state_.f32(sk("conv.w.", dn_idx));
+                    dv.a_log    = state_.f32(sk("a_log.", dn_idx));
+                    dv.dt_bias  = state_.f32(sk("dt_bias.", dn_idx));
+                    dv.gnorm    = state_.f32(sk("gnorm.", dn_idx));
+                    dv.dn_state = state_.f32(sk("dn.state.", dn_idx));
+                    dv.dn_conv_hist = state_.f32(sk("dn.hist.", dn_idx));
                 }
                 emit(OpType::DeltaNetStep, {qkv, z, a, bb}, {dn_out}, dp,
                      StateRef{(uint32_t)dn_idx, StateKind::DeltaState,
@@ -457,7 +464,7 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
 
         {
             kernels::DeviceView v;
-            if (dev) v.norm_w = state_.weight_post_ln((int)li);
+            if (dev) v.norm_w = state_.f32(sk("norm.post.", (int)li));
             emit(OpType::RMSNorm, {x}, {norm2},
                  NormAttrs{H, (float)c.rms_eps, L.post_ln.data()}, {}, v);
         }
@@ -472,7 +479,7 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
     int fnorm = b.alloc(H);
     {
         kernels::DeviceView v;
-        if (dev) v.norm_w = state_.weight_final_norm();
+        if (dev) v.norm_w = state_.f32("norm.final");
         emit(OpType::RMSNorm, {x}, {fnorm},
              NormAttrs{H, (float)c.rms_eps, final_norm_.data()}, {}, v);
     }
@@ -519,38 +526,55 @@ bool Qwen35::init_device_state() {
     const ModelConfig& c = cfg_;
     const int rot_dim = std::max(8, (int)(c.head_dim * c.rot_factor)) & ~7;
     const int half = std::min(rot_dim / 2, c.head_dim / 2);
+    const int nk = c.lin_num_k_heads, nv = c.lin_num_v_heads;
+    const int dk = c.lin_key_dim, dv = c.lin_value_dim;
+    const int kw = c.lin_conv_kernel;
+    const int conv_dim = 2 * nk * dk + nv * dv;
+    const size_t kv_row = (size_t)c.n_kv_heads * c.head_dim;
 
-    std::vector<duma::LayerStateSource> src((size_t)c.n_layers);
+    int n_full = 0, n_dn = 0;
+    for (int li = 0; li < c.n_layers; ++li) {
+        if (layers_[(size_t)li].full_attn) ++n_full;
+        else ++n_dn;
+    }
+
+    // 按 L0 通用 StateSpec 声明命名区域；L0 不认识 KV/DeltaNet 等名词。
+    duma::StateSpec spec;
+    spec.max_ctx = (size_t)c.max_ctx;
+    auto add = [&](const std::string& name, size_t elems,
+                   const void* host_init = nullptr, bool zero = false,
+                   duma::StateRole role = duma::StateRole::Data,
+                   bool int32 = false) {
+        spec.regions.push_back({name, elems, int32, host_init, zero, role});
+    };
+    int fa = 0, dn = 0;
     for (int li = 0; li < c.n_layers; ++li) {
         const Layer& L = layers_[(size_t)li];
-        auto& o = src[(size_t)li];
-        o.full_attn = L.full_attn;
-        o.input_ln  = L.input_ln.data();
-        o.post_ln   = L.post_ln.data();
         if (L.full_attn) {
-            o.q_norm = L.fa.q_norm.data();
-            o.k_norm = L.fa.k_norm.data();
+            add(sk("kv.k.", fa), (size_t)c.max_ctx * kv_row, nullptr, true);
+            add(sk("kv.v.", fa), (size_t)c.max_ctx * kv_row, nullptr, true);
+            add(sk("q_norm.", fa), (size_t)c.head_dim, L.fa.q_norm.data());
+            add(sk("k_norm.", fa), (size_t)c.head_dim, L.fa.k_norm.data());
+            ++fa;
         } else {
-            o.conv_w   = L.dn.conv_w.data();
-            o.a_log    = L.dn.a_log.data();
-            o.dt_bias  = L.dn.dt_bias.data();
-            o.gnorm    = L.dn.gnorm.data();
+            add(sk("dn.state.", dn), (size_t)nv * dk * dv, nullptr, true);
+            add(sk("dn.hist.", dn), (size_t)(kw - 1) * conv_dim,
+                nullptr, true);
+            add(sk("conv.w.", dn), (size_t)conv_dim * kw,
+                L.dn.conv_w.data());
+            add(sk("a_log.", dn), (size_t)nv, L.dn.a_log.data());
+            add(sk("dt_bias.", dn), (size_t)nv, L.dn.dt_bias.data());
+            add(sk("gnorm.", dn), (size_t)dv, L.dn.gnorm.data());
+            ++dn;
         }
+        add(sk("norm.input.", li), (size_t)c.hidden_size, L.input_ln.data());
+        add(sk("norm.post.", li), (size_t)c.hidden_size, L.post_ln.data());
     }
-    duma::StateSpec spec;
-    spec.n_layers   = c.n_layers;
-    spec.hidden     = c.hidden_size;
-    spec.n_kv_heads = c.n_kv_heads;
-    spec.head_dim   = c.head_dim;
-    spec.rot_half   = half;
-    spec.max_ctx    = c.max_ctx;
-    spec.nk = c.lin_num_k_heads;
-    spec.nv = c.lin_num_v_heads;
-    spec.dk = c.lin_key_dim;
-    spec.dv = c.lin_value_dim;
-    spec.kw = c.lin_conv_kernel;
-    spec.final_norm = final_norm_.data();
-    spec.layers     = src.data();
+    add("norm.final", (size_t)c.hidden_size, final_norm_.data());
+    add("rope.cos", (size_t)half, nullptr, true, duma::StateRole::RopeCos);
+    add("rope.sin", (size_t)half, nullptr, true, duma::StateRole::RopeSin);
+    add("pos", 1, nullptr, true, duma::StateRole::Position, true);
+    (void)n_full; (void)n_dn;
 
     const bool ok = state_.init(spec);
     LHM_INFO("state_manager: ready={} bytes={}MB err={}",
@@ -755,7 +779,23 @@ bool Qwen35::capture_decode_graph() {
         LHM_WARN("capture_decode_graph: cuda_exec_ is null");
         return false;
     }
-    return capture_and_discard(*cuda_exec_, decode_graph_, state_, "qwen35");
+    const ModelConfig& c = cfg_;
+    const size_t kv_row = (size_t)c.n_kv_heads * c.head_dim;
+    std::vector<duma::StateZeroSpan> spans;
+    int fa = 0, dn = 0;
+    for (const auto& L : layers_) {
+        if (L.full_attn) {
+            spans.push_back({sk("kv.k.", fa), 0, kv_row});
+            spans.push_back({sk("kv.v.", fa), 0, kv_row});
+            ++fa;
+        } else {
+            spans.push_back({sk("dn.state.", dn), 0, 0});
+            spans.push_back({sk("dn.hist.", dn), 0, 0});
+            ++dn;
+        }
+    }
+    return capture_and_discard(*cuda_exec_, decode_graph_, state_, spans,
+                               "qwen35");
 }
 
 // load 期一次性冻结执行计划：capture 内只跑已冻结的 plan，不查表。
@@ -913,7 +953,9 @@ bool Qwen35::graph_forward_cuda(int token, int pos, float* logits,
     ensure_rope(pos);
     // 每 token 的可变参数（rope 表 + 位置）由 L0 状态管理器上传；
     // kernel 只持有固定设备指针，因此整图可复用录制好的执行计划。
-    if (!state_.begin_step(pos, rope_.cos(), rope_.sin()))
+    const size_t half = rope_.bytes() / (2 * sizeof(float));
+    if (!state_.begin_step({{"rope.cos", rope_.cos(), half},
+                            {"rope.sin", rope_.sin(), half}}, pos))
         return false;
 
     ExecContext ctx;
@@ -921,9 +963,9 @@ bool Qwen35::graph_forward_cuda(int token, int pos, float* logits,
     ctx.pos           = pos;
     ctx.rope_cos      = rope_.cos();
     ctx.rope_sin      = rope_.sin();
-    ctx.rope_cos_dev  = state_.rope_cos();
-    ctx.rope_sin_dev  = state_.rope_sin();
-    ctx.pos_dev       = state_.position();
+    ctx.rope_cos_dev  = state_.f32("rope.cos");
+    ctx.rope_sin_dev  = state_.f32("rope.sin");
+    ctx.pos_dev       = state_.i32("pos");
     ctx.logits        = logits;
     ctx.vocab_size    = c.vocab_size;
 
@@ -1075,7 +1117,21 @@ void Qwen35::reset_state() {
     }
     // CUDA 图执行时真正的运行状态在显存：设备副本同样清零，否则下一
     // 请求会继承上一请求的递推状态。
-    if (state_dev_ == StateDev::Device) state_.clear_state();
+    if (state_dev_ == StateDev::Device) {
+        std::vector<std::string> names;
+        int idx = 0;
+        for (const auto& L : layers_) {
+            if (L.full_attn) continue;
+            names.push_back(sk("dn.state.", idx));
+            names.push_back(sk("dn.hist.", idx));
+            ++idx;
+        }
+        // 名字与 StateSpec 不一致时这里是唯一能暴露的地方：不清就会
+        // 让下一请求继承上一请求的递推状态。
+        if (!state_.clear_state(names))
+            LHM_ERROR("qwen35::reset_state: 设备递推状态清零失败（{}）",
+                      state_.error());
+    }
 }
 
 std::vector<float> Qwen35::forward_all(const std::vector<int>& tokens,

@@ -54,10 +54,18 @@
 #include "duma/reference_ops.h"
 #include "graph/graph_ir.h"
 #include "kernels/kernel_caps.h"
+#include "models/ops/ext_ops.h"
 #include "models/ops/ops.h"
 #include "src/models/gemma/gemma4.h"
 
 namespace lhm {
+
+namespace {
+// L0 StateManager 只按名提供设备视图；命名与布局约定由本模型持有。
+std::string sk(const char* prefix, int idx) {
+    return std::string(prefix) + std::to_string(idx);
+}
+} // namespace
 
 // ---------------------------------------------------------------------------
 // config 解析（Gemma4 特有键；通用键见 Model::parse_config）
@@ -282,39 +290,54 @@ bool Gemma4::init(const ModelConfig& cfg, const std::string& backend) {
 bool Gemma4::init_device_state() {
     const ModelConfig& c = cfg_;
     const int nL = c.n_layers;
-    std::vector<duma::LayeredLayerSource> src((size_t)nL);
-    int n_kv = 0;
+
+    // 按 L0 通用 StateSpec 声明命名区域；异构 head_dim、YOCO 共享 KV、
+    // 双 RoPE 表等架构细节全部由本模型描述，L0 不认识任何架构名词。
+    duma::StateSpec spec;
+    spec.max_ctx = (size_t)c.max_ctx;
+    auto add = [&](const std::string& name, size_t elems,
+                   const void* host_init = nullptr, bool zero = false,
+                   duma::StateRole role = duma::StateRole::Data,
+                   bool int32 = false) {
+        spec.regions.push_back({name, elems, int32, host_init, zero, role});
+    };
+    int kv = 0;
     for (int li = 0; li < nL; ++li) {
         const Layer& L = layers_[(size_t)li];
-        auto& o = src[(size_t)li];
-        o.full_attn = L.full_attn;
-        o.has_kv    = L.has_kv;
-        o.head_dim  = L.hd;
-        o.kv_src    = L.kv_src;
-        if (L.has_kv) o.kv_index = n_kv++;
-        o.input_ln     = L.input_ln.data();
-        o.post_attn_ln = L.post_attn_ln.data();
-        o.pre_ff_ln    = L.pre_ff_ln.data();
-        o.post_ff_ln   = L.post_ff_ln.data();
-        o.q_norm       = L.q_norm.data();
-        o.k_norm       = L.has_kv ? L.k_norm.data() : nullptr;
-        o.post_ple_norm =
-            ple_dim_ > 0 ? L.post_ple_norm.data() : nullptr;
+        if (L.has_kv) {
+            const size_t n = (size_t)c.max_ctx * c.n_kv_heads * L.hd;
+            add(sk("kv.k.", kv), n, nullptr, true);
+            add(sk("kv.v.", kv), n, nullptr, true);
+            ++kv;
+        }
+        add(sk("norm.in.", li), (size_t)c.hidden_size, L.input_ln.data());
+        add(sk("norm.post_attn.", li), (size_t)c.hidden_size,
+            L.post_attn_ln.data());
+        add(sk("norm.pre_ff.", li), (size_t)c.hidden_size,
+            L.pre_ff_ln.data());
+        add(sk("norm.post_ff.", li), (size_t)c.hidden_size,
+            L.post_ff_ln.data());
+        if (ple_dim_ > 0)
+            add(sk("norm.post_ple.", li), (size_t)c.hidden_size,
+                L.post_ple_norm.data());
+        add(sk("q_norm.", li), (size_t)L.hd, L.q_norm.data());
+        if (L.has_kv)
+            add(sk("k_norm.", li), (size_t)L.hd, L.k_norm.data());
     }
-    duma::LayeredStateSpec spec;
-    spec.n_layers    = nL;
-    spec.hidden      = c.hidden_size;
-    spec.max_ctx     = c.max_ctx;
-    spec.n_kv_heads  = c.n_kv_heads;
-    spec.n_kv_layers = n_kv;
-    spec.ple_dim     = ple_dim_;
-    spec.half_full   = hd_f_ / 2;
-    spec.half_slide  = hd_s_ / 2;
-    spec.final_norm  = final_norm_.data();
-    spec.ple_proj_norm =
-        ple_dim_ > 0 ? ple_proj_norm_.data() : nullptr;
-    spec.layers = src.data();
-    const bool ok = state_.init_layered(spec);
+    add("norm.final", (size_t)c.hidden_size, final_norm_.data());
+    if (ple_dim_ > 0)
+        add("norm.ple_proj", (size_t)ple_dim_, ple_proj_norm_.data());
+    add("rope.cos.full", (size_t)(hd_f_ / 2), nullptr, true,
+        duma::StateRole::RopeCos);
+    add("rope.sin.full", (size_t)(hd_f_ / 2), nullptr, true,
+        duma::StateRole::RopeSin);
+    add("rope.cos.slide", (size_t)(hd_s_ / 2), nullptr, true,
+        duma::StateRole::StepParam);
+    add("rope.sin.slide", (size_t)(hd_s_ / 2), nullptr, true,
+        duma::StateRole::StepParam);
+    add("pos", 1, nullptr, true, duma::StateRole::Position, true);
+
+    const bool ok = state_.init(spec);
     LHM_INFO("gemma4 state_manager: ready={} bytes={}MB err={}",
              ok ? "yes" : "no", (long long)(state_.bytes() >> 20),
              ok ? "-" : state_.error());
@@ -595,8 +618,18 @@ bool Gemma4::freeze_executor_plans() {
 }
 
 bool Gemma4::capture_decode_graph() {
+    const ModelConfig& c = cfg_;
+    std::vector<duma::StateZeroSpan> spans;
+    int kv = 0;
+    for (const auto& L : layers_) {
+        if (!L.has_kv) continue;
+        const size_t row = (size_t)c.n_kv_heads * L.hd;
+        spans.push_back({sk("kv.k.", kv), 0, row});
+        spans.push_back({sk("kv.v.", kv), 0, row});
+        ++kv;
+    }
     return capture_and_discard(*decode_cuda_exec_, decode_graph_, state_,
-                               "gemma4");
+                               spans, "gemma4");
 }
 
 // ---------------------------------------------------------------------------
@@ -701,6 +734,17 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         }
         b.set_dev_mask(idx, kernels::dev_mask(view));
     };
+    auto emit_ext = [&](const ExtensionOp& op, std::vector<int> in,
+                        std::vector<int> out, const void* params,
+                        StateRef st = {}, kernels::DeviceView view = {}) {
+        const size_t idx = b.add_extension(op, std::move(in), std::move(out),
+                                           params, st);
+        if (record_dev && views) {
+            if (views->size() < idx + 1) views->resize(idx + 1);
+            (*views)[idx] = view;
+        }
+        b.set_dev_mask(idx, kernels::dev_mask(view));
+    };
     auto mat = [](const WeightRef& w, const WeightRef* w2 = nullptr) {
         return MatAttrs{&w, w2, (uint32_t)w.rows, (uint32_t)w.cols, 0};
     };
@@ -725,7 +769,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         pe = b.alloc((size_t)ple_total);
         b.mark_external_input(pe);
         u = b.alloc((size_t)ple_total);
-        PlePrepAttrs pp;
+        ext::PlePrepParams pp;
         pp.hidden = H; pp.ple_dim = ple_dim_; pp.n_layers = nL;
         pp.eps = eps;
         pp.pe_scale    = ple_embed_scale_;
@@ -733,8 +777,8 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         pp.norm_w      = ple_proj_norm_.data();
         pp.proj        = &ple_model_proj_;
         kernels::DeviceView v;
-        if (dev) v.norm_w = state_.l_ple_proj_norm();
-        emit(OpType::PlePrepare, {x, pe}, {u}, pp, {}, v);
+        if (dev) v.norm_w = state_.f32("norm.ple_proj");
+        emit_ext(ext::kExtPlePrepare, {x, pe}, {u}, &pp, {}, v);
     }
     u_slot = u;
     pe_slot = pe;
@@ -756,7 +800,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         int h = b.alloc(H);
         {
             kernels::DeviceView v;
-            if (dev) v.norm_w = state_.l_input_ln(li);
+            if (dev) v.norm_w = state_.f32(sk("norm.in.", li));
             emit(OpType::RMSNorm, {x}, {h}, norm_attrs(L.input_ln, H), {}, v);
         }
 
@@ -815,14 +859,14 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             }
             kernels::DeviceView dv;
             if (dev) {
-                dv.q_norm_w = state_.l_q_norm(li);
-                dv.k_norm_w = L.has_kv ? state_.l_k_norm(li) : nullptr;
-                dv.k_cache  = state_.l_kv_k(kv_id);
-                dv.v_cache  = state_.l_kv_v(kv_id);
-                dv.rope_cos = L.full_attn ? state_.l_rope_cos_full()
-                                          : state_.l_rope_cos_slide();
-                dv.rope_sin = L.full_attn ? state_.l_rope_sin_full()
-                                          : state_.l_rope_sin_slide();
+                dv.q_norm_w = state_.f32(sk("q_norm.", li));
+                dv.k_norm_w = L.has_kv ? state_.f32(sk("k_norm.", li)) : nullptr;
+                dv.k_cache  = state_.f32(sk("kv.k.", kv_id));
+                dv.v_cache  = state_.f32(sk("kv.v.", kv_id));
+                dv.rope_cos = L.full_attn ? state_.f32("rope.cos.full")
+                                          : state_.f32("rope.cos.slide");
+                dv.rope_sin = L.full_attn ? state_.f32("rope.sin.full")
+                                          : state_.f32("rope.sin.slide");
             }
             emit(OpType::AttentionDecode, {q, k, v}, {attn_o}, ap, st, dv);
         }
@@ -830,7 +874,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         emit(OpType::Gemv, {attn_o}, {ob}, mat(L.o_proj));
         {
             kernels::DeviceView v;
-            if (dev) v.norm_w = state_.l_post_attn_ln(li);
+            if (dev) v.norm_w = state_.f32(sk("norm.post_attn.", li));
             emit(OpType::RMSNorm, {ob}, {ob}, norm_attrs(L.post_attn_ln, H),
                  {}, v);
         }
@@ -852,7 +896,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             // MoE 分支：router 作用在 attn_out(x) 上；专家输入在 kernel 内
             // 过 pre_ff_ln_2（plain w RMSNorm），专家激活 gelu_tanh
             int ob3 = b.alloc(H);
-            MoeAttrs mp;
+            ext::MoeParams mp;
             mp.hidden    = H;
             mp.inter     = L.moe_inter;
             mp.n_experts = c.n_experts;
@@ -866,7 +910,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             mp.eps              = eps;
             mp.per_expert_scale = L.per_expert_scale.data();
             mp.gelu_gate        = true;
-            emit(OpType::MoeFfn, {x}, {ob3}, mp);
+            emit_ext(ext::kExtMoeFfn, {x}, {ob3}, &mp);
             emit(OpType::RMSNorm, {ob3}, {ob3},
                  norm_attrs(L.post_ff_ln_2, H));
 
@@ -879,7 +923,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             int h2 = b.alloc(H);
             {
                 kernels::DeviceView v;
-                if (dev) v.norm_w = state_.l_pre_ff_ln(li);
+                if (dev) v.norm_w = state_.f32(sk("norm.pre_ff.", li));
                 emit(OpType::RMSNorm, {x}, {h2}, norm_attrs(L.pre_ff_ln, H),
                      {}, v);
             }
@@ -891,7 +935,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
             {
                 kernels::DeviceView v;
-                if (dev) v.norm_w = state_.l_post_ff_ln(li);
+                if (dev) v.norm_w = state_.f32(sk("norm.post_ff.", li));
                 emit(OpType::RMSNorm, {ob2}, {ob2},
                      norm_attrs(L.post_ff_ln, H), {}, v);
             }
@@ -909,7 +953,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             emit(OpType::Gemv, {g}, {ob3}, mat(L.ple_proj));
             {
                 kernels::DeviceView v;
-                if (dev) v.norm_w = state_.l_post_ple_norm(li);
+                if (dev) v.norm_w = state_.f32(sk("norm.post_ple.", li));
                 emit(OpType::RMSNorm, {ob3}, {ob3},
                      norm_attrs(L.post_ple_norm, H), {}, v);
             }
@@ -924,7 +968,7 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
     int fnorm = b.alloc(H);
     {
         kernels::DeviceView v;
-        if (dev) v.norm_w = state_.l_final_norm();
+        if (dev) v.norm_w = state_.f32("norm.final");
         emit(OpType::RMSNorm, {x}, {fnorm}, norm_attrs(final_norm_, H), {},
              v);
     }
@@ -1091,10 +1135,14 @@ bool Gemma4::graph_forward_cuda(int token, int pos, float* logits,
         dequant_row(ple_embed_, pe_tok, g.pool().ptr(pe_slot));
     }
     ensure_rope(pos);
-    if (!state_.begin_step_layered(pos, rope_f_.cos(),
-                                   rope_f_.sin(), hd_f_ / 2,
-                                   rope_s_.cos(), rope_s_.sin(),
-                                   hd_s_ / 2))
+    if (!state_.begin_step({{"rope.cos.full", rope_f_.cos(),
+                             (size_t)(hd_f_ / 2)},
+                            {"rope.sin.full", rope_f_.sin(),
+                             (size_t)(hd_f_ / 2)},
+                            {"rope.cos.slide", rope_s_.cos(),
+                             (size_t)(hd_s_ / 2)},
+                            {"rope.sin.slide", rope_s_.sin(),
+                             (size_t)(hd_s_ / 2)}}, pos))
         return false;
 
     ExecContext ctx;
@@ -1102,9 +1150,9 @@ bool Gemma4::graph_forward_cuda(int token, int pos, float* logits,
     ctx.pos           = pos;
     ctx.rope_cos      = rope_f_.cos();
     ctx.rope_sin      = rope_f_.sin();
-    ctx.rope_cos_dev  = state_.rope_cos();
-    ctx.rope_sin_dev  = state_.rope_sin();
-    ctx.pos_dev       = state_.position();
+    ctx.rope_cos_dev  = state_.f32("rope.cos.full");
+    ctx.rope_sin_dev  = state_.f32("rope.sin.full");
+    ctx.pos_dev       = state_.i32("pos");
     if (with_lm) {
         ctx.logits     = logits;
         ctx.vocab_size = c.vocab_size;

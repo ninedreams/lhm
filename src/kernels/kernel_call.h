@@ -24,9 +24,6 @@ struct ExecContext {
     int pos   = 0;
     const float* rope_cos = nullptr;
     const float* rope_sin = nullptr;
-    // QSA indexer 的 RoPE 表（dim 与主 attention 不同）
-    const float* idx_rope_cos = nullptr;
-    const float* idx_rope_sin = nullptr;
     float* k_cache = nullptr;
     float* v_cache = nullptr;
     float* dn_state = nullptr;
@@ -56,6 +53,17 @@ struct Call {
     int                    max_ctx    = 0;
     duma::BackendKind      backend    = duma::BackendKind::Cpu;
 };
+
+// Extension 的通用 trampoline：KernelTable 只为 Extension 注册这一份，
+// 具体算子的 host/device 执行函数由 L3 的 ExtensionOp 描述符提供。
+inline bool ext_dispatch(void* v) {
+    const Call& c = *static_cast<const Call*>(v);
+    const auto& ep = std::get<ExtensionAttrs>(c.node->attrs);
+    if (!ep.op) return false;
+    if (c.backend == duma::BackendKind::Cuda)
+        return ep.op->device_kernel ? ep.op->device_kernel(v) : false;
+    return ep.op->kernel ? ep.op->kernel(v) : false;
+}
 
 class Plan {
 public:

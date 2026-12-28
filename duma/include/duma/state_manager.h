@@ -1,10 +1,8 @@
-// L0 设备持久状态管理器。
+// L0 设备持久状态管理器（通用命名视图）。
 //
-// 把「状态驻显存」这条路径上的所有设备细节收在一处：KV cache /
-// DeltaNet 递推状态 / 设备端小权重 / rope 表 / pos 变量的分配与上传、
-// 每 token 的可变参数上传、整图 capture 生命周期、录制试运行副作用的
-// 清理。上层（L2 执行器 / L3 模型）只见命名视图与语义化操作，不再直接
-// 调用 alloc_dev / h2d / d2h / graph_*_capture。
+// 本层只负责「设备 slab 分配 + 命名视图 + 语义化传输/清零 + 整图录制
+// 生命周期」，不含任何架构/模型语义（KV cache、DeltaNet、PLE、YOCO
+// 等布局描述全部由 L3 构造 StateSpec 提供）。
 //
 // 单设备约定：管理器 ready 后，持久状态以显存副本为唯一真值，主机副本
 // 不参与计算；任何一步失败都显式返回 false，由调用方整体退回 host 路径，
@@ -17,65 +15,60 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace duma {
 
-// 逐层 host 侧源数据：L3 只填指针，不做任何设备操作。
-// 指针须在管理器生命周期内保持有效（模型层 vector 加载后不再改大小）。
-struct LayerStateSource {
-    bool         full_attn = false;
-    const float* input_ln  = nullptr;  // (hidden,)
-    const float* post_ln   = nullptr;  // (hidden,)
-    const float* q_norm    = nullptr;  // (head_dim,)  full-attn 层
-    const float* k_norm    = nullptr;  // (head_dim,)  full-attn 层
-    const float* conv_w    = nullptr;  // (C*kw,)     deltanet 层
-    const float* a_log     = nullptr;  // (nv,)
-    const float* dt_bias   = nullptr;  // (nv,)
-    const float* gnorm     = nullptr;  // (dv,)
+// 区域在通用设备状态协议中的角色（L0 不含任何架构/模型名词）。
+// StepParam / RopeCos / RopeSin / Position 属于逐 token 可变区，
+// capture 试运行前由管理器统一清零；其余为静态或跨 token 持久数据。
+enum class StateRole : uint8_t {
+    Data,       // 静态权重 / 持久状态
+    StepParam,  // 每 token 上传的额外参数（如异构 RoPE 表）
+    RopeCos,    // 主 attention cos 表
+    RopeSin,    // 主 attention sin 表
+    Position,   // int32 位置变量
 };
 
-// 一次性状态规格：形状 + 逐层源数据。init() 按此构建设备布局，
-// 布局与 build_compute_graph() 的设备视图偏移约定一一对应。
+// 设备布局中的一个命名区域：L3 按自身架构声明名称、元素数与初始内容。
+struct StateRegion {
+    std::string name;                // 唯一视图名
+    size_t      elems = 0;           // 元素数
+    bool        int32 = false;       // true: i32 视图；否则 f32
+    const void* host_init = nullptr; // 非空：init 时上传
+    bool        zero_init = false;   // host_init 为空时清零
+    StateRole   role = StateRole::Data;
+    // 初始化契约：host_init 与 zero_init 必须至少给一个（init 校验）。
+    // 两者都空 = 设备内容未定义，会静默污染后续计算，一律拒绝。
+};
+
+// 逐 token 可变区的设备指针（由 L2 在 capture 试运行期填入 ExecContext）。
+struct StepRefs {
+    const float* rope_cos = nullptr;
+    const float* rope_sin = nullptr;
+    const int*   position = nullptr;
+};
+
+// 通用状态规格：所有 region 按顺序在单个设备 slab 中连续布局。
+// 注意：region 名与顺序由 L3 决定，L0 不做任何架构假设。
 struct StateSpec {
-    int n_layers = 0;
-    int hidden = 0;
-    int n_kv_heads = 0;
-    int head_dim = 0;
-    int rot_half = 0;      // rope cos/sin 表长度
-    int max_ctx = 0;
-    int nk = 0, nv = 0, dk = 0, dv = 0, kw = 0;   // linear-attn 超参
-    const float* final_norm = nullptr;   // (hidden,)
-    const LayerStateSource* layers = nullptr;     // (n_layers,)
+    size_t                   max_ctx = 0;  // 上下文容量（设备注意力 shared memory 预检）
+    std::vector<StateRegion> regions;
 };
 
-// 异构分层状态规格（Gemma4）：逐层异构 head_dim、YOCO 跨层共享 KV、
-// sliding/full 双 RoPE 表、PLE 全局 norm，无递推状态。
-struct LayeredLayerSource {
-    bool full_attn = false;
-    bool has_kv    = false;   // 非共享层（自建 KV）；共享层只读 kv_src
-    int  head_dim  = 0;       // 本层 head_dim（full/sliding 可异构）
-    int  kv_src    = -1;      // 共享层的 KV 源层下标
-    int  kv_index  = -1;      // has_kv 层的 KV 槽下标（按层序 0..n_kv-1）
-    const float* input_ln      = nullptr;  // (hidden,)
-    const float* post_attn_ln  = nullptr;  // (hidden,)
-    const float* pre_ff_ln     = nullptr;  // (hidden,)
-    const float* post_ff_ln    = nullptr;  // (hidden,)
-    const float* q_norm        = nullptr;  // (head_dim,)
-    const float* k_norm        = nullptr;  // (head_dim,) 仅 has_kv
-    const float* post_ple_norm = nullptr;  // (hidden,)   ple_dim>0 时
+// 区域内清零切片（用于丢弃 capture 试运行副作用：如只清 KV 第 0 行）。
+struct StateZeroSpan {
+    std::string name;
+    size_t      offset_elems = 0;
+    size_t      elems = 0;           // 0 表示从 offset 到区域末尾
 };
-struct LayeredStateSpec {
-    int n_layers   = 0;
-    int hidden     = 0;
-    int max_ctx    = 0;
-    int n_kv_heads = 0;
-    int n_kv_layers = 0;
-    int ple_dim    = 0;       // 0 = 无 PLE
-    int half_full  = 0;       // full 层 RoPE 表长度（hd_f/2）
-    int half_slide = 0;       // sliding 层 RoPE 表长度（hd_s/2）
-    const float* final_norm     = nullptr;  // (hidden,)
-    const float* ple_proj_norm  = nullptr;  // (ple_dim,) ple_dim>0
-    const LayeredLayerSource* layers = nullptr;  // (n_layers,)
+
+// 每 token 可变参数上传项（如 RoPE cos/sin 表）。
+struct StateStepUpload {
+    std::string   name;
+    const float*  host_src = nullptr;
+    size_t        elems = 0;
 };
 
 class StateManager {
@@ -85,70 +78,46 @@ public:
     StateManager(const StateManager&) = delete;
     StateManager& operator=(const StateManager&) = delete;
 
-    // 分配 + 上传 + 清零；失败即整体不可用（内部会 release 已分配部分）。
+    // 分配 + 上传 + 清零；失败即整体不可用（内部释放已分配部分）。
     bool init(const StateSpec& spec);
-    // 异构分层布局（Gemma4）：与 init() 互斥，同一时刻只有一种布局。
-    bool init_layered(const LayeredStateSpec& spec);
     bool ready() const;
     void release();
     size_t bytes() const;   // 已分配设备字节数（诊断/日志）
     const char* error() const;   // 最近一次失败原因
 
-    // ---- 命名视图：供 L2 在 load 期冻结 kernels::DeviceView --------------
-    // 越界返回 nullptr；未 ready 时全部返回 nullptr。
-    float* k_cache(int fa_idx) const;
-    float* v_cache(int fa_idx) const;
-    float* q_norm(int fa_idx) const;
-    float* k_norm(int fa_idx) const;
-    float* rope_cos() const;
-    float* rope_sin() const;
-    int*   position() const;
-    float* dn_state(int dn_idx) const;
-    float* dn_conv_hist(int dn_idx) const;
-    float* weight_input_ln(int li) const;
-    float* weight_post_ln(int li) const;
-    float* weight_final_norm() const;
-    float* weight_conv(int dn_idx) const;
-    float* weight_a_log(int dn_idx) const;
-    float* weight_dt_bias(int dn_idx) const;
-    float* weight_gnorm(int dn_idx) const;
+    // ---- 命名视图 --------------------------------------------------------
+    // 越界/未 ready/类型不符返回 nullptr；L2 在 load 期冻结到 DeviceView。
+    float* f32(const std::string& name) const;
+    int*   i32(const std::string& name) const;
+    size_t elems(const std::string& name) const;
 
-    // ---- 异构分层视图（init_layered 就绪后有效）--------------------------
-    float* l_input_ln(int li) const;
-    float* l_post_attn_ln(int li) const;
-    float* l_pre_ff_ln(int li) const;
-    float* l_post_ff_ln(int li) const;
-    float* l_post_ple_norm(int li) const;
-    float* l_q_norm(int li) const;
-    float* l_k_norm(int li) const;
-    float* l_final_norm() const;
-    float* l_ple_proj_norm() const;
-    float* l_kv_k(int kv_idx) const;
-    float* l_kv_v(int kv_idx) const;
-    float* l_rope_cos_full() const;
-    float* l_rope_sin_full() const;
-    float* l_rope_cos_slide() const;
-    float* l_rope_sin_slide() const;
-
-    // ---- 语义化设备操作 --------------------------------------------------
+    // ---- 语义化设备传输 --------------------------------------------------
     bool upload(void* dst, const void* src, size_t bytes);     // host → device
     bool download(void* dst, const void* src, size_t bytes);   // device → host
+    bool upload_region(const std::string& name, const void* src,
+                       size_t bytes = 0);
+    bool zero_span(const StateZeroSpan& span);
+    bool zero(const std::string& name) { return zero_span({name, 0, 0}); }
 
-    // 每 token：rope 表 + 位置变量（图外，kernel 只持有固定设备指针）。
-    bool begin_step(int pos, const float* cos, const float* sin);
-    // 异构分层（Gemma4）：每 token 更新 full/sliding 两套 rope 表 + 位置。
-    bool begin_step_layered(int pos, const float* cos_f, const float* sin_f,
-                            int half_f, const float* cos_s,
-                            const float* sin_s, int half_s);
-    // capture 试运行准备：清零 host 输入槽、上传零输入/零 rope/pos=0。
-    // host_pe/dev_pe/pe_elems 为可选第二输入槽（Gemma4 PLE）。
+    // 每 token：按 region 上传可变参数 + 上传位置变量（Position 角色）。
+    // kernel 只持有固定设备指针，整图可复用录制。
+    bool begin_step(const std::vector<StateStepUpload>& updates, int pos);
+
+    // 逐 token 可变区设备指针；step_ready() 表示三者均已绑定。
+    StepRefs step_refs() const;
+    bool step_ready() const;
+
+    // capture 试运行准备：清零 host 输入槽并上传零输入，再清零所有
+    // 逐 token 可变区（host_pe/dev_pe 为可选第二输入槽）。
     bool prepare_trial(float* host_x, float* dev_x, size_t x_elems,
                        float* host_pe = nullptr, float* dev_pe = nullptr,
                        size_t pe_elems = 0);
-    // 丢弃录制试运行副作用（递推状态清零 + KV 第 0 行清零）。
-    void discard_trial();
-    // reset_state：设备状态下的递推状态清零。
-    void clear_state();
+    // 丢弃录制试运行副作用（按 L3 指定的 region 切片清零）。
+    // 返回 false = 有 span 指向未知 region 或越界（名字写错等），调用方
+    // 必须当作 capture 失败处理：此时设备状态已被试运行写过却没清掉。
+    bool discard_trial(const std::vector<StateZeroSpan>& spans);
+    // 清零指定持久状态 region（reset_state 用）；返回 false 语义同上。
+    bool clear_state(const std::vector<std::string>& names);
 
     // ---- 整图录制生命周期 ------------------------------------------------
     bool  begin_capture();

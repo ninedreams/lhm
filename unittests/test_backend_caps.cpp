@@ -52,7 +52,7 @@ TEST(BackendCaps, EveryRegisteredKernelDeclaresSnapshotSafe) {
             EXPECT_TRUE(ce->cap.snapshot_safe)
                 << "op " << op_name((OpType)op) << " @ Cuda 未声明 snapshot_safe";
     }
-    EXPECT_EQ(host_cells, 2 * (int)kOpTypeCount);   // 17 ops × {Cpu, Metal}
+    EXPECT_EQ(host_cells, 2 * (int)kOpTypeCount);   // 12 ops × {Cpu, Metal}
 }
 
 // 路径形态位：与设备是否在位无关；可用性单独由 available 表达。

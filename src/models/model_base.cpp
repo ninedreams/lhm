@@ -615,6 +615,12 @@ bool ModelBase::snapshot_safe_all(const ComputeGraph& g,
         const duma::KernelEntry* e =
             t.get(static_cast<uint32_t>(nd.op), bk);
         if (!e || !e->cap.snapshot_safe) return false;
+        // 扩展算子的投机安全性由 L3 描述符单独声明（trampoline 本身无法
+        // 代替具体算子的隐藏状态契约）。
+        if (nd.op == OpType::Extension) {
+            const auto* ep = std::get_if<ExtensionAttrs>(&nd.attrs);
+            if (!ep || !ep->op || !ep->op->snapshot_safe) return false;
+        }
     }
     return true;
 }
@@ -649,19 +655,23 @@ void ModelBase::register_weight_mmap(const LmfReader& lmf) const {
         kernels::register_weights(lmf.mmap_base(), lmf.mmap_size());
 }
 
-bool ModelBase::capture_and_discard(kernels::DeviceGraphExecutor& exec,
-                                    ComputeGraph& graph,
-                                    duma::StateManager& state,
-                                    const char* tag) {
+bool ModelBase::capture_and_discard(
+    kernels::DeviceGraphExecutor& exec, ComputeGraph& graph,
+    duma::StateManager& state,
+    const std::vector<duma::StateZeroSpan>& trial_spans, const char* tag) {
     LHM_INFO("{} capture_decode_graph: starting capture ({} nodes)", tag,
              graph.num_nodes());
     const bool recorded = exec.capture(graph);
-    // capture 会真实执行一次 kernel：清零持久状态与 KV 第 0 行，
-    // 丢弃试运行副作用。
-    state.discard_trial();
-    LHM_INFO("{} capture_decode_graph: recorded={}", tag,
-             recorded ? "yes" : "no");
-    return recorded;
+    // capture 会真实执行一次 kernel：按 L3 提供的切片清零持久状态与
+    // KV 第 0 行，丢弃试运行副作用。清零失败说明 L3 的 region 名/切片
+    // 与 StateSpec 不一致，设备状态已被试运行污染 → 整体按录制失败处理。
+    const bool discarded = state.discard_trial(trial_spans);
+    if (!discarded)
+        LHM_ERROR("{} capture_decode_graph: 试运行副作用清除失败（{}），"
+                  "丢弃本次录制", tag, state.error());
+    LHM_INFO("{} capture_decode_graph: recorded={} discard={}", tag,
+             recorded ? "yes" : "no", discarded ? "ok" : "failed");
+    return recorded && discarded;
 }
 
 std::vector<float> ModelBase::forward_tokens(const std::vector<int>& tokens,

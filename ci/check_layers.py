@@ -67,16 +67,23 @@ RULES = [
     },
     {
         "id": "model_no_raw_device_state",
-        "desc": ("模型实现不得直接持有设备内存/录制细节"
-                 "（ModelBase::FBuf 的主机共享缓冲注册是唯一既有例外）"),
-        "globs": ["src/models/qwen/**/*.cpp", "src/models/qwen/**/*.h",
-                  "src/models/gemma/**/*.cpp", "src/models/gemma/**/*.h",
-                  "src/models/ops/**/*.cpp", "src/models/ops/**/*.h"],
+        "desc": "模型层（含 ModelBase）不得直接持有设备内存/录制细节",
+        "globs": ["src/models/**/*.cpp", "src/models/**/*.h"],
         # 只认设备 API 名（L0 的 alloc_dev/h2d/d2h/begin_capture…），不认
         # 能力位名字（device_resident / graph_capture 是 BackendCapability
         # 字段，模型层读它是允许的）。
         "pattern": r'alloc_dev|register_shared|gemv_dev|begin_capture|end_capture|h2d|d2h',
         "mode": "ratchet",
+    },
+    {
+        "id": "model_no_backend_include",
+        "desc": "模型层不得 include 具体后端头文件（后端实现归 L2 src/kernels）",
+        "globs": ["src/models/**/*.cpp", "src/models/**/*.h"],
+        # 与 graph_header_no_duma 同口径：模型层需要设备加速时只允许通过
+        # kernels/fused_backend.h 的中性接口，Metal/CUDA 的 include 会立刻
+        # 让"模型只实现自身逻辑"的边界失效，因此按 hard（0 容忍）守。
+        "pattern": r'#include\s*[<"]duma/(?:cuda_|metal_)',
+        "mode": "hard",
     },
     {
         "id": "model_no_executor",

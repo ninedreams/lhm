@@ -22,6 +22,7 @@
 #include "common/log.h"
 #include "duma/reference_ops.h"
 #include "kernels/kernel_caps.h"
+#include "models/ops/ext_ops.h"
 #include "models/ops/ops.h"
 #include "src/models/qwen/qwen4.h"
 
@@ -778,17 +779,27 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
                     Attrs a, StateRef st = {}) {
         b.add_node(op, std::move(in), std::move(out), std::move(a), st);
     };
+    auto emit_ext = [&](const ExtensionOp& op, std::vector<int> in,
+                        std::vector<int> out, const void* params,
+                        StateRef st = {}) {
+        b.add_extension(op, std::move(in), std::move(out), params, st);
+    };
     auto mat = [](const WeightRef& w, const WeightRef* w2 = nullptr) {
         return MatAttrs{&w, w2, (uint32_t)w.rows, (uint32_t)w.cols, 0};
     };
     auto hc_attrs = [&](const HyperConn& x) {
-        HcAttrs a;
+        ext::HcParams a;
         a.hidden = H; a.hc = hc; a.low_rank = c.hc_low_rank; a.eps = eps;
         a.norm_w = x.norm.data();
         a.down   = &x.down;
         a.up     = &x.up;
         a.inject = x.has_inject ? &x.inject : nullptr;
         return a;
+    };
+    auto emit_hc = [&](const ExtensionOp& op, std::vector<int> in,
+                       std::vector<int> out, const HyperConn& x) {
+        ext::HcParams p = hc_attrs(x);
+        emit_ext(op, std::move(in), std::move(out), &p);
     };
 
     // ---- 残差流主槽（hc 个并行流，外部输入）----------------------------
@@ -813,7 +824,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
 
         // ---- PLE：替换该层残差流（原地）--------------------------------
         if (L.is_ple && ple_emb >= 0) {
-            PleStepAttrs pp;
+            ext::PleStepParams pp;
             pp.hidden = H; pp.hc = hc;
             pp.kw   = (int)L.ple.conv_w.size() / (H * hc);
             pp.dil  = ple_ngram_;
@@ -828,7 +839,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             pp.norm_conv  = L.ple.norm_conv.data();
             pp.conv_w     = L.ple.conv_w.data();
             pp.conv_hist  = L.ple.conv_hist.data();
-            emit(OpType::PleStep, {res, ple_emb}, {res}, pp,
+            emit_ext(ext::kExtPleStep, {res, ple_emb}, {res}, &pp,
                  StateRef{(uint32_t)li, StateKind::PleState,
                           (int64_t)pp.hist_len * CH});
         }
@@ -836,7 +847,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
         // ---- token mixer -----------------------------------------------
         int mixed = b.alloc((size_t)H);
         int inj   = b.alloc((size_t)hc);
-        emit(OpType::HcMix, {res}, {mixed, inj}, hc_attrs(L.hc_attn));
+        emit_hc(ext::kExtHcMix, {res}, {mixed, inj}, L.hc_attn);
 
         int block = b.alloc((size_t)H);
         if (L.full_attn) {
@@ -855,7 +866,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             const StateRef st{(uint32_t)li, StateKind::KVCache,
                               (int64_t)c.max_ctx * NK * HD};
             if (qsa) {
-                QsaAttrs qp;
+                ext::QsaParams qp;
                 qp.NH = NH; qp.NK = NK; qp.HD = HD; qp.half = half;
                 qp.scale = 1.f / std::sqrt((float)HD);
                 qp.eps   = eps;
@@ -869,15 +880,14 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
                 qp.index_q_norm  = A.index_q_norm.data();
                 qp.index_k_norm  = A.index_k_norm.data();
                 qp.idx_k_cache   = A.idx_k_cache.data();
-                // rope 表在执行期按 pos 生成，图属性留空，走 ExecContext
-                qp.idx_rope_cos  = nullptr;
-                qp.idx_rope_sin  = nullptr;
+                // indexer rope 表逐 token 刷新，经运行期 RopePair 提供
+                qp.dynamic_idx_rope = &idx_rope_pair_;
                 qp.nih = c.indexer_n_heads;
                 qp.idm = c.indexer_head_dim;
                 qp.top_k = c.indexer_top_k;
                 qp.ratio = A.compress_ratio;
                 // 第 4 个输入 = indexer 的输入（= mixer 输出）
-                emit(OpType::QsaAttn, {q, k, v, mixed}, {attn_o}, qp, st);
+                emit_ext(ext::kExtQsaAttn, {q, k, v, mixed}, {attn_o}, &qp, st);
             } else {
                 AttnAttrs ap;
                 ap.NH = NH; ap.NK = NK; ap.HD = HD; ap.half = half;
@@ -946,17 +956,17 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
                           (int64_t)nv * dk * dv});
             emit(OpType::Gemv, {dn_o}, {block}, mat(D.out_proj));
         }
-        emit(OpType::HcCombine, {res, block, inj}, {res}, hc_attrs(L.hc_attn));
+        emit_hc(ext::kExtHcCombine, {res, block, inj}, {res}, L.hc_attn);
 
         // ---- FFN（MoE / dense）-----------------------------------------
         int mixed2 = b.alloc((size_t)H);
         int inj2   = b.alloc((size_t)hc);
-        emit(OpType::HcMix, {res}, {mixed2, inj2}, hc_attrs(L.hc_ffn));
+        emit_hc(ext::kExtHcMix, {res}, {mixed2, inj2}, L.hc_ffn);
 
         int block2 = b.alloc((size_t)H);
         if (c.n_experts > 0) {
             Moe& M = L.moe_w;
-            MoeAttrs mp;
+            ext::MoeParams mp;
             const int64_t ffn =
                 M.gate_up_exps.rows != 0 ? M.gate_up_exps.rows / c.n_experts / 2
                                          : M.gate_exps.rows / c.n_experts;
@@ -974,7 +984,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             mp.sh_up      = M.sh_up.rows != 0 ? &M.sh_up : nullptr;
             mp.sh_down    = &M.sh_down;
             mp.sh_gate_v  = M.sh_gate_v.data();
-            emit(OpType::MoeFfn, {mixed2}, {block2}, mp);
+            emit_ext(ext::kExtMoeFfn, {mixed2}, {block2}, &mp);
         } else {
             const int64_t I = L.ffn.gate.rows;
             int gu = b.alloc((size_t)2 * I);
@@ -982,14 +992,13 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             emit(OpType::SwiGLU, {gu}, {gu}, ElemAttrs{(int)I});
             emit(OpType::Gemv, {gu}, {block2}, mat(L.ffn.down));
         }
-        emit(OpType::HcCombine, {res, block2, inj2}, {res},
-             hc_attrs(L.hc_ffn));
+        emit_hc(ext::kExtHcCombine, {res, block2, inj2}, {res}, L.hc_ffn);
     }
 
     // ---- head mixer（= 输出 norm）--------------------------------------
     int head = b.alloc((size_t)H);
     int inj_h = b.alloc((size_t)hc);   // head mixer 无 inject（残差置 1）
-    emit(OpType::HcMix, {res}, {head, inj_h}, hc_attrs(hc_head_));
+    emit_hc(ext::kExtHcMix, {res}, {head, inj_h}, hc_head_);
     out_slot = head;
     logits_slot = -1;
     if (with_lmhead) {
@@ -1133,8 +1142,7 @@ bool Qwen4::graph_forward(int token, int pos, float* logits, float* out) {
     ctx.pos          = pos;
     ctx.rope_cos     = rope_.cos();
     ctx.rope_sin     = rope_.sin();
-    ctx.idx_rope_cos = idx_rope_.cos();
-    ctx.idx_rope_sin = idx_rope_.sin();
+    idx_rope_pair_ = {idx_rope_.cos(), idx_rope_.sin()};
     ctx.logits     = logits;
     ctx.vocab_size = c.vocab_size;
 
