@@ -4,8 +4,9 @@
     python3 ci/ci.py build          # 编译 + 单测 + e2e
     python3 ci/ci.py benchmark      # 编译 + 算子基准（build + ops）
     python3 ci/ci.py base           # + cli(q4_k_m, 2 题, 设备 auto)
-    python3 ci/ci.py fast           # + server(q4_k_m, 2 题, 设备 cuda,metal,cpu) + 两种 param_cases(greedy_base, spec_once)
-    python3 ci/ci.py mid            # + ops 基准 + 三种量化 × 设备 cuda,metal,cpu × 10 题 + 参数组合
+    python3 ci/ci.py fast           # + server(q4_k_m, 5 题, 设备 cuda,metal) + 两种 param_cases(greedy_base, spec_once)
+    python3 ci/ci.py mid            # + ops 基准 + 三种量化 × 设备 cuda,metal × 10 题 + 两种参数组合
+    python3 ci/ci.py high           # + 四种量化(q4_k_m..q8_0) × 设备 cuda,metal,cpu × 20 题 + 六种参数组合
     python3 ci/ci.py full           # + 八种量化 × 设备 cuda,metal,cpu × 题集全量(30 题) + 完整参数组合
 
 每档 profile 的 devices 是设备类型列表（cuda / metal / cpu），运行时按
@@ -17,7 +18,7 @@ auto / all 仍可用，--devices 可覆盖 profile 设置。
     python3 ci/ci.py fetch --quant q6_k_m
     python3 ci/ci.py full --dry-run
 
-配置集中在 ci/config.json（四档 profile、默认参数、参数组合），判据集中在
+配置集中在 ci/config.json（多档 profile、默认参数、参数组合），判据集中在
 ci/baselines.json；结果写入 ci/out/report.json|report.md 与 $GITHUB_STEP_SUMMARY。
 完整用法见 docs/ci.md。
 """
@@ -264,7 +265,7 @@ def quality_issues(text, gen_tokens, max_tokens, finish_reason=None):
 # 配置：defaults <- profile <- 命令行覆盖
 # ---------------------------------------------------------------------------
 
-TIERS = ["base", "fast", "mid", "full"]
+TIERS = ["base", "fast", "mid", "high", "full"]
 STAGES = ["build", "ops", "model", "params"]
 # 复合入口：按顺序展开为多个阶段，配置取 config.json:profiles 中的同名 profile
 COMPOSITE_STEPS = {"benchmark": ["build", "ops"]}
@@ -1216,7 +1217,7 @@ def print_matrix(cfg, backends, rep=None):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="lhm CI/CD 流水线（base/fast/mid/full/benchmark）")
+        description="lhm CI/CD 流水线（base/fast/mid/high/full/benchmark）")
     ap.add_argument("step", choices=(TIERS + STAGES + list(COMPOSITE_STEPS) +
                                      ["fetch", "backends", "config"]))
     ap.add_argument("--tier", choices=TIERS, help="单阶段执行时取哪一档的配置")

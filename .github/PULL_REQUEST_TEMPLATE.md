@@ -14,6 +14,7 @@
 - [ ] base
 - [ ] fast
 - [ ] mid
+- [ ] high
 - [ ] full
 - [ ] Others：<!-- 请说明 -->
 

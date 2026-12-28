@@ -1,13 +1,13 @@
 # CI/CD 流水线（ci/ci.py）
 
-`ci/ci.py` 是 lhm 唯一的 CI 入口：**本地与 GitHub Actions 调用同一脚本、同一份配置、同一套判据**，避免「CI 一套、本地一套」。四档 `base / fast / mid / full` 由配置驱动，可在任意机器上单独跑某一档、某一阶段或某一个矩阵单元。
+`ci/ci.py` 是 lhm 唯一的 CI 入口：**本地与 GitHub Actions 调用同一脚本、同一份配置、同一套判据**，避免「CI 一套、本地一套」。五档 `base / fast / mid / high / full` 由配置驱动，可在任意机器上单独跑某一档、某一阶段或某一个矩阵单元。
 
 ## 1. 组成与设计
 
 | 文件 | 作用 |
 |---|---|
 | `ci/ci.py` | 流水线主体：构建、后端发现、四阶段执行、判定、报告、模型获取 |
-| `ci/config.json` | 默认参数（`defaults`）、四档 profile（`profiles`）、参数组合（`param_cases`） |
+| `ci/config.json` | 默认参数（`defaults`）、五档 profile（`profiles`）、参数组合（`param_cases`） |
 | `ci/baselines.json` | 唯一判据源：算子门槛、模型基础判据 × 量化系数、实测校准值、容差 |
 | `ci/questions_bench.json` | 基准题集，当前 30 题（中文 20 + 英文 10） |
 | `ci/check_layers.py` + `ci/layers.json` | 分层冻结：依赖方向静态检查与现状违规基线（ratchet） |
@@ -20,7 +20,7 @@
 
 算子/模型基准的指标口径、业界对照与测量规范见 `docs/benchmark.md`。
 
-四档共用的四个阶段（`STAGES`）：
+各档共用的四个阶段（`STAGES`）：
 
 ```
 build  → ops → model → params
@@ -64,15 +64,16 @@ python3 ci/ci.py fetch --quant q6_k_m
 
 任何**正常执行**（非 `--dry-run` / `config` / `backends`）都会打印矩阵、逐项结果、汇总，并写报告；退出码仅在存在 `FAIL` 时为 1。
 
-## 4. 四档矩阵
+## 4. 五档矩阵
 
 配置见 `ci/config.json:profiles`。各档 `devices` 是待跑设备类型列表（支持 `cuda` / `metal` / `cpu`），运行时按 `lhm-duma-smoke` 探测到的可用后端过滤，未探测到的类型跳过并告警，过滤后为空回退 `auto`；`auto` 仍可选（引擎自动选最适配后端），`all` 表示探测到的全部后端。`--devices` 可覆盖 profile 设置。
 
 | 档 | stages | clients | quants | devices | questions | param_cases | ops |
 |---|---|---|---|---|---|---|---|
 | `base` | build, model | cli | q4_k_m | auto | 2 | 无 | 否 |
-| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal, cpu | 2 | 2 个 | 否 |
-| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal, cpu | 10（7 中 3 英） | 5 个 | 是 |
+| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal | 5 | 2 个 | 否 |
+| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal | 10（7 中 3 英） | 4 个 | 是 |
+| `high` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m, q8_0 | cuda, metal, cpu | 20（13 中 7 英） | 6 个 | 是 |
 | `full` | build, ops, model, params | cli, server | 8 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 9 个 | 是 |
 
 full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s`。
@@ -82,8 +83,9 @@ full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6
 | 档 | model cases | params cases | 说明 |
 |---|---|---|---|
 | base | 1 | 0 | 2 题（`devices=auto`） |
-| fast | 12 | 4 | 2 题（cuda、metal、cpu 三种设备；params 跑 greedy_base、spec_once） |
-| mid | 36 | 10 | 每题 10 个问题（cuda、metal、cpu 三种设备） |
+| fast | 8 | 4 | 5 题（cuda、metal 两种设备；params 跑 greedy_base、spec_once） |
+| mid | 24 | 8 | 每题 10 个问题（cuda、metal 两种设备；params 跑 4 个 case） |
+| high | 48 | 12 | 每题 20 个问题（cuda、metal、cpu 三种设备；params 跑 6 个 case） |
 | full | 96 | 18 | 每题 30 个问题（cuda、metal、cpu 三种设备） |
 
 `--dry-run` 输出示例（mid）：
@@ -91,10 +93,10 @@ full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6
 ```
 tier=mid  stages=build,ops,model,params
 models=qwen3.5-4b[hf=Qwen/Qwen3.5-4B ... quants=q4_k_m,q6_k_m], gemma4-e2b-it[hf=google/gemma-4-E2B-it ... quants=q4_k_m,q6_k_m]
-quants=q4_k_m,q5_k_m,q6_k_m  clients=cli,server  devices=auto
+quants=q4_k_m,q5_k_m,q6_k_m  clients=cli,server  devices=cuda,metal
 questions=10 (题集 30, 中/英 20/10; 取题 中/英 7/3; request=10, balanced=True)  models_dir=~/.lhm/models
-param_cases=greedy_base,spec_once,sampling_low,sampling_mid,sampling_high  params_clients=cli,server  params_devices=auto
-model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
+param_cases=greedy_base,spec_once,sampling_low,sampling_mid  params_clients=cli,server  params_devices=auto
+model cases=24  params cases=8  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 ```
 
 ## 5. 子命令与执行范围
@@ -103,7 +105,7 @@ model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 
 | 值 | 含义 |
 |---|---|
-| `base` / `fast` / `mid` / `full` | 按 profile 的 `stages` 依次执行整档 |
+| `base` / `fast` / `mid` / `high` / `full` | 按 profile 的 `stages` 依次执行整档 |
 | `benchmark` | 复合入口：`build + ops`（编译 + 单测 + e2e，再跑算子基准），配置取 `profiles.benchmark` |
 | `build` / `ops` / `model` / `params` | 只执行单个阶段，配置默认取 `--tier`（缺省 `fast`） |
 | `fetch` | 只为 `quants` 列表准备模型，不跑任何阶段 |
@@ -112,8 +114,8 @@ model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 
 范围控制：
 
-- `--tier <档>`：单阶段执行时选用哪一档的配置；**对四档 step 无效**（step 自身决定档位）。
-- `--only build,model`：覆盖 profile 的阶段列表，可与四档 step 组合，例如 `ci.py fast --only model`。
+- `--tier <档>`：单阶段执行时选用哪一档的配置；**对整档 step 无效**（step 自身决定档位）。
+- `--only build,model`：覆盖 profile 的阶段列表，可与整档 step 组合，例如 `ci.py fast --only model`。
 - `--dry-run`：只打印矩阵，不执行、不写报告。
 - `--profile NAME`（或环境变量 `LHM_CI_PROFILE`）：只影响报告里的 profile 标签，不影响判据。workflow 用 `github-macos-14` / `self-hosted-models` 区分来源。
 
@@ -132,7 +134,7 @@ model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 
 #### 冻结线（freeze 组）
 
-后续分层改造（KernelTable / 图 IR / 粒度统一）的**回退基线**，四档共用，随 `build` 阶段自动执行，报告中以 `freeze/` 分组：
+后续分层改造（KernelTable / 图 IR / 粒度统一）的**回退基线**，各档共用，随 `build` 阶段自动执行，报告中以 `freeze/` 分组：
 
 | 项 | 判据 | 受控更新 |
 |---|---|---|
@@ -232,7 +234,7 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 - `same_as`：输出必须与参照 case 逐字一致（例如 `spec_once` / `topk1_argmax` 参照 `greedy_base`）。
 - 只校验输出可解码（乱码、非字符串、生成 0 token）；截断/复读判据留给真实模型的 model 阶段。
 
-内置 9 个 case（见 `config.json:param_cases`）：`greedy_base`、`spec_once`、`greedy_spec_draft8`、`spec_stochastic`、`sampling_low/mid/high`（三档采样）、`nucleus_tight`、`topk1_argmax`。mid 跑前 5 个，full 跑全部。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）。
+内置 9 个 case（见 `config.json:param_cases`）：`greedy_base`、`spec_once`、`greedy_spec_draft8`、`spec_stochastic`、`sampling_low/mid/high`（三档采样）、`nucleus_tight`、`topk1_argmax`。mid 跑 `greedy_base, spec_once, sampling_low, sampling_mid`（4 个），high 跑前 6 个（mid 的 4 个加 `greedy_spec_draft8, spec_stochastic`），full 跑全部。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）。
 
 server 与 cli 均支持 `-repeat_penalty` / `-repeat_last_n` 并下发
 `SampleParams`；`Engine::generate` 在 `rep_on` 为真时关闭 `spec_on`
@@ -341,7 +343,7 @@ hf_reachable(3s, 该模型 hf_repo) ── 通 ─→ hf download --local-dir ~/
 | 参数 | 说明 |
 |---|---|
 | `step` | 必填，见 §5 |
-| `--tier {base,fast,mid,full}` | 单阶段执行时取哪一档配置 |
+| `--tier {base,fast,mid,high,full}` | 单阶段执行时取哪一档配置 |
 | `--only a,b` | 覆盖 profile 的阶段列表 |
 | `--dry-run` | 只打印矩阵 |
 | `--profile NAME` / `LHM_CI_PROFILE` | 报告里的 profile 标签 |
