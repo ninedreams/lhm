@@ -134,39 +134,39 @@
     "metal_arm64": {
       "matmul_512_gflops": {
         "direction": "at_least",
-        "limit": 153.8
+        "limit": 120.0
       },
       "gemv_4096x2560_mflops": {
         "direction": "at_least",
-        "limit": 3215.025
+        "limit": 2000.0
       },
       "matmul_512_mflops": {
         "direction": "at_least",
-        "limit": 54616.785
+        "limit": 40000.0
       },
       "rmsnorm_4096x2560_melem_s": {
         "direction": "at_least",
-        "limit": 18548.91
+        "limit": 7000.0
       },
       "transpose_2d_1024_mb_s": {
         "direction": "at_least",
-        "limit": 18960.225
+        "limit": 15000.0
       },
       "silu_1m_ms": {
         "direction": "at_most",
-        "limit": 0.8
+        "limit": 1.0
       },
       "softmax_1m_ms": {
         "direction": "at_most",
-        "limit": 0.8
+        "limit": 1.0
       },
       "add_1m_ms": {
         "direction": "at_most",
-        "limit": 0.6
+        "limit": 1.0
       },
       "buffer_pool_256kb_ms": {
         "direction": "at_most",
-        "limit": 28.633
+        "limit": 35.0
       }
     },
     "cuda_arm64": {

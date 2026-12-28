@@ -574,10 +574,15 @@ bool GraphBuilder::check_shapes() {
         } else if (auto* p = std::get_if<QsaAttrs>(&nd.attrs)) {
             const int64_t q  = (int64_t)p->NH * 2 * p->HD;
             const int64_t kv = (int64_t)p->NK * p->HD;
+            // k_qsa 会读取 in(c, 3)（indexer 输入）并解引用 index_qk_proj，
+            // finalize 必须把这些前提全部校验掉，否则 3 输入图会越界访问。
             ok = p->NH > 0 && p->NK > 0 && p->HD > 0 && p->idm > 0 &&
-                 p->nih > 0 && p->ratio > 0 && nd.inputs.size() >= 3 &&
+                 p->nih > 0 && p->ratio > 0 && nd.inputs.size() >= 4 &&
                  i0 >= q && cap(g, nd.inputs[1]) >= kv &&
-                 cap(g, nd.inputs[2]) >= kv && o0 >= (int64_t)p->NH * p->HD;
+                 cap(g, nd.inputs[2]) >= kv &&
+                 p->index_qk_proj != nullptr &&
+                 cap(g, nd.inputs[3]) >= p->index_qk_proj->cols &&
+                 o0 >= (int64_t)p->NH * p->HD;
         }
         if (!ok)
             return fail(at + ": 形状/attrs 与槽位容量不符 (i0=" +

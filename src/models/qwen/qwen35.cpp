@@ -1336,8 +1336,10 @@ public:
             } else {
                 think_buf_.clear();  // think 闭合：缓冲内容整体丢弃
             }
-            pos       = p + (in_think_ ? sizeof(kThinkClose) - 1
-                                       : sizeof(kThinkOpen) - 1);
+            // kThinkOpen/kThinkClose 是 const char*：sizeof 得到指针宽度而非
+            // 标签长度（64-bit 上 sizeof(kThinkClose)-1==7，会漏掉 '>'）。
+            pos       = p + (in_think_ ? std::strlen(kThinkClose)
+                                       : std::strlen(kThinkOpen));
             in_think_ = !in_think_;
             if (!in_think_) think_buf_.clear();
         }
