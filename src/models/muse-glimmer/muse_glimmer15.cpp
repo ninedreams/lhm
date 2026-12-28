@@ -49,12 +49,8 @@ ModelConfig MuseGlimmer::parse_config(const LmfReader& lmf) const {
 // ---------------------------------------------------------------------------
 bool MuseGlimmer::init(const ModelConfig& cfg, const std::string& backend) {
     cfg_ = cfg;
-    const duma::BackendKind kind = kernels::probe(backend.c_str());
+    const duma::BackendKind kind = probe_backend(backend, "muse_glimmer");
     const auto& cap = kernels::cap(kind);
-    LHM_INFO("muse_glimmer::init: backend={} kind={} available={} resident={} "
-             "dtypes={:#x}", backend, (int)kind,
-             cap.available ? "true" : "false",
-             cap.device_resident ? "true" : "false", cap.gemv_dtypes);
     if (!cap.available) {
         LHM_ERROR("muse_glimmer::init: 后端 '{}' 不可用", backend);
         return false;
@@ -131,11 +127,9 @@ bool MuseGlimmer::init(const ModelConfig& cfg, const std::string& backend) {
 
     // RoPE 表：sliding 层按位置刷新（theta = rope_theta，全 hd 旋转）；
     // full 层 NoPE → 恒等表（cos=1 / sin=0）。
-    rope_cos_.assign((size_t)(hd / 2), 0.f);
-    rope_sin_.assign((size_t)(hd / 2), 0.f);
+    rope_.configure(hd / 2, hd, (float)c.rope_theta);
     rope_cos_none_.assign((size_t)(hd / 2), 1.f);
     rope_sin_none_.assign((size_t)(hd / 2), 0.f);
-    rope_pos_ = -1;
 
     LHM_INFO("muse_glimmer::init: {} layers ({} full / {} sliding), "
              "hidden={} heads={}/{} head_dim={} inter={} window={}",
@@ -158,9 +152,7 @@ bool MuseGlimmer::load_weights(const LmfReader& lmf) {
     const int nk = c.n_kv_heads;
     const int hd = c.head_dim;
 
-    LHM_DEBUG("muse_glimmer: register weights {} MB", lmf.mmap_size() >> 20);
-    if (kernels::selected() != duma::BackendKind::Cpu)
-        kernels::register_weights(lmf.mmap_base(), lmf.mmap_size());
+    register_weight_mmap(lmf);
 
     embed_ = find_wmat(lmf, "model.embed_tokens.weight");
     if (embed_.rows < c.vocab_size || embed_.cols != H) {
@@ -351,9 +343,9 @@ void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             ap.v_cache  = L.v_cache.data();
             // sliding 层：旋转 RoPE；full 层：NoPE 恒等表
             ap.rope_cos = L.full_attn ? rope_cos_none_.data()
-                                      : rope_cos_.data();
+                                      : rope_.cos();
             ap.rope_sin = L.full_attn ? rope_sin_none_.data()
-                                      : rope_sin_.data();
+                                      : rope_.sin();
             ap.window   = L.full_attn ? 0 : c.sliding_window;
             ap.softcap  = 0.f;
             ap.q_gate   = false;    // 无 [q|gate] 交织投影
@@ -443,15 +435,17 @@ void MuseGlimmer::build_compute_graph() {
                  g.pool().num_slots());
     }
 
-    host_kind_ = kernels::gemv_active(duma::BackendKind::Metal)
-                     ? duma::BackendKind::Metal
-                     : duma::BackendKind::Cpu;
+    host_kind_ = select_host_kind();
     decode_exec_ = std::make_unique<kernels::HostGraphExecutor>(
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
     body_exec_ = std::make_unique<kernels::HostGraphExecutor>(
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
-    tail_exec_ = std::make_unique<kernels::HostGraphExecutor>(
-        *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+    tail_.configure(lm_head_, cfg_.hidden_size, cfg_.vocab_size,
+                    (float)cfg_.final_logit_softcapping,
+                    (float)cfg_.output_multiplier,
+                    std::make_unique<kernels::HostGraphExecutor>(
+                        *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_),
+                    "muse_glimmer");
     if (!decode_exec_->freeze_plan(decode_graph_) ||
         !body_exec_->freeze_plan(body_graph_)) {
         LHM_ERROR("muse_glimmer: kernel 计划冻结失败（后端 {}）",
@@ -463,45 +457,11 @@ void MuseGlimmer::build_compute_graph() {
              host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
 }
 
-// 批量 LMHead 尾图：n 行 fnorm → (n, vocab) logits（Gemm + scale + softcap）
-void MuseGlimmer::build_gemm_tail(int n) {
-    ComputeGraph& g = tail_graph_;
-    g.clear();
-    GraphBuilder b(g);
-    MatAttrs m;
-    m.weight = &lm_head_;
-    m.rows   = (uint32_t)lm_head_.rows;
-    m.cols   = (uint32_t)lm_head_.cols;
-    m.n      = n;
-    m.softcap = (float)cfg_.final_logit_softcapping;
-    m.logit_scale = (float)cfg_.output_multiplier;
-    const int X = b.alloc((size_t)n * cfg_.hidden_size);
-    b.mark_external_input(X);
-    const int Y = b.alloc((size_t)n * cfg_.vocab_size);
-    b.add_node(OpType::Gemm, {X}, {Y}, m);
-    if (!b.finalize(false)) {
-        LHM_ERROR("muse_glimmer: 批量 LMHead 尾图 finalize 失败: {}", b.error());
-        tail_n_ = 0;
-        return;
-    }
-    tail_x_slot_   = X;
-    tail_out_slot_ = Y;
-    tail_n_        = n;
-    if (tail_exec_ && !tail_exec_->freeze_plan(tail_graph_)) {
-        LHM_ERROR("muse_glimmer: 批量 LMHead 尾图 kernel 计划冻结失败");
-        tail_n_ = 0;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // forward
 // ---------------------------------------------------------------------------
 void MuseGlimmer::ensure_rope(int pos) {
-    if (rope_pos_ == pos) return;
-    const int hd = cfg_.head_dim;
-    ops::rope_tables(pos, hd / 2, hd, (float)cfg_.rope_theta,
-                     rope_cos_.data(), rope_sin_.data());
-    rope_pos_ = pos;
+    rope_.ensure(pos);
 }
 
 bool MuseGlimmer::graph_forward(int token, int pos, float* logits,
@@ -521,8 +481,8 @@ bool MuseGlimmer::graph_forward(int token, int pos, float* logits,
     ExecContext ctx;
     ctx.token      = token;
     ctx.pos        = pos;
-    ctx.rope_cos   = rope_cos_.data();
-    ctx.rope_sin   = rope_sin_.data();
+    ctx.rope_cos   = rope_.cos();
+    ctx.rope_sin   = rope_.sin();
     ctx.logits     = logits;
     ctx.vocab_size = c.vocab_size;
 
@@ -541,63 +501,15 @@ bool MuseGlimmer::graph_forward(int token, int pos, float* logits,
     return true;
 }
 
-bool MuseGlimmer::graph_lm_head_batch(const float* X, int n, float* Y) {
-    const ModelConfig& c = cfg_;
-    if (n <= 0 || !Y) return false;
-    if (tail_n_ != n || !tail_exec_) build_gemm_tail(n);
-    if (tail_n_ != n || !tail_exec_ || tail_x_slot_ < 0) return false;
-    std::memcpy(tail_graph_.pool().ptr(tail_x_slot_), X,
-                sizeof(float) * (size_t)n * (size_t)c.hidden_size);
-    ExecContext ctx;
-    ctx.token      = 0;
-    ctx.pos        = 0;
-    ctx.rope_cos   = rope_cos_.data();
-    ctx.rope_sin   = rope_sin_.data();
-    ctx.logits     = nullptr;
-    ctx.vocab_size = 0;
-    graph_dev_failed_ = false;
-    if (!tail_graph_.execute(*tail_exec_, ctx)) return false;
-    if (graph_dev_failed_) {
-        graph_dev_failed_ = false;
-        LHM_ERROR("muse_glimmer: 批量 LMHead 尾图执行失败");
-        return false;
-    }
-    std::memcpy(Y, tail_graph_.pool().ptr(tail_out_slot_),
-                sizeof(float) * (size_t)n * (size_t)c.vocab_size);
-    return true;
-}
-
 std::vector<float> MuseGlimmer::forward(const std::vector<int>& tokens,
                                         int pos) {
-    const ModelConfig& c = cfg_;
-    std::vector<float> logits;
-    if (tokens.empty()) return logits;
-    if (!graph_ready_) {
-        LHM_ERROR("muse_glimmer::forward: 计算图未构建，无法执行");
-        return logits;
-    }
     LHM_TRACE("muse_glimmer::forward: {} tokens @ pos {} (backend={})",
               tokens.size(), pos,
               host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
-
-    logits.resize((size_t)c.vocab_size);
-    for (size_t ti = 0; ti + 1 < tokens.size(); ++ti) {
-        const int tok = tokens[ti];
-        const int p   = pos + (int)ti;
-        if (!graph_forward(tok, p, nullptr, nullptr)) {
-            LHM_ERROR("muse_glimmer::forward: 前缀 token {} @pos {} 图执行失败",
-                      tok, p);
-            return {};
-        }
-    }
-    const int last = tokens.back();
-    const int lp   = pos + (int)tokens.size() - 1;
-    if (!graph_forward(last, lp, logits.data(), nullptr)) {
-        LHM_ERROR("muse_glimmer::forward: token {} @pos {} 图执行失败",
-                  last, lp);
-        return {};
-    }
-    return logits;
+    return forward_tokens(tokens, pos, "muse_glimmer",
+                          [&](int tok, int p, float* out) {
+                              return graph_forward(tok, p, out, nullptr);
+                          });
 }
 
 std::vector<float> MuseGlimmer::forward_all(const std::vector<int>& tokens,
@@ -629,7 +541,11 @@ std::vector<float> MuseGlimmer::forward_all(const std::vector<int>& tokens,
         }
     }
     logits.resize((size_t)n_last * c.vocab_size);
-    if (!graph_lm_head_batch(fnorms.data(), n_last, logits.data())) {
+    ExecContext tail_ctx;
+    tail_ctx.rope_cos = rope_.cos();
+    tail_ctx.rope_sin = rope_.sin();
+    if (!tail_.run(fnorms.data(), n_last, logits.data(), tail_ctx,
+                   &graph_dev_failed_)) {
         LHM_ERROR("muse_glimmer::forward_all: 批量 LMHead 尾图失败");
         return {};
     }
@@ -638,15 +554,10 @@ std::vector<float> MuseGlimmer::forward_all(const std::vector<int>& tokens,
 
 bool MuseGlimmer::supports_speculative() const {
     if (kernels::device_resident(kernels::selected())) return false;
-    if (!graph_ready_ || !body_exec_ || !tail_exec_ ||
+    if (!graph_ready_ || !body_exec_ || !tail_.ready() ||
         !body_exec_->plan_ready())
         return false;
-    const duma::KernelTable& t = duma::KernelTable::instance();
-    for (const auto& nd : body_graph_.nodes()) {
-        const duma::KernelEntry* e = t.get(kernels::op_id(nd.op), host_kind_);
-        if (!e || !e->cap.snapshot_safe) return false;
-    }
-    return true;
+    return snapshot_safe_all(body_graph_, host_kind_);
 }
 
 // ---------------------------------------------------------------------------
@@ -667,8 +578,8 @@ int64_t MuseGlimmer::runtime_memory() const {
         return (int64_t)g.pool().total_elems() * (int64_t)sizeof(float);
     };
     bytes += graph_bytes(decode_graph_) + graph_bytes(body_graph_) +
-             graph_bytes(tail_graph_);
-    bytes += f32bytes(rope_cos_) + f32bytes(rope_sin_) +
+             graph_bytes(tail_.graph());
+    bytes += (int64_t)rope_.bytes() +
              f32bytes(rope_cos_none_) + f32bytes(rope_sin_none_);
     return bytes;
 }
@@ -678,30 +589,6 @@ int64_t MuseGlimmer::ctx_kv_bytes_per_token(const ModelConfig& c) const {
     // 所有层独立 KV cache（f32），每 token K + V 各一条
     return (int64_t)c.n_layers * 2 * (int64_t)c.n_kv_heads *
            (int64_t)c.head_dim * (int64_t)sizeof(float);
-}
-
-// ---------------------------------------------------------------------------
-// kernels::Host：转发到 ModelBase 通用能力
-// ---------------------------------------------------------------------------
-void MuseGlimmer::host_gemv(const WMat& w, const float* x, float* y) const {
-    wgemv(w, x, y);
-}
-void MuseGlimmer::host_gemv_perm(const WMat& w, const int32_t* perm,
-                                 int64_t rows, const float* x,
-                                 float* y) const {
-    wgemv_rows_perm(w, perm, rows, x, y);
-}
-MuseGlimmer::WMat MuseGlimmer::host_wmat_rows(const WMat& w, int64_t off,
-                                              int64_t rows) const {
-    return rows_slice(w, off, rows);
-}
-void MuseGlimmer::host_gemv2(const WMat& w1, const WMat& w2, const float* x,
-                             float* y1, float* y2) const {
-    wgemv2(w1, w2, x, y1, y2);
-}
-void MuseGlimmer::host_gemm(const WMat& w, const float* X, int n,
-                            float* Y) const {
-    wgemm(w, X, n, Y);
 }
 
 } // namespace lhm

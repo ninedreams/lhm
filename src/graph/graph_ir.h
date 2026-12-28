@@ -20,11 +20,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <variant>
 #include <vector>
 
 #include "duma/memory_plane.h"
+#include "duma/ops.h"
 
 namespace lhm {
 
@@ -44,6 +46,9 @@ using WMat = WeightRef;
 // ---------------------------------------------------------------------------
 // 算子词汇表（图节点 IR 粒度；L0 kernel 粒度见 duma::OpCode）
 // ---------------------------------------------------------------------------
+// 通用算子词汇表：只收录跨架构可复用的 BLAS/注意力/逐元素原语。
+// 单架构 fused 算子不进本表，由 L3 经 OpType::Extension 自注册扩展算子
+// （见 ExtensionOp）；L1/L2 因此无需随新模型改动。
 enum class OpType : uint8_t {
     RMSNorm,          // x * rsqrt(mean(x²)+eps) * (1+w) 或 plain *w
     ResidualAdd,      // x += out（in-place）
@@ -54,26 +59,21 @@ enum class OpType : uint8_t {
     DeltaNetStep,     // conv1d + recurrent delta rule + gated norm
     SwiGLU,           // out[i] = silu(gate[i]) * up[i]
     LMHead,           // hidden → logits (vocab,)（可带 logit softcapping）
-    GeGLU,            // out[i] = gelu_tanh(a[i]) * b[off_b + i]（Gemma4 MLP/PLE）
+    GeGLU,            // out[i] = gelu_tanh(a[i]) * b[off_b + i]
     Scale,            // x[i] *= s（in-place；layer_scalar）
-    PlePrepare,       // Gemma4 PLE：hidden → 逐层 PLE 输入向量 u
-    HcMix,            // Qwen4 超连接：grouped norm + 低秩门控混合
-    HcCombine,        // Qwen4 超连接：块输出按 inject 权重 scatter 回各流
-    MoeFfn,           // Qwen4 MoE：router top-k 专家 + shared expert
-    PleStep,          // Qwen4 PLE：n-gram 嵌入 → key/value 门 → 膨胀卷积
-    QsaAttn,          // Qwen4 QSA 稀疏注意力（indexer 选块 + 注意力）
+    Extension,        // L3 自注册的 fused 扩展算子（attrs 为不透明描述符）
 };
 
-// 算子总数（校验 / 覆盖率断言用；新增算子时必须保持与枚举同步）。
-constexpr uint8_t kOpTypeCount = 17;
+// 算子总数（校验 / 覆盖率断言用；新增通用算子时必须保持与枚举同步）。
+constexpr uint8_t kOpTypeCount = 12;
 
 // 稳定的算子名（图 dump / 诊断用），与 OpType 枚举顺序一一对应。
+// Extension 节点的名字来自 ExtensionOp::name，见 node_op_name()。
 inline const char* op_name(OpType op) {
     static const char* kNames[] = {
         "RMSNorm", "ResidualAdd", "Gemv", "Gemv2", "Gemm",
         "AttentionDecode", "DeltaNetStep", "SwiGLU", "LMHead",
-        "GeGLU", "Scale", "PlePrepare", "HcMix", "HcCombine", "MoeFfn",
-        "PleStep", "QsaAttn",
+        "GeGLU", "Scale", "Extension",
     };
     const auto i = static_cast<size_t>(op);
     return i < sizeof(kNames) / sizeof(kNames[0]) ? kNames[i] : "Unknown";
@@ -187,83 +187,24 @@ struct ScaleAttrs {         // Scale：x[i] *= s（in-place）
     int   n = 0;
     float s = 1.f;
 };
-struct PlePrepAttrs {       // Gemma4 PlePrepare
-    int   hidden = 0, ple_dim = 0, n_layers = 0;
-    float eps        = 1e-5f;
-    float pe_scale   = 1.f;    // sqrt(ple_dim)
-    float inv_sqrt_h = 1.f;    // 1/sqrt(hidden)
-    const float* norm_w     = nullptr;  // (ple_dim,)
-    const WeightRef* proj   = nullptr;  // (n_layers*ple_dim, hidden)
-};
-struct HcAttrs {            // Qwen4 超连接（HcMix / HcCombine）
-    int hidden = 0, hc = 0, low_rank = 0;
-    float eps = 1e-5f;
-    const float* norm_w   = nullptr;    // (hidden*hc,)
-    const WeightRef* down   = nullptr;  // (low_rank, hidden*hc)
-    const WeightRef* up     = nullptr;  // (hidden*hc, low_rank)
-    const WeightRef* inject = nullptr;  // (hc, hidden*hc)，可空
-};
-struct MoeAttrs {           // Qwen4 MoeFfn
-    int hidden = 0, inter = 0, n_experts = 0, top_k = 0;
-    const WeightRef* router    = nullptr;  // (E, H)
-    const WeightRef* gate_up   = nullptr;  // (E*2*I, H)，可空（分离时用 gate/up）
-    const WeightRef* gate      = nullptr;  // (E*I, H)
-    const WeightRef* up        = nullptr;  // (E*I, H)
-    const WeightRef* down      = nullptr;  // (E*I, H) 行序（第 e 个专家占 [e*I,(e+1)*I)）
-    const WeightRef* sh_gate_up = nullptr; // shared expert（可空）
-    const WeightRef* sh_gate   = nullptr;
-    const WeightRef* sh_up     = nullptr;
-    const WeightRef* sh_down   = nullptr;  // (H, SH)
-    const float* sh_gate_v     = nullptr;  // (H,) 共享专家 gate（标量门）
-    // ---- Gemma4 MoE 变体（默认值保持 Qwen4 语义）----------------------
-    const float* router_scale      = nullptr;  // (H,) router 输入缩放
-    float        router_inv_sqrt   = 0.f;      // 1/sqrt(H)
-    const float* pre_norm_w        = nullptr;  // (H,) 专家输入 plain norm 权重
-    float        eps               = 1e-6f;
-    const float* per_expert_scale  = nullptr;  // (E,) 每专家输出缩放
-    bool         gelu_gate         = false;    // true: gelu_tanh 门控
-};
-struct PleStepAttrs {       // Qwen4 PleStep
-    int hidden = 0, hc = 0, kw = 0, dil = 0, head_dim = 0, n_heads = 0;
-    float eps = 1e-5f;
-    const WeightRef* key     = nullptr;  // (hc*H, n_heads*head_dim)
-    const WeightRef* value   = nullptr;  // (H, n_heads*head_dim)
-    const float* norm_key    = nullptr;  // (H*hc,)
-    const float* norm_query  = nullptr;  // (H*hc,)
-    const float* norm_conv   = nullptr;  // (H*hc,)
-    const float* conv_w      = nullptr;  // (H*hc*kw,)
-    float* conv_hist         = nullptr;  // (hist_len, H*hc)
-    int hist_len = 0;
-};
-struct QsaAttrs {           // Qwen4 QsaAttn
-    int NH = 0, NK = 0, HD = 0, half = 0;
-    float scale = 0.f, eps = 1e-5f;
-    const float* q_norm_w = nullptr;
-    const float* k_norm_w = nullptr;
-    float* k_cache = nullptr;
-    float* v_cache = nullptr;
-    const float* rope_cos = nullptr;
-    const float* rope_sin = nullptr;
-    const WeightRef* index_qk_proj = nullptr;  // (nih*idm + idm, hidden)
-    const float* index_q_norm = nullptr;       // (idm,)
-    const float* index_k_norm = nullptr;       // (idm,)
-    float* idx_k_cache = nullptr;              // (max_ctx, idm)
-    const float* idx_rope_cos = nullptr;
-    const float* idx_rope_sin = nullptr;
-    int nih = 0, idm = 0, top_k = 0, ratio = 0;
+struct ExtensionOp;   // L3 自注册的扩展算子描述符（定义在 ComputeGraph 之后）
+
+struct ExtensionAttrs {
+    const ExtensionOp*      op     = nullptr;  // 扩展算子描述符（L3 静态对象）
+    const void*             params = nullptr;  // 参数视图（L1 不解释）
+    // 由 ExtensionOp::clone_params 拥有的参数副本：图节点生命周期内有效，
+    // 避免模型层在栈上构造参数后悬空；L1 只当不透明句柄传递。
+    std::shared_ptr<void>   owned;
 };
 
 using Attrs = std::variant<std::monostate, NormAttrs, ElemAttrs, MatAttrs,
                            AttnAttrs, DeltaAttrs, GluAttrs, ScaleAttrs,
-                           PlePrepAttrs, HcAttrs, MoeAttrs, PleStepAttrs,
-                           QsaAttrs>;
+                           ExtensionAttrs>;
 
 // attrs 的替代类型编号（0 = 未设置），供 finalize 校验 op ↔ attrs 匹配。
 constexpr int kAttrEmpty = 0, kAttrNorm = 1, kAttrElem = 2,
               kAttrMat = 3, kAttrAttn = 4, kAttrDelta = 5,
-              kAttrGlu = 6, kAttrScale = 7, kAttrPlePrep = 8,
-              kAttrHc = 9, kAttrMoe = 10, kAttrPleStep = 11,
-              kAttrQsa = 12;
+              kAttrGlu = 6, kAttrScale = 7, kAttrExtension = 8;
 inline int expected_attrs(OpType op) {
     switch (op) {
         case OpType::RMSNorm:         return kAttrNorm;
@@ -277,12 +218,7 @@ inline int expected_attrs(OpType op) {
         case OpType::DeltaNetStep:    return kAttrDelta;
         case OpType::GeGLU:           return kAttrGlu;
         case OpType::Scale:           return kAttrScale;
-        case OpType::PlePrepare:      return kAttrPlePrep;
-        case OpType::HcMix:
-        case OpType::HcCombine:       return kAttrHc;
-        case OpType::MoeFfn:          return kAttrMoe;
-        case OpType::PleStep:         return kAttrPleStep;
-        case OpType::QsaAttn:         return kAttrQsa;
+        case OpType::Extension:       return kAttrExtension;
     }
     return -1;
 }
@@ -389,6 +325,39 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// 扩展算子描述符：L1 只保留通用不变量，模型特有语义由 L3 注册时提供。
+// ---------------------------------------------------------------------------
+struct ExtensionOp {
+    const char* name = nullptr;                 // 稳定名字（dump/诊断）
+    std::vector<duma::OpCode> lower;            // L0 OpCode 投影（完备性校验）
+    bool      inplace       = false;            // 允许输出与输入同槽
+    StateKind state_kind    = StateKind::None;  // 图外状态类型
+    int       min_inputs    = 1;                // 通用结构下界
+    int       min_outputs   = 1;
+    bool      snapshot_safe = false;            // 投机安全性声明
+    // L3 提供的形状/attrs 校验；失败时把原因写入 err。
+    bool (*check_shapes)(const ComputeGraph& g, const GraphNode& nd,
+                         std::string* err) = nullptr;
+    // L3 提供的 host 执行函数（参数是 L2 的 kernels::Call*）。
+    bool (*kernel)(void* call) = nullptr;
+    // L3 提供的设备执行函数（可选；未注册则设备路径显式失败）。
+    bool (*device_kernel)(void* call) = nullptr;
+    // L3 提供的 attrs 摘要（稳定 dump，不含指针地址）。
+    std::string (*dump_attrs)(const void* params) = nullptr;
+    // L3 提供的参数深拷贝：图节点自持参数，调用方可安全使用栈上临时值。
+    std::shared_ptr<void> (*clone_params)(const void* params) = nullptr;
+};
+
+// 节点稳定名：Extension 节点取 L3 注册名，其余取通用算子名。
+inline const char* node_op_name(const GraphNode& nd) {
+    if (nd.op == OpType::Extension) {
+        if (const auto* p = std::get_if<ExtensionAttrs>(&nd.attrs))
+            if (p->op && p->op->name) return p->op->name;
+    }
+    return op_name(nd.op);
+}
+
+// ---------------------------------------------------------------------------
 // GraphBuilder：load 期构建 + finalize 校验
 // ---------------------------------------------------------------------------
 class GraphBuilder {
@@ -402,6 +371,18 @@ public:
                     StateRef state = {}) {
         return graph_->add_node(op, std::move(inputs), std::move(outputs),
                                 std::move(attrs), state);
+    }
+    // 追加 L3 扩展算子节点：L1 只接收描述符与不透明参数指针。
+    size_t add_extension(const ExtensionOp& op, std::vector<int> inputs,
+                         std::vector<int> outputs, const void* params,
+                         StateRef state = {}) {
+        std::shared_ptr<void> owned =
+            op.clone_params ? op.clone_params(params) : nullptr;
+        const void* p = owned ? owned.get() : params;
+        return graph_->add_node(OpType::Extension, std::move(inputs),
+                                std::move(outputs),
+                                ExtensionAttrs{&op, p, std::move(owned)},
+                                state);
     }
     void set_dev_mask(size_t node, unsigned mask) {
         graph_->set_dev_mask(node, mask);

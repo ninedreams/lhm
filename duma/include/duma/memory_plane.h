@@ -18,6 +18,46 @@
 
 namespace duma {
 
+// 页对齐 f32 缓冲：Apple Silicon 统一内存下，设备 gemv 的输入/输出
+// 必须位于 GPU 可访问的共享内存（页对齐基址 + 注册）。assign 时注册；
+// CPU 模式（注册失败）退化为普通堆缓冲，语义不变。
+// 与 MemoryPlane 一样，具体设备注册细节只出现在 L0 实现文件里。
+class SharedBuffer {
+public:
+    SharedBuffer() = default;
+    ~SharedBuffer();
+    SharedBuffer(const SharedBuffer&)            = delete;
+    SharedBuffer& operator=(const SharedBuffer&) = delete;
+    // 可移动：便于作为 std::vector<Layer> 成员（非拷贝，仅转移所有权）。
+    SharedBuffer(SharedBuffer&& o) noexcept;
+    SharedBuffer& operator=(SharedBuffer&& o) noexcept;
+
+    // 分配/复用 n 个 f32 并填充 v（容量足够时仅重填，不重新分配）。
+    void assign(size_t n, float v = 0.f);
+
+    size_t  size() const { return n_; }
+    float&  operator[](size_t i)       { return p_[i]; }
+    float   operator[](size_t i) const { return p_[i]; }
+    float*  data()       { return p_; }
+    const float* data() const { return p_; }
+    // 迭代器：兼容 std::fill(buf.begin(), buf.end(), v) 等既有用法。
+    float*       begin()       { return p_; }
+    float*       end()         { return p_ ? p_ + n_ : p_; }
+    const float* begin() const { return p_; }
+    const float* end()   const { return p_ ? p_ + n_ : p_; }
+
+private:
+    void destroy();
+
+    float* p_   = nullptr;
+    size_t n_   = 0;
+    size_t cap_ = 0;
+};
+
+// 等待挂起的共享内存设备写完成（CPU 读取设备输出前的同步点）。
+// 具体后端由 L0 实现决定；上层只表达"同步"语义。
+void flush_shared();
+
 class MemoryPlane {
 public:
     MemoryPlane() = default;

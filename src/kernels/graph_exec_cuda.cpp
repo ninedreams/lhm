@@ -79,8 +79,7 @@ bool DeviceGraphExecutor::finish(ExecContext& ctx) {
 bool DeviceGraphExecutor::capture(ComputeGraph& graph) {
     if (state_.recorded()) return true;
     if (!freeze_plan(graph)) return false;
-    if (!state_.rope_cos() || !state_.rope_sin() || !state_.position())
-        return false;
+    if (!state_.step_ready()) return false;
     duma::MemoryPlane& pool = graph.pool();
     if (pe_slot_ >= 0) {
         if (!state_.prepare_trial(pool.ptr(x_slot_), pool.ptr_dev(x_slot_),
@@ -95,9 +94,10 @@ bool DeviceGraphExecutor::capture(ComputeGraph& graph) {
     if (!state_.begin_capture()) return false;
     ExecContext ctx;
     ctx.pos          = -1;   // 试运行：跳过逐节点 DBG 日志
-    ctx.rope_cos_dev = state_.rope_cos();
-    ctx.rope_sin_dev = state_.rope_sin();
-    ctx.pos_dev      = state_.position();
+    const duma::StepRefs refs = state_.step_refs();
+    ctx.rope_cos_dev = refs.rope_cos;
+    ctx.rope_sin_dev = refs.rope_sin;
+    ctx.pos_dev      = refs.position;
     ctx.logits_dev   = pool.ptr_dev(logits_slot_);
     ctx.vocab_size   = vocab_size_;
     execute_all(graph, ctx);

@@ -8,6 +8,56 @@
 
 namespace duma {
 
+// 与 MemoryPlane::alloc 同一页对齐约定：Apple Silicon 真实页大小 16KB，
+// Metal register_shared 按 getpagesize() 做对齐检查；按 4096 对齐会让
+// 部分缓冲注册静默失败，其 gemv 每次回退 CPU（性能损失）。
+static void* alloc_shared(size_t n, size_t* cap_elems) {
+    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t bytes = ((n * sizeof(float) + ps - 1) / ps) * ps;
+    void* p = nullptr;
+    if (posix_memalign(&p, ps, bytes) != 0 || !p) std::abort();
+    metal::register_shared(p, bytes);
+    *cap_elems = bytes / sizeof(float);
+    return p;
+}
+
+SharedBuffer::~SharedBuffer() { destroy(); }
+SharedBuffer::SharedBuffer(SharedBuffer&& o) noexcept
+    : p_(o.p_), n_(o.n_), cap_(o.cap_) {
+    o.p_ = nullptr;
+    o.n_ = o.cap_ = 0;
+}
+SharedBuffer& SharedBuffer::operator=(SharedBuffer&& o) noexcept {
+    if (this != &o) {
+        destroy();
+        p_   = o.p_;
+        n_   = o.n_;
+        cap_ = o.cap_;
+        o.p_ = nullptr;
+        o.n_ = o.cap_ = 0;
+    }
+    return *this;
+}
+
+void SharedBuffer::assign(size_t n, float v) {
+    if (n > cap_) {
+        destroy();
+        p_   = (float*)alloc_shared(n, &cap_);
+    }
+    n_ = n;
+    float* q = p_;
+    for (size_t i = 0; i < n; ++i) q[i] = v;
+}
+
+void SharedBuffer::destroy() {
+    if (p_) metal::unregister_shared(p_);
+    std::free(p_);
+    p_ = nullptr;
+    n_ = cap_ = 0;
+}
+
+void flush_shared() { metal::flush(); }
+
 int MemoryPlane::alloc(size_t elems) {
     Slot s;
     s.elems = elems;

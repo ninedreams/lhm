@@ -176,7 +176,9 @@ struct MoeParams {
     // 可选后端 gemv 派发回调（k_moe 注入 gemv_dispatch，让专家投影走
     // Metal/CUDA；nullptr = 走 host.host_gemv CPU 参考路径）。
     // 回调异步语义：调用后结果可能尚未就绪，CPU 读结果前须 flush
-    // （moe_ffn 内部在有回调时按批调用 duma::metal::flush()）。
+    // （moe_ffn 内部在有回调时按批调用 duma::flush_shared()）。
+    // 回调本身由 L2 注入（Metal 融合实现见 kernels/fused_backend.cpp），
+    // 模型层不感知具体后端。
     using GemvFn = void (*)(const void* ctx, const WeightRef& w,
                             const float* x, float* y);
     GemvFn       gemv_fn           = nullptr;

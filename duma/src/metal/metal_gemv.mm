@@ -1198,6 +1198,10 @@ kernel void gpu_attn_combine(const device float* qbuf [[buffer(0)]],
 id<MTLComputePipelineState> pipe(const char* fn) {
     MetalCtx& c = ctx();
     if (!c.ok) return nil;
+    // 调用方通常在 g_mutex 之外取 pipeline；c.pipes 是共享 std::map，
+    // 用独立互斥量保护（与 g_mutex 无反向嵌套），避免并发首次编译竞争。
+    static std::mutex pipe_m;
+    std::lock_guard<std::mutex> lk(pipe_m);
     auto it = c.pipes.find(fn);
     if (it != c.pipes.end()) return it->second;
     id<MTLFunction> f = [c.lib newFunctionWithName:[NSString stringWithUTF8String:fn]];

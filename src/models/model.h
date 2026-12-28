@@ -317,6 +317,11 @@ public:
         };
         return std::make_unique<Passthrough>();
     }
+    // 跨 token 增量匹配 <think> / </think> 的流式过滤器（Qwen 家族共用）。
+    // start_in_think=true：prompt 已预填开标签，输出从 think 段内开始；
+    // think 段内容整体缓冲，闭合则丢弃，未闭合（截断）在 flush 时回吐。
+    static std::unique_ptr<StreamFilter> make_think_tag_filter(
+        bool start_in_think = false);
 };
 
 } // namespace lhm

@@ -25,92 +25,28 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <cstdlib>
 #include <memory>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
+#include "duma/memory_plane.h"
 #include "graph/graph_ir.h"
+#include "kernels/kernel_host.h"
 #include "models/model.h"
 #include "models/thread_pool.h"
 #include "quant/quant.h"
-#include "duma/cuda_gemv.h"
-#include "duma/metal_gemv.h"
+#include "duma/kernel_table.h"
+#include "duma/state_manager.h"
 
 namespace lhm {
 
-// 页对齐 f32 缓冲：Apple Silicon 统一内存下，Metal gemv 的输入/输出
-// 必须位于 GPU 可访问的共享内存（页对齐基址 + 注册）。assign 时注册；
-// CPU 模式（注册失败）退化为普通堆缓冲，语义不变。
-class FBuf {
-public:
-    FBuf() = default;
-    ~FBuf() { destroy(); }
-    FBuf(const FBuf&)            = delete;
-    FBuf& operator=(const FBuf&) = delete;
-    // 可移动：便于作为 std::vector<Layer> 成员（非拷贝，仅转移所有权）。
-    FBuf(FBuf&& o) noexcept : p_(o.p_), n_(o.n_), cap_(o.cap_) {
-        o.p_ = nullptr;
-        o.n_ = 0;
-        o.cap_ = 0;
-    }
-    FBuf& operator=(FBuf&& o) noexcept {
-        if (this != &o) {
-            destroy();
-            p_   = o.p_;
-            n_   = o.n_;
-            cap_ = o.cap_;
-            o.p_ = nullptr;
-            o.n_ = 0;
-            o.cap_ = 0;
-        }
-        return *this;
-    }
+namespace kernels { class DeviceGraphExecutor; class HostGraphExecutor; }
 
-    // 分配/复用 n 个 f32 并填充 v（容量足够时仅重填，不重新分配）。
-    void assign(size_t n, float v = 0.f) {
-        if (n > cap_) {
-            destroy();
-            // 注意：Apple Silicon 页大小为 16KB，Metal register_shared 按
-            // getpagesize() 做对齐检查，必须按真实页大小对齐分配。
-            const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-            const size_t bytes = ((n * sizeof(float) + ps - 1) / ps) * ps;
-            void* p = nullptr;
-            if (posix_memalign(&p, ps, bytes) != 0 || !p)
-                std::abort();
-            p_   = (float*)p;
-            cap_ = bytes / sizeof(float);
-            duma::metal::register_shared(p_, bytes);
-        }
-        n_ = n;
-        float* q = p_;
-        for (size_t i = 0; i < n; ++i) q[i] = v;
-    }
-
-    size_t  size() const { return n_; }
-    float&  operator[](size_t i)       { return p_[i]; }
-    float   operator[](size_t i) const { return p_[i]; }
-    float*  data()       { return p_; }
-    const float* data() const { return p_; }
-    // 迭代器：兼容 std::fill(buf.begin(), buf.end(), v) 等既有用法。
-    float*       begin()       { return p_; }
-    float*       end()         { return p_ ? p_ + n_ : p_; }
-    const float* begin() const { return p_; }
-    const float* end()   const { return p_ ? p_ + n_ : p_; }
-
-private:
-    void destroy() {
-        if (p_) duma::metal::unregister_shared(p_);
-        std::free(p_);
-        p_ = nullptr;
-        n_ = cap_ = 0;
-    }
-
-    float* p_   = nullptr;
-    size_t n_   = 0;
-    size_t cap_ = 0;
-};
+// 页对齐共享 f32 缓冲由 L0 duma::SharedBuffer 承担（含 Metal 共享内存
+// 注册细节）；模型层只依赖通用内存抽象，不出现裸设备 API。
+using FBuf = duma::SharedBuffer;
 
 // 点积 a[0:n) · b[0:n)：
 //   - arm64：NEON 双累加器 8-lane FMA；
@@ -159,7 +95,7 @@ inline float dot_f32(const float* a, const float* b, int64_t n) {
 #endif
 }
 
-class ModelBase : public Model {
+class ModelBase : public Model, public kernels::Host {
 public:
     // 零拷贝权重矩阵：(rows, cols)，dtype 为 lmf 原始码（0=f32, 1=f16,
     // 8=q8_0, 9=q4_0, 10..15=K-quant）。data 指向 lmf mmap 内存。
@@ -172,10 +108,70 @@ public:
     // 边界上（load 期已保证 rows 行宽是块大小整数倍）。
     static WMat rows_slice(const WMat& w, int64_t off, int64_t rows);
 
+    // ---- kernels::Host：注册式 kernel 的统一 host 侧能力 ---------------
+    // 由 ModelBase 一次实现，所有图化模型无需再逐行转发。
+    void host_gemv(const WMat& w, const float* x, float* y) const override {
+        wgemv(w, x, y);
+    }
+    void host_gemv_perm(const WMat& w, const int32_t* perm, int64_t rows,
+                        const float* x, float* y) const override {
+        wgemv_rows_perm(w, perm, rows, x, y);
+    }
+    WMat host_wmat_rows(const WMat& w, int64_t off,
+                        int64_t rows) const override {
+        return rows_slice(w, off, rows);
+    }
+    void host_gemv2(const WMat& w1, const WMat& w2, const float* x,
+                    float* y1, float* y2) const override {
+        wgemv2(w1, w2, x, y1, y2);
+    }
+    void host_gemm(const WMat& w, const float* X, int n,
+                   float* Y) const override {
+        wgemm(w, X, n, Y);
+    }
+    ThreadPool& host_pool() const override { return pool(); }
+
+    // think 开关由 Engine 统一下发，支持的模型覆盖 supports_think() 返回 true。
+    void set_think_enabled(bool on) override { think_on_ = on; }
+    // 计算图稳定快照：模型只需声明主 decode 图（未构建返回 nullptr）。
+    std::string dump_compute_graph() const override;
+
 protected:
+    virtual const ComputeGraph* main_decode_graph() const { return nullptr; }
+
+    // ---- 通用生命周期/加载样板 -------------------------------------------
+    // init 期按后端名探测一次能力（KernelTable 唯一状态源）并打日志；
+    // 设备驻留契约由各模型按自身是否提供设备执行器判定。
+    duma::BackendKind probe_backend(const std::string& backend,
+                                    const char* tag) const;
+    // host 执行器后端：Metal 统一内存可用时走 Metal，否则 Cpu。
+    duma::BackendKind select_host_kind() const;
+    // load_weights 期把权重 mmap 注册/上传给当前选中的后端。
+    void register_weight_mmap(const LmfReader& lmf) const;
+    // host 图化模型共用的运行状态（各子类直接使用，不再重复声明）。
+    duma::BackendKind host_kind_ = duma::BackendKind::Cpu;
+    bool graph_ready_      = false;
+    bool graph_dev_failed_ = false;
+    bool think_on_         = false;
+
+    // capture 整图并丢弃录制试运行的副作用（设备 kernel 会真实执行一次）。
+    bool capture_and_discard(kernels::DeviceGraphExecutor& exec,
+                             ComputeGraph& graph,
+                             duma::StateManager& state,
+                             const std::vector<duma::StateZeroSpan>& trial_spans,
+                             const char* tag);
+
+    // forward 主循环骨架：前缀逐 token 无 logits，末 token 出 logits；
+    // step(token, pos, logits) 由派生类按自身图/设备路径提供。
+    using TokenStep = std::function<bool(int token, int pos, float* logits)>;
+    std::vector<float> forward_tokens(const std::vector<int>& tokens, int pos,
+                                      const char* tag, const TokenStep& step);
+
     // ---- weight helpers ---------------------------------------------------
     // 查表返回零拷贝 WMat；未找到时 rows==0。
-    WMat find_wmat(const LmfReader& lmf, const std::string& name) const;
+    // allow_3d=true 时允许 [d0, d1, cols] 展平为 (d0*d1, cols)（MoE 专家权重）。
+    WMat find_wmat(const LmfReader& lmf, const std::string& name,
+                   bool allow_3d = false) const;
     // 小张量：加载时反量化为 f32 向量。
     static bool load_f32vec(const LmfReader& lmf, const std::string& name,
                             std::vector<float>& out);
@@ -228,12 +224,81 @@ protected:
     // 持久线程池（懒创建，按 n_threads() 个 worker）
     ThreadPool& pool() const;
 
+    // 投机解码能力判定：图内每个算子在 bk 后端都注册且声明 snapshot_safe。
+    bool snapshot_safe_all(const ComputeGraph& g, duma::BackendKind bk) const;
+
     // 后端能力与权重注册统一由 duma::KernelTable 管理（kernels/kernel_caps.h）：
     // init 期 probe 一次、load_weights 期 register_weights 一次；本类只提供
     // CPU 参考 kernel（host_gemv*），设备路由在 src/kernels 按 Capability 做。
 
     mutable std::unique_ptr<ThreadPool> pool_;
     ModelConfig                         cfg_{};
+};
+
+// RoPE cos/sin 表缓存：按位置 + 维度/θ 惰性刷新，供同 token 的多个
+// head/层与设备状态上传共享；角度数学唯一实现在 duma::ref::rope_angles。
+class RopeCache {
+public:
+    // half: cos/sin 长度；rot_dim: 频率分母（通常 head_dim）；
+    // partial_factor<1 时仅前 (int)(half*partial_factor) 对旋转，其余对
+    // 恒等（cos=1, sin=0，用于 Gemma4 full-attn 的 partial rotary）。
+    void configure(int half, int rot_dim, float theta,
+                   float partial_factor = 1.f);
+    void ensure(int pos);
+    void invalidate() { pos_ = -1; }
+
+    const float* cos() const { return cos_.data(); }
+    const float* sin() const { return sin_.data(); }
+    size_t bytes() const {
+        return (cos_.size() + sin_.size()) * sizeof(float);
+    }
+    int pos() const { return pos_; }
+
+private:
+    int   half_ = 0, rot_dim_ = 0;
+    float theta_ = 0.f, partial_factor_ = 1.f;
+    int   pos_ = -1;
+    std::vector<float> cos_, sin_;
+};
+
+// 批量 LMHead 尾图助手：n 行 (hidden) 隐状态 → (n, vocab) logits，
+// 单 Gemm 节点（可选 logit_scale / softcap）执行，摊薄权重反量化成本。
+// 供 verify/prefill 攒批投影复用（Qwen3.5 / Gemma4 / Muse Glimmer）。
+class GemmTailHelper {
+public:
+    GemmTailHelper();
+    ~GemmTailHelper();
+    GemmTailHelper(const GemmTailHelper&)            = delete;
+    GemmTailHelper& operator=(const GemmTailHelper&) = delete;
+    GemmTailHelper(GemmTailHelper&&)                 = delete;
+    GemmTailHelper& operator=(GemmTailHelper&&)      = delete;
+
+    // 绑定权重与执行器；reuse_capacity=true 时图按峰值 n 建一次，
+    // 后续更小 n 只改节点 attrs.n（容量复用变体）。
+    void configure(const WeightRef& weight, int hidden, int vocab,
+                   float softcap, float logit_scale,
+                   std::unique_ptr<kernels::HostGraphExecutor> exec,
+                   std::string tag, bool reuse_capacity = false);
+
+    bool run(const float* X, int n, float* Y, const ExecContext& ctx,
+             bool* graph_dev_failed = nullptr);
+    bool run(const float* X, int n, float* Y,
+             bool* graph_dev_failed = nullptr);
+
+    bool ready() const { return exec_ != nullptr; }
+    const ComputeGraph& graph() const { return graph_; }
+
+private:
+    bool build(int n);
+
+    WeightRef weight_{};
+    int       hidden_ = 0, vocab_ = 0;
+    float     softcap_ = 0.f, logit_scale_ = 1.f;
+    bool      reuse_capacity_ = false;
+    std::string tag_;
+    std::unique_ptr<kernels::HostGraphExecutor> exec_;
+    ComputeGraph graph_;
+    int x_slot_ = -1, out_slot_ = -1, n_ = 0;
 };
 
 } // namespace lhm

@@ -1,13 +1,13 @@
 # CI/CD 流水线（ci/ci.py）
 
-`ci/ci.py` 是 lhm 唯一的 CI 入口：**本地与 GitHub Actions 调用同一脚本、同一份配置、同一套判据**，避免「CI 一套、本地一套」。四档 `base / fast / mid / full` 由配置驱动，可在任意机器上单独跑某一档、某一阶段或某一个矩阵单元。
+`ci/ci.py` 是 lhm 唯一的 CI 入口：**本地与 GitHub Actions 调用同一脚本、同一份配置、同一套判据**，避免「CI 一套、本地一套」。五档 `base / fast / mid / high / full` 由配置驱动，可在任意机器上单独跑某一档、某一阶段或某一个矩阵单元。
 
 ## 1. 组成与设计
 
 | 文件 | 作用 |
 |---|---|
 | `ci/ci.py` | 流水线主体：构建、后端发现、四阶段执行、判定、报告、模型获取 |
-| `ci/config.json` | 默认参数（`defaults`）、四档 profile（`profiles`）、参数组合（`param_cases`） |
+| `ci/config.json` | 默认参数（`defaults`）、五档 profile（`profiles`）、参数组合（`param_cases`） |
 | `ci/baselines.json` | 唯一判据源：算子门槛、模型基础判据 × 量化系数、实测校准值、容差 |
 | `ci/questions_bench.json` | 基准题集，当前 30 题（中文 20 + 英文 10） |
 | `ci/check_layers.py` + `ci/layers.json` | 分层冻结：依赖方向静态检查与现状违规基线（ratchet） |
@@ -20,7 +20,7 @@
 
 算子/模型基准的指标口径、业界对照与测量规范见 `docs/benchmark.md`。
 
-四档共用的四个阶段（`STAGES`）：
+各档共用的四个阶段（`STAGES`）：
 
 ```
 build  → ops → model → params
@@ -64,15 +64,16 @@ python3 ci/ci.py fetch --quant q6_k_m
 
 任何**正常执行**（非 `--dry-run` / `config` / `backends`）都会打印矩阵、逐项结果、汇总，并写报告；退出码仅在存在 `FAIL` 时为 1。
 
-## 4. 四档矩阵
+## 4. 五档矩阵
 
 配置见 `ci/config.json:profiles`。各档 `devices` 是待跑设备类型列表（支持 `cuda` / `metal` / `cpu`），运行时按 `lhm-duma-smoke` 探测到的可用后端过滤，未探测到的类型跳过并告警，过滤后为空回退 `auto`；`auto` 仍可选（引擎自动选最适配后端），`all` 表示探测到的全部后端。`--devices` 可覆盖 profile 设置。
 
 | 档 | stages | clients | quants | devices | questions | param_cases | ops |
 |---|---|---|---|---|---|---|---|
 | `base` | build, model | cli | q4_k_m | auto | 2 | 无 | 否 |
-| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal, cpu | 2 | 2 个 | 否 |
-| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal, cpu | 10（7 中 3 英） | 5 个 | 是 |
+| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal | 5 | 2 个 | 否 |
+| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal | 10（7 中 3 英） | 4 个 | 是 |
+| `high` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m, q8_0 | cuda, metal, cpu | 20（13 中 7 英） | 6 个 | 是 |
 | `full` | build, ops, model, params | cli, server | 8 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 9 个 | 是 |
 
 full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s`。
@@ -82,8 +83,9 @@ full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6
 | 档 | model cases | params cases | 说明 |
 |---|---|---|---|
 | base | 1 | 0 | 2 题（`devices=auto`） |
-| fast | 12 | 4 | 2 题（cuda、metal、cpu 三种设备；params 跑 greedy_base、spec_once） |
-| mid | 36 | 10 | 每题 10 个问题（cuda、metal、cpu 三种设备） |
+| fast | 8 | 4 | 5 题（cuda、metal 两种设备；params 跑 greedy_base、spec_once） |
+| mid | 24 | 8 | 每题 10 个问题（cuda、metal 两种设备；params 跑 4 个 case） |
+| high | 48 | 12 | 每题 20 个问题（cuda、metal、cpu 三种设备；params 跑 6 个 case） |
 | full | 96 | 18 | 每题 30 个问题（cuda、metal、cpu 三种设备） |
 
 `--dry-run` 输出示例（mid）：
@@ -91,10 +93,10 @@ full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6
 ```
 tier=mid  stages=build,ops,model,params
 models=qwen3.5-4b[hf=Qwen/Qwen3.5-4B ... quants=q4_k_m,q6_k_m], gemma4-e2b-it[hf=google/gemma-4-E2B-it ... quants=q4_k_m,q6_k_m]
-quants=q4_k_m,q5_k_m,q6_k_m  clients=cli,server  devices=auto
+quants=q4_k_m,q5_k_m,q6_k_m  clients=cli,server  devices=cuda,metal
 questions=10 (题集 30, 中/英 20/10; 取题 中/英 7/3; request=10, balanced=True)  models_dir=~/.lhm/models
-param_cases=greedy_base,spec_once,sampling_low,sampling_mid,sampling_high  params_clients=cli,server  params_devices=auto
-model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
+param_cases=greedy_base,spec_once,sampling_low,sampling_mid  params_clients=cli,server  params_devices=auto
+model cases=24  params cases=8  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 ```
 
 ## 5. 子命令与执行范围
@@ -103,7 +105,7 @@ model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 
 | 值 | 含义 |
 |---|---|
-| `base` / `fast` / `mid` / `full` | 按 profile 的 `stages` 依次执行整档 |
+| `base` / `fast` / `mid` / `high` / `full` | 按 profile 的 `stages` 依次执行整档 |
 | `benchmark` | 复合入口：`build + ops`（编译 + 单测 + e2e，再跑算子基准），配置取 `profiles.benchmark` |
 | `build` / `ops` / `model` / `params` | 只执行单个阶段，配置默认取 `--tier`（缺省 `fast`） |
 | `fetch` | 只为 `quants` 列表准备模型，不跑任何阶段 |
@@ -112,8 +114,8 @@ model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 
 范围控制：
 
-- `--tier <档>`：单阶段执行时选用哪一档的配置；**对四档 step 无效**（step 自身决定档位）。
-- `--only build,model`：覆盖 profile 的阶段列表，可与四档 step 组合，例如 `ci.py fast --only model`。
+- `--tier <档>`：单阶段执行时选用哪一档的配置；**对整档 step 无效**（step 自身决定档位）。
+- `--only build,model`：覆盖 profile 的阶段列表，可与整档 step 组合，例如 `ci.py fast --only model`。
 - `--dry-run`：只打印矩阵，不执行、不写报告。
 - `--profile NAME`（或环境变量 `LHM_CI_PROFILE`）：只影响报告里的 profile 标签，不影响判据。workflow 用 `github-macos-14` / `self-hosted-models` 区分来源。
 
@@ -132,28 +134,29 @@ model cases=8  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 
 #### 冻结线（freeze 组）
 
-后续分层改造（KernelTable / 图 IR / 粒度统一）的**回退基线**，四档共用，随 `build` 阶段自动执行，报告中以 `freeze/` 分组：
+后续分层改造（KernelTable / 图 IR / 粒度统一）的**回退基线**，各档共用，随 `build` 阶段自动执行，报告中以 `freeze/` 分组：
 
 | 项 | 判据 | 受控更新 |
 |---|---|---|
-| `layers/<rule>` | 10 条分层/同源规则（6 条 `hard` + 4 条 `ratchet`）。`hard` 规则必须恒为 0；`ratchet` 规则以 `ci/layers.json` 的现状违规数为上限，**只允许持平或下降**。规则 glob 匹配不到任何文件（路径失效）一律判 FAIL，避免"空转 PASS" | `python3 ci/check_layers.py --update-baseline` |
+| `layers/<rule>` | 11 条分层/同源规则（7 条 `hard` + 4 条 `ratchet`）。`hard` 规则必须恒为 0；`ratchet` 规则以 `ci/layers.json` 的现状违规数为上限，**只允许持平或下降**。规则 glob 匹配不到任何文件（路径失效）一律判 FAIL，避免"空转 PASS" | `python3 ci/check_layers.py --update-baseline` |
 | `lhm-graph-dump/tiny_f32` | `lhm-graph-dump -m tests/tiny_e2e/tiny.lmf` 与 `ci/golden/graph_tiny_f32.txt` 逐行一致 | `python3 ci/check_graph.py --update-golden` |
 | `lhm-graph-dump/gemma4_f32` | 同上，对 `tests/tiny_e2e/tiny_gemma4.lmf`（`tests/make_tiny_gemma4.py` 生成，混合注意力 + PLE + GeGLU + KV 共享） | 同上 |
 | `lhm-graph-dump/qwen4_f32` | 同上，对 `tests/tiny_e2e/tiny_qwen4.lmf`（`tests/make_tiny_qwen4.py` 生成，超连接 + interleaved qkvz + DeltaNet） | 同上 |
 | `lhm-graph-dump/qwen38_f32` | 同上，对 `tests/tiny_e2e/tiny_qwen38.lmf`（`tests/make_tiny_qwen38.py` 生成，Qwen3.8 `output_gate_type=swish` + partial RoPE） | 同上 |
-| `lhm-graph-dump/qwen35_4b_q4km` | 同上，对 `~/.lhm/models/qwen3.5-4b-q4_k_m.lmf`（本机 410 节点 / 315 槽 / 6564KB）；模型缺失记 SKIP 不判失败 | 同上 |
+| `lhm-graph-dump/muse_glimmer_f32` | 同上，对 `tests/tiny_e2e/tiny_muse_glimmer.lmf`（`tests/make_tiny_muse_glimmer.py` 生成，sliding/full 混合 + NoPE full 层 + gated attention + QK plain norm） | 同上 |
+| `lhm-graph-dump/qwen35_4b_q4km` | 同上，对 `~/.lhm/models/qwen3.5-4b-q4_k_m.lmf`（本机 412 行）；模型缺失记 SKIP 不判失败 | 同上 |
 
 `lhm-graph-dump` 输出字段固定、不含指针地址（设备指针仅以 `devmask` 表示是否绑定），因此同一模型在 cpu/metal/cuda 下应得到同一份 dump。
 
-dump 格式为 **v2**：每行在原有的定长列后追加两个投影列——`|st=` 图外状态声明（`id:kind:elems:shared_of`，Gemma4 YOCO 的 KV 跨层共享即靠 `shared_of` 体现），`|a=attrs 明细`（13 类 attrs 全部投影：维度、开关位、`softcap`、`row_perm` 条数与指纹、以及每个指针是否在场）。v1 只投影 5 类 attrs，Gemma4/Qwen4 新增的 8 类在 golden 里被压成 0，属于结构性盲区，故升级为 v2 并重冻全部 golden。
+dump 格式为 **v2**：每行在原有的定长列后追加两个投影列——`|st=` 图外状态声明（`id:kind:elems:shared_of`，Gemma4 YOCO 的 KV 跨层共享即靠 `shared_of` 体现），`|a=attrs 明细`（8 类 attrs 全部投影：维度、开关位、`softcap`、`row_perm` 条数与指纹、以及每个指针是否在场；`ExtensionAttrs` 由 L3 描述符的 `dump_attrs` 投影，输出与原先 typed attrs 逐字一致）。
 
-golden 共 5 份：`check_graph.py` 冻结 4 份（tiny 29 行 / gemma4 122 行 / qwen4 28 行 / qwen35-4b 412 行），第 5 份量化 tiny（`graph_tiny_quant_q4km.txt`，29 行）由 `ctest` 的 `backend_golden` 比对——量化 fixture 在测试进程内确定性生成到 `build/unittests/`，不入库，所以它不能进 `check_graph.py` 的 case 列表（没有稳定的 .lmf 路径）。`backend_golden` 同时校验 CPU→Metal 数值一致性。维护入口：`python3 ci/check_graph.py --update-golden` 刷前 4 份，`LHM_UPDATE_GOLDEN=1 ./build/bin/test_backend_golden` 刷量化那份。
+golden 共 7 份：`check_graph.py` 冻结 6 份（tiny 29 行 / gemma4 122 行 / qwen4 28 行 / qwen38 29 行 / muse_glimmer 65 行 / qwen35-4b 412 行），第 7 份量化 tiny（`graph_tiny_quant_q4km.txt`，29 行）由 `ctest` 的 `backend_golden` 比对——量化 fixture 在测试进程内确定性生成到 `build/unittests/`，不入库，所以它不能进 `check_graph.py` 的 case 列表（没有稳定的 .lmf 路径）。`backend_golden` 同时校验 CPU→Metal 数值一致性。维护入口：`python3 ci/check_graph.py --update-golden` 刷前 6 份，`LHM_UPDATE_GOLDEN=1 ./build/bin/test_backend_golden` 刷量化那份。
 
 **能力位与执行器契约**由 `ctest` 的 `backend_caps` 目标（`unittests/test_backend_caps.cpp`，4 例）守卫：`KernelCapability::snapshot_safe` 默认必须是 `false`（fail-closed，漏声明的算子只会关掉投机，不会误开）；`KernelTable` 里每个已注册的 `(op, backend)` 都必须显式声明它；`BackendCapability` 的路径形态位（`device_resident` / `graph_capture`）与可用性无关，只有两者同时就绪才允许设备执行器，且 `DeviceGraphExecutor::freeze_plan` 在能力位不足时显式拒绝。另有模型侧契约（`test_gemma4` / `test_qwen4`）：对设备驻留后端 `init` 必须返回 false。
 
 **判定语义**：`check_layers.py` 新增违规即 FAIL；违规数下降时提示收紧基线（不判失败），这样重构每完成一步都能把 ratchet 拧低一格，且任何回退都会被立刻发现。`--json` 输出供 `ci.py` 展开成逐项报告。
 
-`model_no_op_switch` 与 `modelbase_no_backend_bools` 两条基线均已收紧，后续若再出现 `case OpType::` 或 `metal_gemv_/cuda_gemv_` 会立即 FAIL。`ctest` 的 `backend_golden` 另有两例 `KernelTable` 判据：表单元覆盖（17 个 OpType × {Cpu, Metal} = 34 格，CUDA 已下沉的 9 个算子单独断言）与能力位、以及 `kernels::Plan` 按节点顺序冻结 / 缺 kernel 显式失败。
+`model_no_op_switch` 与 `modelbase_no_backend_bools` 两条基线均已收紧，后续若再出现 `case OpType::` 或 `metal_gemv_/cuda_gemv_` 会立即 FAIL。`ctest` 的 `backend_golden` 另有两例 `KernelTable` 判据：表单元覆盖（12 个 OpType × {Cpu, Metal} = 24 格，CUDA 侧 12 个算子单独断言）与能力位、以及 `kernels::Plan` 按节点顺序冻结 / 缺 kernel 显式失败。
 
 另有 3 条 ratchet 归零：`graph_header_no_duma`、
 `graph_api_no_backend_name`、`runtime_no_device_api`（runtime
@@ -164,15 +167,21 @@ attrs/op 不符、形状、重复写、in-place 别名、未定义输入/乱序�
 dump、liveness 压缩、中性 capture/launch API、clear 后重建）。
 `ci/check_layers.py` 的 `graph_no_device_api` 硬规则现在覆盖
 `src/graph/**`，保证 L1 不直连设备 API。图 IR 不改槽位布局：
-`lhm-graph-dump` 四份 golden（tiny 29 行 / gemma4 122 行 / qwen4 28 行 /
-qwen35-4b 412 行）逐行一致，生产用 `finalize(false)`，liveness 压缩
-只由单测显式开启。
+`lhm-graph-dump` 六份 golden（tiny 29 行 / gemma4 122 行 / qwen4 28 行 /
+qwen38 29 行 / muse_glimmer 65 行 / qwen35-4b 412 行）逐行一致，生产用
+`finalize(false)`，liveness 压缩只由单测显式开启。
 
-`model_no_raw_device_state` 也已收紧——至此 10 条规则、4 条 ratchet
-**全部为 0**；`src/models/{qwen,gemma,ops}/` 再出现
+`model_no_raw_device_state` 也已收紧——至此 11 条规则、4 条 ratchet
+**全部为 0**；`src/models/**`（含 ModelBase）再出现
 `alloc_dev / h2d / d2h / gemv_dev / begin_capture / end_capture` 立即 FAIL
 （只认 L0 的设备 API 名；`device_resident / graph_capture` 是
 `BackendCapability` 字段，模型层读能力位是允许的，不计违规）。
+另有 `hard` 规则 `model_no_backend_include`：`src/models/**` 不得
+`#include` `duma/cuda_* / duma/metal_*`——模型层要设备加速只能走
+`kernels/fused_backend.h` 的中性接口（`gemv_dispatch` /
+`ple_prepare_device` / `bind_moe_accel`），Metal MoE 融合与 CUDA PLE
+预计算的实现都留在 `src/kernels/fused_backend.cpp`。这条规则是
+按照“Extension 把 fused 算子下放到 L3”之后的边界新加的，0 容忍。
 另有 `hard` 规则 `model_no_executor`：`Executor` 实现只能落在
 `src/kernels/`（CUDA 执行器已从 `qwen35.cpp` 迁到
 `graph_exec_cuda.cpp`），模型层再定义执行器立即 FAIL。
@@ -181,7 +190,8 @@ qwen35-4b 412 行）逐行一致，生产用 `finalize(false)`，liveness 压缩
 sigmoid / GELU 常数 / RoPE 频率等数学原语（须委托 `duma::ref`），
 必须委托 `duma::ref`，防止唯一化之后再次分叉。
 新增 ctest 目标 `lowering`（`unittests/test_lowering.cpp`，8 例）：
-`lower()` 覆盖全部 17 个 OpType、融合节点展开成 L0 OpCode、未知 op 被
+`lower()` 覆盖全部 12 个 OpType（`Extension` 的 L0 投影由 L3 描述符的
+`lower` 提供，`finalize` 校验其非空）、融合节点展开成 L0 OpCode、未知 op 被
 `finalize` 拒；以及 `duma::cpu`(OpCode) ↔ `lhm::ops`(fused) ↔
 `duma::ref` 的跨实现数值一致性（silu / rmsnorm / softmax / add / mul /
 rope，误差 <1e-4）。`test_duma_cpu` 的 15 例继续作为 OpCode kernel 的
@@ -232,7 +242,7 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 - `same_as`：输出必须与参照 case 逐字一致（例如 `spec_once` / `topk1_argmax` 参照 `greedy_base`）。
 - 只校验输出可解码（乱码、非字符串、生成 0 token）；截断/复读判据留给真实模型的 model 阶段。
 
-内置 9 个 case（见 `config.json:param_cases`）：`greedy_base`、`spec_once`、`greedy_spec_draft8`、`spec_stochastic`、`sampling_low/mid/high`（三档采样）、`nucleus_tight`、`topk1_argmax`。mid 跑前 5 个，full 跑全部。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）。
+内置 9 个 case（见 `config.json:param_cases`）：`greedy_base`、`spec_once`、`greedy_spec_draft8`、`spec_stochastic`、`sampling_low/mid/high`（三档采样）、`nucleus_tight`、`topk1_argmax`。mid 跑 `greedy_base, spec_once, sampling_low, sampling_mid`（4 个），high 跑前 6 个（mid 的 4 个加 `greedy_spec_draft8, spec_stochastic`），full 跑全部。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）。
 
 server 与 cli 均支持 `-repeat_penalty` / `-repeat_last_n` 并下发
 `SampleParams`；`Engine::generate` 在 `rep_on` 为真时关闭 `spec_on`
@@ -341,7 +351,7 @@ hf_reachable(3s, 该模型 hf_repo) ── 通 ─→ hf download --local-dir ~/
 | 参数 | 说明 |
 |---|---|
 | `step` | 必填，见 §5 |
-| `--tier {base,fast,mid,full}` | 单阶段执行时取哪一档配置 |
+| `--tier {base,fast,mid,high,full}` | 单阶段执行时取哪一档配置 |
 | `--only a,b` | 覆盖 profile 的阶段列表 |
 | `--dry-run` | 只打印矩阵 |
 | `--profile NAME` / `LHM_CI_PROFILE` | 报告里的 profile 标签 |

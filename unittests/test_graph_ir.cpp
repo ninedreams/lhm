@@ -199,6 +199,69 @@ TEST(GraphIRNegative, StateRefIdNotMonotone) {
     expect_error(f.b, "StateRef id 未按拓扑序递增");
 }
 
+// ---- 扩展算子（OpType::Extension）的注册契约 -----------------------------
+// 参数是不透明句柄：L1 只保证「非空 + 由描述符深拷贝」，不能允许节点
+// 持有调用方的栈上指针（图活过构造作用域即悬空）。
+
+struct ProbeParams {
+    int n = 8;
+};
+
+std::shared_ptr<void> clone_probe(const void* p) {
+    if (!p) return nullptr;
+    return std::make_shared<ProbeParams>(*static_cast<const ProbeParams*>(p));
+}
+
+ExtensionOp probe_ext(bool with_clone) {
+    ExtensionOp e;
+    e.name   = "Probe";
+    e.lower  = {duma::OpCode::RMSNORM};
+    e.kernel = [](void*) { return true; };
+    e.clone_params = with_clone ? clone_probe : nullptr;
+    return e;
+}
+
+TEST(GraphIRNegative, ExtensionWithoutCloneParamsRejected) {
+    // 缺 clone_params：节点只能存调用方指针，生命周期无人担保。
+    Fixture f;
+    const int x = f.b.alloc(8), o = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    ExtensionOp e = probe_ext(false);
+    ProbeParams p;
+    f.b.add_extension(e, {x}, {o}, &p);
+    expect_error(f.b, "clone_params");
+}
+
+TEST(GraphIRNegative, ExtensionNullParamsRejected) {
+    // 参数为空：L3 的 check_shapes 会直接解引用，必须在 finalize 拦住。
+    Fixture f;
+    const int x = f.b.alloc(8), o = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    ExtensionOp e = probe_ext(true);
+    f.b.add_extension(e, {x}, {o}, nullptr);
+    expect_error(f.b, "参数为空");
+}
+
+TEST(GraphIRPositive, ExtensionWithOwnedParamsFinalizes) {
+    // 参数在栈上构造后立即销毁，图仍能 finalize + 稳定 dump 出注册名。
+    Fixture f;
+    const int x = f.b.alloc(8), o = f.b.alloc(8);
+    f.b.mark_external_input(x);
+    ExtensionOp e = probe_ext(true);
+    {
+        ProbeParams p;
+        p.n = 8;
+        f.b.add_extension(e, {x}, {o}, &p);
+    }
+    ASSERT_TRUE(f.b.finalize()) << f.b.error();
+    ASSERT_EQ(f.g.num_nodes(), 1);
+    const auto* attrs = std::get_if<ExtensionAttrs>(&f.g.nodes()[0].attrs);
+    ASSERT_NE(attrs, nullptr);
+    EXPECT_NE(attrs->params, nullptr);
+    EXPECT_TRUE(attrs->owned != nullptr);
+    EXPECT_STREQ(node_op_name(f.g.nodes()[0]), "Probe");
+}
+
 // ---- 正向用例 ------------------------------------------------------------
 
 TEST(GraphIRPositive, ValidGraphFinalizes) {

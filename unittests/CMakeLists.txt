@@ -224,3 +224,19 @@ target_include_directories(test_backend_caps PRIVATE
     ${PROJECT_SOURCE_DIR}/duma/include)
 target_link_libraries(test_backend_caps PRIVATE duma ${LHM_CUDA_LINK} lhm_common gtest_main)
 add_test(NAME backend_caps COMMAND test_backend_caps)
+
+# 流式 think 标签过滤器（跨 piece 匹配 / 截断回吐 / 模型 -think 开关）
+add_executable(test_think_filter test_think_filter.cpp
+    $<TARGET_OBJECTS:lhm_models>
+    $<TARGET_OBJECTS:lhm_media>
+    $<TARGET_OBJECTS:lhm_graph>
+    $<TARGET_OBJECTS:lhm_lmf>
+    $<TARGET_OBJECTS:lhm_quant>)
+target_include_directories(test_think_filter PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/duma/include)
+target_compile_definitions(test_think_filter PRIVATE
+    LHM_TEST_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/tiny_e2e")
+target_link_libraries(test_think_filter PRIVATE duma ${LHM_CUDA_LINK} lhm_common gtest_main)
+add_test(NAME think_filter COMMAND test_think_filter)

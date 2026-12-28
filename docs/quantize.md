@@ -318,7 +318,9 @@ CI（`ci/config.json` profiles，详见 [CI 文档](ci.md)）：
 
 | 档 | quants |
 |---|---|
-| `base` / `fast` / `mid` | `q4_k_m`（mid 加 `q6_k_m`） |
+| `base` / `fast` | `q4_k_m` |
+| `mid` | `q4_k_m, q5_k_m, q6_k_m` |
+| `high` | `q4_k_m, q5_k_m, q6_k_m, q8_0` |
 | `full` | `q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s` |
 
 **q4_0 与 q8_k 目前没有任何 CI 覆盖**，改动 `quant.cpp` 的这两个分支时需手工验证。

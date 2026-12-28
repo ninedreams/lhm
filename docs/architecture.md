@@ -98,13 +98,26 @@ L3 的只读观测口是 `Model::dump_compute_graph()`：它返回 decode 图的
 build_compute_graph()                       // L3 只 emit 层布局 IR
    └── GraphBuilder::finalize()             // L1 校验 + 拓扑 + liveness 规划
          └── 节点: OpType{RMSNorm, ResidualAdd, Gemv, Gemv2, Gemm,
-                          AttentionDecode, DeltaNetStep, SwiGLU, LMHead}
+                          AttentionDecode, DeltaNetStep, SwiGLU, LMHead,
+                          GeGLU, Scale, Extension}
              attrs: NormAttrs | ElemAttrs | MatAttrs | AttnAttrs | DeltaAttrs
-             state: StateRef{None | KVCache | DeltaState}
+                    | GluAttrs | ScaleAttrs | ExtensionAttrs
+             state: StateRef{None | KVCache | DeltaState | PleState}
 ```
 
-- **类型化 attrs**：原 35 字段大联合 `OpParams` 拆成 5 个 attrs 结构
-  （`std::variant`），`finalize()` 校验 op ↔ attrs 类型、形状与槽位容量。
+- **两级词汇表，单架构算子不进 L1**：`OpType` 只保留跨架构复用的
+  fused 算子（12 个）；单个架构特有的 fused 算子（Gemma4 PLE、
+  Qwen4 HC/QSA、MoE 变体）一律走 `OpType::Extension`：节点只存一个
+  `const ExtensionOp*` 描述符 + 不透明参数句柄，`lower / check_shapes /
+  kernel / device_kernel / dump_attrs / clone_params` 全部由 L3 提供，
+  新模型因此不需要改 L1/L2 的词汇表（判据：跨 ≥2 个架构复用 → L1；
+  单架构语义 → Extension）。`finalize()` 会强制扩展算子带
+  `clone_params`（参数必须深拷贝进节点，图活过构造作用域）且参数非空。
+
+- **类型化 attrs**：原 35 字段大联合 `OpParams` 拆成 8 个 attrs 结构
+  （`NormAttrs / ElemAttrs / MatAttrs / AttnAttrs / DeltaAttrs / GluAttrs /
+  ScaleAttrs / ExtensionAttrs`，`std::variant`），`finalize()` 校验 op ↔ attrs
+  类型、形状与槽位容量。
 - **`TensorDesc` / `MemoryPlane`**：槽位描述（shape/dtype/stride/slot）在
   L1，页对齐分配、Metal 共享内存注册与 CUDA 设备镜像在 L0 `MemoryPlane`
   （保留 16KB 页对齐语义）；`finalize` 的 liveness 规划可压缩物理槽位。
@@ -112,12 +125,19 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
   （norm / conv_w / a_log / dt_bias / gnorm / q_norm / k_norm / KV /
   DeltaNet state）由 `kernels::DeviceView` 随 `kernels::Plan` 在 load 期
   冻结，图 IR 只留一个诊断用 `devmask`，capture 内不查表、不重绑。
-- **L0 `duma::StateManager`**：KV cache、DeltaNet state/conv_hist、
-  设备端小权重、rope 表、`pos_dev` 与整图 capture 句柄全部由它持有；
-  分配/清零/每 token 参数上传/输入 H2D/logits D2H/录制试运行副作用
-  丢弃统一为语义化操作（`init / begin_step / prepare_trial /
-  discard_trial / clear_state / capture / launch`）。模型层与执行器只取
-  命名视图，`src/models/qwen/` 不再出现任何裸设备 API。
+- **L0 `duma::StateManager`**：设备侧持久状态统一按**命名 region** 声明
+  （`StateRegion{name, elems, int32, host_init, zero_init, role}`），
+  一次 `alloc_dev` 分一整块 slab、按 256B 对齐切片，之后只通过
+  `f32(name) / i32(name)` 命名视图访问；`StateRole` 只表达语义
+  （`Data / StepParam / RopeCos / RopeSin / Position`），L0 不认识任何
+  架构概念（KV / 递推状态 / PLE 都是 L3 起的名字）。分配/清零/每 token
+  参数上传/输入 H2D/logits D2H/录制试运行副作用丢弃统一为语义化操作
+  （`init / begin_step / prepare_trial / capture / launch /
+  discard_trial / clear_state`）；`discard_trial` 与 `clear_state` 返回
+  `bool`，名字或切片与 StateSpec 不一致时由 L3/L2 记 ERROR，不允许静默
+  漏清（漏清 = 试运行残值或 reset 后继承上一请求状态）。每个 region 必须
+  给 `host_init` 或 `zero_init`，两者都空直接判 init 失败（否则设备内容是
+  未定义值）。`src/models/` 不再出现任何裸设备 API。
 - **两级词汇表 / `lower()`**：`OpType` 是图节点 IR 的 fused 粒度
   （保证 CUDA 整图录制 / Metal 融合 gemv 不被拆碎），`duma::OpCode` 是
   L0 kernel 粒度；`src/graph/lowering.h` 提供可选
@@ -185,7 +205,8 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
    一次能力（`BackendCapability`），显式指定不可用后端时加载失败并报错，
    不终止进程。
    **后端契约**：设备驻留后端（`device_resident`，即 CUDA）只有实现了设备
-   执行器的架构能用（`Model::has_device_executor()`，当前仅 Qwen3.5 系列）。
+   执行器的架构能用（`Model::has_device_executor()`，当前 Qwen3.5 系列与
+   Gemma4）。
    其余架构在 `-device auto` 下会被跳过并打日志说明，显式 `-device cuda`
    直接加载失败——不存在「要了 GPU、实际悄悄跑 CPU」的静默降级；模型
    `init` 里还会再断言一次同样的契约。
@@ -198,7 +219,9 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
    - `duma/include/duma/kernel_table.h` 的 `KernelTable`：一张
      `OpType × BackendKind → {KernelFn, Capability}` 表是唯一派发源。
      在 `src/kernels/kernels_<backend>.cpp` 静态注册需要的 OpType 实现
-     （host 全 17 个，CUDA 已下沉 9 个），并**显式声明
+     （host 全 12 个，CUDA 12 个——`Extension` 在后端表里只有一条
+     通用 trampoline，转发到 L3 描述符的 `kernel / device_kernel`），
+     并**显式声明
      `KernelCapability::snapshot_safe`**——默认 false（fail-closed），
      漏声明的算子会让 `supports_speculative()` 自动为假；
      （`kernels::Call` 携带图/节点/上下文/后端/设备视图/失败标记），无需修改模型层；
@@ -206,9 +229,14 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
      `available / weights_ready / gemv_dtypes` 与两个**路径形态位**
      `device_resident / graph_capture`（前者=权重与状态驻设备内存，后者=
      支持整图录制；二者与设备是否在位无关，由路径设计决定），并在
-     `register_weights()` 里补一次权重注册/上传；`src/kernels/kernels_host.cpp`
-     的 `gemv_dispatch / gemv2_dispatch / gemm_dispatch` 按能力做设备路由，
-     失败显式落回 CPU；`ModelBase::wgemv*` 只保留 CPU 参考 kernel；
+     `register_weights()` 里补一次权重注册/上传；`src/kernels/fused_backend.cpp`
+     的 `gemv_dispatch`（L3 的 MoE 专家投影也复用同一入口）与
+     `src/kernels/kernels_host.cpp` 的 `gemv2_dispatch / gemm_dispatch`
+     按能力做设备路由，失败显式落回 CPU；`ModelBase::wgemv*` 只保留 CPU
+     参考 kernel；模型层需要的设备加速（Metal 的 MoE 融合回调、CUDA 的
+     PLE 预计算）也只从 `kernels/fused_backend.h` 的中性接口获取，
+     `ci/check_layers.py` 的 `model_no_backend_include` 保证
+     `src/models/**` 不出现 `duma/cuda_* / duma/metal_*`；
    - `duma::MemoryPlane` 的设备镜像 / 共享内存注册，以及
      `kernels::DeviceView` 中对应的设备指针绑定（随 Plan 冻结）；
    - `duma/src/<backend>/` 下的 kernel 与桩文件里的同名签名。
@@ -257,14 +285,26 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
    经 `GraphBuilder` 为 decode 单 token 追加节点（RMSNorm / Gemv / Gemv2 /
    AttentionDecode / DeltaNetStep / SwiGLU / ResidualAdd / LMHead），每个节点
    带 typed attrs 与 `StateRef`；最后 `finalize()` 统一校验。持久状态（KV
-   cache、递推状态）仍由层对象持有，IR 里只声明 id/kind/规模。
-4. **注册 kernel**（模型特有算子才需要）：在 `src/kernels/kernels_<backend>.cpp`
-   按 `OpType × BackendKind` 注册 `KernelFn`，现场是 `kernels::Call`；
-   通用算子复用已有 kernel，不写任何 `case OpType::` 分派。
+   cache、递推状态）仍由层对象持有，IR 里只声明 id/kind/规模。**本架构特有
+   的 fused 算子**（不是跨架构复用的通用原语）走 `add_extension(...)`，
+   不要往 `OpType` 里加枚举。
+4. **注册模型特有算子**（模型特有算子才需要）：在
+   `src/models/ops/ext_ops.cpp` 定义 `ExtensionOp` 描述符（`name / lower /
+   check_shapes / min_inputs / min_outputs / inplace / state_kind / kernel /
+   device_kernel / clone_params / dump_attrs`）并用
+   `builder.add_extension(desc, ins, outs, &params, state_ref)` 落节点；
+   `lower` 必须给出 L0 `OpCode` 投影，`dump_attrs` 必须稳定（golden 依赖），
+   `clone_params` 用 `clone_as<T>` 深拷贝。需要设备加速时只 include
+   `kernels/fused_backend.h`，不在模型层出现后端符号。
 5. **设备状态**（可选，按需）：`init_device_state()` 把逐层 host 源数据填成
-   `duma::StateSpec` 交给 L0 `StateManager::init()` 一次性分配/上传/清零；
+   `duma::StateSpec`（命名 region 列表）交给 L0 `StateManager::init()` 一次性
+   分配/上传/清零；每个 region 必须给 `host_init` 或 `zero_init`，
+   语义角色（rope 表 / pos / 每 token 上传）用 `StateRole` 标注。
    再从管理器的命名视图把设备指针填进 `kernels::DeviceView`，随
    `kernels::Plan` 在 load 期冻结并 `capture_decode_graph()` 录制整图。
+   region 名字要在三处保持一致——`init_device_state` 的声明、
+   `capture_decode_graph` 的 `StateZeroSpan` 切片、`reset_state` 的清零名单；
+   不一致时 `discard_trial / clear_state` 会返回 false 并记 ERROR。
    新模型不需要自己写显存分配、上传或 capture 生命周期。
 6. `forward` 只做「按图逐 token 递推」：CUDA 走 `graph_forward_cuda`，其余走
    `graph_forward`；不留手写逐层后备。需要投机解码时 `forward_all` 逐 token

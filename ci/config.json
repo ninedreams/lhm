@@ -1,5 +1,5 @@
 {
-  "_comment": "lhm CI 默认配置与四档 profile。命令行参数优先于 defaults，profile 覆盖 defaults。devices: 每档的待跑设备类型列表（支持 cuda / metal / cpu，运行时按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的跳过并告警）；auto 表示由引擎自动选后端，all 表示探测到的全部后端；命令行 --devices 可覆盖。clients: cli / server。models: 模型列表（可扩展），每项 name/hf_repo/ms_repo，可选 aliases、enabled=false、quants=[...]（覆盖全局量化矩阵）、note；模型文件按 <name>-<quant>.lmf 命名。questions: 正整数或 \"all\"（题集全量，新增题目自动纳入）。",
+  "_comment": "lhm CI 默认配置与多档 profile。命令行参数优先于 defaults，profile 覆盖 defaults。devices: 每档的待跑设备类型列表（支持 cuda / metal / cpu，运行时按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的跳过并告警）；auto 表示由引擎自动选后端，all 表示探测到的全部后端；命令行 --devices 可覆盖。clients: cli / server。models: 模型列表（可扩展），每项 name/hf_repo/ms_repo，可选 aliases、enabled=false、quants=[...]（覆盖全局量化矩阵）、note；模型文件按 <name>-<quant>.lmf 命名。questions: 正整数或 \"all\"（题集全量，新增题目自动纳入）。",
   "defaults": {
     "models": [
       { "name": "qwen3.5-4b",
@@ -55,8 +55,8 @@
       "stages": ["build", "model", "params"],
       "clients": ["cli", "server"],
       "quants": ["q4_k_m"],
-      "devices": ["cuda", "metal", "cpu"],
-      "questions": 2,
+      "devices": ["cuda", "metal"],
+      "questions": 5,
       "param_cases": ["greedy_base", "spec_once"],
       "params_clients": ["cli", "server"],
       "ops": false
@@ -65,10 +65,21 @@
       "stages": ["build", "ops", "model", "params"],
       "clients": ["cli", "server"],
       "quants": ["q4_k_m", "q5_k_m", "q6_k_m"],
-      "devices": ["cuda", "metal", "cpu"],
+      "devices": ["cuda", "metal"],
       "questions": 10,
       "balanced_languages": true,
-      "param_cases": ["greedy_base", "spec_once", "sampling_low", "sampling_mid", "sampling_high"],
+      "param_cases": ["greedy_base", "spec_once", "sampling_low", "sampling_mid"],
+      "params_clients": ["cli", "server"],
+      "ops": true
+    },
+    "high": {
+      "stages": ["build", "ops", "model", "params"],
+      "clients": ["cli", "server"],
+      "quants": ["q4_k_m", "q5_k_m", "q6_k_m", "q8_0"],
+      "devices": ["cuda", "metal", "cpu"],
+      "questions": 20,
+      "balanced_languages": true,
+      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "spec_stochastic", "sampling_low", "sampling_mid"],
       "params_clients": ["cli", "server"],
       "ops": true
     },

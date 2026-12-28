@@ -163,17 +163,6 @@ bool k_geglu(void* v) {
     return true;
 }
 
-bool k_ple_prepare(void* v) {
-    const Call& c = *static_cast<const Call*>(v);
-    const auto& p = attrs<PlePrepAttrs>(c);
-    const DeviceView& d = dev(c);
-    if (!d.norm_w || !p.proj) return false;
-    return cu::ple_prepare_dev(
-        p.proj->dtype, p.proj->data, in(c, 0), in(c, 1), out(c, 0),
-        d.norm_w, p.hidden, p.ple_dim, p.n_layers, p.eps,
-        p.pe_scale, p.inv_sqrt_h);
-}
-
 struct CudaReg { OpType op; duma::KernelFn fn; };
 const CudaReg kCudaKernels[] = {
     {OpType::RMSNorm,         &k_rmsnorm},
@@ -187,7 +176,7 @@ const CudaReg kCudaKernels[] = {
     {OpType::LMHead,          &k_lmhead},
     {OpType::GeGLU,           &k_geglu},
     {OpType::Scale,           &k_scale},
-    {OpType::PlePrepare,      &k_ple_prepare},
+    {OpType::Extension,       &ext_dispatch},
 };
 
 struct CudaRegistrar {
