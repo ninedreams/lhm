@@ -11,6 +11,13 @@
 #include "models/kquant_dot.h"
 
 #include "common/log.h"
+#include "duma/kernel_table.h"
+#include "duma/reference_ops.h"
+#include "duma/state_manager.h"
+#include "kernels/graph_exec.h"
+#include "kernels/graph_exec_cuda.h"
+#include "kernels/kernel_call.h"
+#include "kernels/kernel_caps.h"
 
 namespace lhm {
 
@@ -105,7 +112,8 @@ static inline int64_t q6k_rowbytes(const ModelBase::WMat& w) {
 // ---------------------------------------------------------------------------
 
 ModelBase::WMat ModelBase::find_wmat(const LmfReader& lmf,
-                                     const std::string& name) const {
+                                     const std::string& name,
+                                     bool allow_3d) const {
     WMat w;
     for (const auto& t : lmf.tensors()) {
         if (t.name != name) continue;
@@ -114,11 +122,17 @@ ModelBase::WMat ModelBase::find_wmat(const LmfReader& lmf,
                       t.dims.size());
             return w;
         }
-        // ndim>2（如视觉塔 conv3d 权重 [out,in,kT,kH,kW]）按行主序
-        // 展平为 (rows, cols)：行内连续，gemm 语义不变
-        const int64_t rows = t.dims[0];
-        int64_t       cols = 1;
-        for (size_t d = 1; d < t.dims.size(); ++d) cols *= t.dims[d];
+        // allow_3d（如 MoE 专家权重 [E, R, C]）把前两维合并为行：
+        // (d0*d1, cols)，每行连续；其余 ndim>2（视觉塔 conv3d 权重
+        // [out,in,kT,kH,kW]）按行主序展平为 (rows, cols)。
+        int64_t rows = t.dims[0];
+        int64_t cols = 1;
+        if (allow_3d && t.dims.size() == 3) {
+            rows *= t.dims[1];
+            cols  = t.dims[2];
+        } else {
+            for (size_t d = 1; d < t.dims.size(); ++d) cols *= t.dims[d];
+        }
         if (rows <= 0 || cols <= 0) {
             LHM_ERROR("find_wmat: {} 形状非法 [{} x {}]", name, rows, cols);
             return w;
@@ -592,6 +606,215 @@ int ModelBase::n_threads() const {
 ThreadPool& ModelBase::pool() const {
     if (!pool_) pool_ = std::make_unique<ThreadPool>(n_threads());
     return *pool_;
+}
+
+bool ModelBase::snapshot_safe_all(const ComputeGraph& g,
+                                  duma::BackendKind bk) const {
+    const duma::KernelTable& t = duma::KernelTable::instance();
+    for (const auto& nd : g.nodes()) {
+        const duma::KernelEntry* e =
+            t.get(static_cast<uint32_t>(nd.op), bk);
+        if (!e || !e->cap.snapshot_safe) return false;
+    }
+    return true;
+}
+
+std::string ModelBase::dump_compute_graph() const {
+    const ComputeGraph* g = main_decode_graph();
+    return g ? g->dump() : std::string();
+}
+
+duma::BackendKind ModelBase::probe_backend(const std::string& backend,
+                                           const char* tag) const {
+    const duma::BackendKind kind = kernels::probe(backend.c_str());
+    const auto& cap = kernels::cap(kind);
+    LHM_INFO("{}::init: backend={} kind={} available={} resident={} "
+             "dtypes={:#x}", tag, backend, (int)kind,
+             cap.available ? "true" : "false",
+             cap.device_resident ? "true" : "false", cap.gemv_dtypes);
+    return kind;
+}
+
+duma::BackendKind ModelBase::select_host_kind() const {
+    return kernels::gemv_active(duma::BackendKind::Metal)
+               ? duma::BackendKind::Metal
+               : duma::BackendKind::Cpu;
+}
+
+void ModelBase::register_weight_mmap(const LmfReader& lmf) const {
+    // 权重 mmap 注册/上传交给 KernelTable：Metal 注册为共享内存、
+    // CUDA 整体上传显存；CPU 无需注册。
+    LHM_DEBUG("register weights {} MB", lmf.mmap_size() >> 20);
+    if (kernels::selected() != duma::BackendKind::Cpu)
+        kernels::register_weights(lmf.mmap_base(), lmf.mmap_size());
+}
+
+bool ModelBase::capture_and_discard(kernels::DeviceGraphExecutor& exec,
+                                    ComputeGraph& graph,
+                                    duma::StateManager& state,
+                                    const char* tag) {
+    LHM_INFO("{} capture_decode_graph: starting capture ({} nodes)", tag,
+             graph.num_nodes());
+    const bool recorded = exec.capture(graph);
+    // capture 会真实执行一次 kernel：清零持久状态与 KV 第 0 行，
+    // 丢弃试运行副作用。
+    state.discard_trial();
+    LHM_INFO("{} capture_decode_graph: recorded={}", tag,
+             recorded ? "yes" : "no");
+    return recorded;
+}
+
+std::vector<float> ModelBase::forward_tokens(const std::vector<int>& tokens,
+                                             int pos, const char* tag,
+                                             const TokenStep& step) {
+    std::vector<float> logits;
+    if (tokens.empty()) return logits;
+    if (!graph_ready_) {
+        LHM_ERROR("{}::forward: 计算图未构建，无法执行", tag);
+        return logits;
+    }
+    const int n = (int)tokens.size();
+    logits.resize((size_t)cfg_.vocab_size);
+    for (int ti = 0; ti + 1 < n; ++ti) {
+        const int tok = tokens[(size_t)ti];
+        const int p   = pos + ti;
+        if (!step(tok, p, nullptr)) {
+            LHM_ERROR("{}::forward: 前缀 token {} @pos {} 图执行失败",
+                      tag, tok, p);
+            return {};
+        }
+    }
+    const int last = tokens.back();
+    const int lp   = pos + n - 1;
+    if (!step(last, lp, logits.data())) {
+        LHM_ERROR("{}::forward: token {} @pos {} 图执行失败", tag, last, lp);
+        return {};
+    }
+    return logits;
+}
+
+// ---------------------------------------------------------------------------
+// RopeCache：按位置/参数缓存 cos/sin 表
+// ---------------------------------------------------------------------------
+void RopeCache::configure(int half, int rot_dim, float theta,
+                          float partial_factor) {
+    if (half_ == half && rot_dim_ == rot_dim && theta_ == theta &&
+        partial_factor_ == partial_factor && !cos_.empty())
+        return;
+    half_           = half;
+    rot_dim_        = rot_dim;
+    theta_          = theta;
+    partial_factor_ = partial_factor;
+    pos_            = -1;
+    cos_.assign((size_t)half, 0.f);
+    sin_.assign((size_t)half, 0.f);
+}
+
+void RopeCache::ensure(int pos) {
+    if (pos_ == pos && (int)cos_.size() == half_) return;
+    const int rot_pairs = (int)((float)half_ * partial_factor_);
+    for (int j = 0; j < half_; ++j) {
+        if (j < rot_pairs) {
+            duma::ref::rope_angles((float)pos, j, rot_dim_, theta_,
+                                   cos_[(size_t)j], sin_[(size_t)j]);
+        } else {
+            cos_[(size_t)j] = 1.f;
+            sin_[(size_t)j] = 0.f;
+        }
+    }
+    pos_ = pos;
+}
+
+// ---------------------------------------------------------------------------
+// GemmTailHelper：批量 LMHead 尾图（n 行隐状态 → (n, vocab) logits）
+// ---------------------------------------------------------------------------
+GemmTailHelper::GemmTailHelper() = default;
+GemmTailHelper::~GemmTailHelper() = default;
+
+void GemmTailHelper::configure(
+    const WeightRef& weight, int hidden, int vocab, float softcap,
+    float logit_scale, std::unique_ptr<kernels::HostGraphExecutor> exec,
+    std::string tag, bool reuse_capacity) {
+    weight_         = weight;
+    hidden_         = hidden;
+    vocab_          = vocab;
+    softcap_        = softcap;
+    logit_scale_    = logit_scale;
+    exec_           = std::move(exec);
+    tag_            = std::move(tag);
+    reuse_capacity_ = reuse_capacity;
+    graph_.clear();
+    x_slot_ = out_slot_ = -1;
+    n_      = 0;
+}
+
+bool GemmTailHelper::build(int n) {
+    if (reuse_capacity_ && n_ >= n && x_slot_ >= 0) {
+        // 本轮候选数可能小于图容量：只改节点 attrs.n，执行计划不变。
+        std::get<MatAttrs>(graph_.mutable_nodes()[0].attrs).n = n;
+        return true;
+    }
+    if (!reuse_capacity_ && n_ == n && x_slot_ >= 0) return true;
+
+    ComputeGraph& g = graph_;
+    g.clear();
+    GraphBuilder b(g);
+    MatAttrs m;
+    m.weight      = &weight_;
+    m.rows        = (uint32_t)weight_.rows;
+    m.cols        = (uint32_t)weight_.cols;
+    m.n           = n;
+    m.softcap     = softcap_;
+    m.logit_scale = logit_scale_;
+    const int X = b.alloc((size_t)n * (size_t)hidden_);
+    b.mark_external_input(X);
+    const int Y = b.alloc((size_t)n * (size_t)vocab_);
+    b.add_node(OpType::Gemm, {X}, {Y}, m);
+    if (!b.finalize(false)) {
+        LHM_ERROR("{}: 批量 LMHead 尾图 finalize 失败: {}", tag_, b.error());
+        x_slot_ = out_slot_ = -1;
+        n_      = 0;
+        return false;
+    }
+    x_slot_   = X;
+    out_slot_ = Y;
+    n_        = n;
+    if (exec_ && !exec_->freeze_plan(g)) {
+        LHM_ERROR("{}: 批量 LMHead 尾图 kernel 计划冻结失败", tag_);
+        n_ = 0;
+        return false;
+    }
+    if (reuse_capacity_) {
+        LHM_INFO("{}: 批量尾图就绪（B={}，{}x{} logits 一次算出）",
+                 tag_, n, n, vocab_);
+    }
+    return true;
+}
+
+bool GemmTailHelper::run(const float* X, int n, float* Y,
+                         const ExecContext& ctx, bool* graph_dev_failed) {
+    if (n <= 0 || !X || !Y || !exec_) return false;
+    if (!build(n) || x_slot_ < 0 || out_slot_ < 0) return false;
+    std::memcpy(graph_.pool().ptr(x_slot_), X,
+                sizeof(float) * (size_t)n * (size_t)hidden_);
+    ExecContext c = ctx;
+    if (graph_dev_failed) *graph_dev_failed = false;
+    if (!graph_.execute(*exec_, c)) return false;
+    if (graph_dev_failed && *graph_dev_failed) {
+        *graph_dev_failed = false;
+        LHM_ERROR("{}: 批量 LMHead 尾图执行失败", tag_);
+        return false;
+    }
+    std::memcpy(Y, graph_.pool().ptr(out_slot_),
+                sizeof(float) * (size_t)n * (size_t)vocab_);
+    return true;
+}
+
+bool GemmTailHelper::run(const float* X, int n, float* Y,
+                         bool* graph_dev_failed) {
+    ExecContext ctx;
+    ctx.vocab_size = vocab_;
+    return run(X, n, Y, ctx, graph_dev_failed);
 }
 
 } // namespace lhm

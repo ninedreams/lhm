@@ -47,31 +47,6 @@ bool Qwen4::load_i64vec(const LmfReader& lmf, const std::string& name,
     return false;
 }
 
-// 3D 专家张量（n_expert, 2ffn, H）压平为 (n_expert*2ffn, H) 的 WMat：
-// 行主序连续，专家 e 的行段 [e*rows_per, (e+1)*rows_per)。
-static ModelBase::WMat find_wmat_flat(const LmfReader& lmf,
-                                      const std::string& name) {
-    ModelBase::WMat w;
-    for (const auto& t : lmf.tensors()) {
-        if (t.name != name) continue;
-        if (t.dims.size() != 2 && t.dims.size() != 3) return w;
-        const int64_t rows =
-            t.dims.size() == 3 ? t.dims[0] * t.dims[1] : t.dims[0];
-        const int64_t cols = t.dims.back();
-        if (rows <= 0 || cols <= 0) return w;
-        uint64_t bytes = 0;
-        const void* data = lmf.tensor_data(name, &bytes);
-        if (!data) return w;
-        w.data  = (const uint8_t*)data;
-        w.dtype = t.dtype;
-        w.rows  = rows;
-        w.cols  = cols;
-        return w;
-    }
-    return w;
-}
-
-
 // ---------------------------------------------------------------------------
 // config 解析
 // ---------------------------------------------------------------------------
@@ -166,12 +141,8 @@ ModelConfig Qwen4::parse_config(const LmfReader& lmf) const {
 // 失败，绝不允许「-device cuda 却静默跑 CPU」。
 bool Qwen4::init(const ModelConfig& cfg, const std::string& backend) {
     cfg_ = cfg;
-    const duma::BackendKind kind = kernels::probe(backend.c_str());
+    const duma::BackendKind kind = probe_backend(backend, "qwen4");
     const auto& cap = kernels::cap(kind);
-    LHM_INFO("qwen4::init: backend={} kind={} available={} resident={} "
-             "dtypes={:#x}", backend, (int)kind,
-             cap.available ? "true" : "false",
-             cap.device_resident ? "true" : "false", cap.gemv_dtypes);
     if (!cap.available) {
         LHM_ERROR("qwen4::init: 后端 '{}' 不可用", backend);
         return false;
@@ -262,13 +233,7 @@ bool Qwen4::init(const ModelConfig& cfg, const std::string& backend) {
 bool Qwen4::load_weights(const LmfReader& lmf) {
     const ModelConfig& c = cfg_;
 
-    // 权重 mmap 注册/上传统一交给 KernelTable（同 Qwen3.5/Gemma4）：
-    // Metal 注册为 GPU 可访问共享内存（零拷贝）。此前 Qwen4 跳过这一步，
-    // 会让 Metal gemv 拿未注册的指针走慢路径/失败后静默落 CPU。
-    if (kernels::selected() != duma::BackendKind::Cpu) {
-        LHM_DEBUG("qwen4: register weights {} MB", lmf.mmap_size() >> 20);
-        kernels::register_weights(lmf.mmap_base(), lmf.mmap_size());
-    }
+    register_weight_mmap(lmf);
 
     embed_ = find_wmat(lmf, "model.embed_tokens.weight");
     if (embed_.rows == 0 || embed_.rows < c.vocab_size) {
@@ -605,36 +570,36 @@ bool Qwen4::load_moe(const LmfReader& lmf, const std::string& p, Layer& L) {
     }
     // 专家权重（3D：(n_expert, 2ffn, H) / (n_expert, ffn, H)）
     // 真实 HF 权重无 .weight 后缀，兼容两种命名
-    M.gate_up_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_up_proj");
+    M.gate_up_exps = find_wmat(lmf, p + "mlp.experts.gate_up_proj", true);
     if (M.gate_up_exps.rows == 0)
-        M.gate_up_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_up_proj.weight");
+        M.gate_up_exps = find_wmat(lmf, p + "mlp.experts.gate_up_proj.weight", true);
     if (M.gate_up_exps.rows != 0) {
-        M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj");
+        M.gate_exps = find_wmat(lmf, p + "mlp.experts.gate_proj", true);
         if (M.gate_exps.rows == 0)
-            M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj.weight");
-        M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj");
+            M.gate_exps = find_wmat(lmf, p + "mlp.experts.gate_proj.weight", true);
+        M.up_exps   = find_wmat(lmf, p + "mlp.experts.up_proj", true);
         if (M.up_exps.rows == 0)
-            M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj.weight");
+            M.up_exps   = find_wmat(lmf, p + "mlp.experts.up_proj.weight", true);
         if (M.gate_exps.rows != 0) {
             LHM_ERROR("qwen4: {} 同时存在 fused 与分离专家权重", p);
             return false;
         }
     } else {
-        M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj");
+        M.gate_exps = find_wmat(lmf, p + "mlp.experts.gate_proj", true);
         if (M.gate_exps.rows == 0)
-            M.gate_exps = find_wmat_flat(lmf, p + "mlp.experts.gate_proj.weight");
-        M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj");
+            M.gate_exps = find_wmat(lmf, p + "mlp.experts.gate_proj.weight", true);
+        M.up_exps   = find_wmat(lmf, p + "mlp.experts.up_proj", true);
         if (M.up_exps.rows == 0)
-            M.up_exps   = find_wmat_flat(lmf, p + "mlp.experts.up_proj.weight");
+            M.up_exps   = find_wmat(lmf, p + "mlp.experts.up_proj.weight", true);
         if (M.gate_exps.rows == 0) {
             LHM_ERROR("qwen4: {} 专家权重缺失（无 gate_up_proj 也无 "
                       "gate/up_proj）", p);
             return false;
         }
     }
-    M.down_exps = find_wmat_flat(lmf, p + "mlp.experts.down_proj");
+    M.down_exps = find_wmat(lmf, p + "mlp.experts.down_proj", true);
     if (M.down_exps.rows == 0)
-        M.down_exps = find_wmat_flat(lmf, p + "mlp.experts.down_proj.weight");
+        M.down_exps = find_wmat(lmf, p + "mlp.experts.down_proj.weight", true);
     // 形状检查：gate_up 是 [n_expert, 2*ffn, H]，down 可能是 [n_expert, ffn, H]
     // 或 [n_expert, H, ffn]（转置）。兼容两种布局。
     const int64_t rows_per =
@@ -658,20 +623,20 @@ bool Qwen4::load_moe(const LmfReader& lmf, const std::string& p, Layer& L) {
         return false;
     }
     // shared expert（fused 或分离）
-    M.sh_gate_up = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_up_proj");
+    M.sh_gate_up = find_wmat(lmf, p + "mlp.shared_expert.gate_up_proj", true);
     if (M.sh_gate_up.rows == 0)
-        M.sh_gate_up = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_up_proj.weight");
+        M.sh_gate_up = find_wmat(lmf, p + "mlp.shared_expert.gate_up_proj.weight", true);
     if (M.sh_gate_up.rows == 0) {
-        M.sh_gate = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_proj");
+        M.sh_gate = find_wmat(lmf, p + "mlp.shared_expert.gate_proj", true);
         if (M.sh_gate.rows == 0)
-            M.sh_gate = find_wmat_flat(lmf, p + "mlp.shared_expert.gate_proj.weight");
-        M.sh_up   = find_wmat_flat(lmf, p + "mlp.shared_expert.up_proj");
+            M.sh_gate = find_wmat(lmf, p + "mlp.shared_expert.gate_proj.weight", true);
+        M.sh_up   = find_wmat(lmf, p + "mlp.shared_expert.up_proj", true);
         if (M.sh_up.rows == 0)
-            M.sh_up   = find_wmat_flat(lmf, p + "mlp.shared_expert.up_proj.weight");
+            M.sh_up   = find_wmat(lmf, p + "mlp.shared_expert.up_proj.weight", true);
     }
-    M.sh_down = find_wmat_flat(lmf, p + "mlp.shared_expert.down_proj");
+    M.sh_down = find_wmat(lmf, p + "mlp.shared_expert.down_proj", true);
     if (M.sh_down.rows == 0)
-        M.sh_down = find_wmat_flat(lmf, p + "mlp.shared_expert.down_proj.weight");
+        M.sh_down = find_wmat(lmf, p + "mlp.shared_expert.down_proj.weight", true);
     // shared_expert_gate 是 1D (H,) 张量，find_wmat 只收 2D——加载期反量化。
     if (!load_f32vec(lmf, p + "mlp.shared_expert_gate.weight", M.sh_gate_v)) {
         LHM_ERROR("qwen4: {} shared_expert_gate 缺失", p);
@@ -898,8 +863,8 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
                 qp.k_norm_w = A.k_norm.data();
                 qp.k_cache  = A.k_cache.data();
                 qp.v_cache  = A.v_cache.data();
-                qp.rope_cos = rope_cos_.data();
-                qp.rope_sin = rope_sin_.data();
+                qp.rope_cos = rope_.cos();
+                qp.rope_sin = rope_.sin();
                 qp.index_qk_proj = &A.index_qk_proj;
                 qp.index_q_norm  = A.index_q_norm.data();
                 qp.index_k_norm  = A.index_k_norm.data();
@@ -922,8 +887,8 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
                 ap.k_norm_w = A.k_norm.data();
                 ap.k_cache  = A.k_cache.data();
                 ap.v_cache  = A.v_cache.data();
-                ap.rope_cos = rope_cos_.data();
-                ap.rope_sin = rope_sin_.data();
+                ap.rope_cos = rope_.cos();
+                ap.rope_sin = rope_.sin();
                 ap.q_gate = true;      // 每 head [q|gate]
                 ap.plain_norm = false; // Q/K norm 为 (1+w)
                 ap.v_norm = false;
@@ -1074,9 +1039,7 @@ void Qwen4::build_compute_graph() {
                  g.pool().num_slots());
     }
 
-    host_kind_ = kernels::gemv_active(duma::BackendKind::Metal)
-                     ? duma::BackendKind::Metal
-                     : duma::BackendKind::Cpu;
+    host_kind_ = select_host_kind();
     body_exec_ = std::make_unique<kernels::HostGraphExecutor>(
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
     decode_exec_ = std::make_unique<kernels::HostGraphExecutor>(
@@ -1168,10 +1131,10 @@ bool Qwen4::graph_forward(int token, int pos, float* logits, float* out) {
     ExecContext ctx;
     ctx.token        = token;
     ctx.pos          = pos;
-    ctx.rope_cos     = rope_cos_.data();
-    ctx.rope_sin     = rope_sin_.data();
-    ctx.idx_rope_cos = idx_cos_.data();
-    ctx.idx_rope_sin = idx_sin_.data();
+    ctx.rope_cos     = rope_.cos();
+    ctx.rope_sin     = rope_.sin();
+    ctx.idx_rope_cos = idx_rope_.cos();
+    ctx.idx_rope_sin = idx_rope_.sin();
     ctx.logits     = logits;
     ctx.vocab_size = c.vocab_size;
 
@@ -1190,53 +1153,12 @@ bool Qwen4::graph_forward(int token, int pos, float* logits, float* out) {
 }
 
 std::vector<float> Qwen4::forward(const std::vector<int>& tokens, int pos) {
-    const ModelConfig& c = cfg_;
-    std::vector<float> logits;
-    if (tokens.empty()) return logits;
-    if (!graph_ready_) {
-        LHM_ERROR("qwen4::forward: 计算图未构建，无法执行");
-        return logits;
-    }
-    logits.resize((size_t)c.vocab_size);
     // 唯一执行路径：前缀 token 走 body 图（只推进状态），最后一个
     // token 走 decode 图算 logits。
-    for (size_t ti = 0; ti + 1 < tokens.size(); ++ti) {
-        if (!graph_forward(tokens[ti], pos + (int)ti, nullptr, nullptr)) {
-            LHM_ERROR("qwen4::forward: 前缀 token {} @pos {} 图执行失败",
-                      tokens[ti], pos + (int)ti);
-            return {};
-        }
-    }
-    const int last = tokens.back();
-    if (!graph_forward(last, pos + (int)tokens.size() - 1, logits.data(),
-                       nullptr)) {
-        LHM_ERROR("qwen4::forward: token {} @pos {} 图执行失败", last,
-                  pos + (int)tokens.size() - 1);
-        return {};
-    }
-    return logits;
-}
-
-// ---------------------------------------------------------------------------
-// kernels::Host：把 ModelBase 的通用能力转发给注册式 kernel
-// ---------------------------------------------------------------------------
-void Qwen4::host_gemv(const WMat& w, const float* x, float* y) const {
-    wgemv(w, x, y);
-}
-void Qwen4::host_gemv_perm(const WMat& w, const int32_t* perm, int64_t rows,
-                           const float* x, float* y) const {
-    wgemv_rows_perm(w, perm, rows, x, y);
-}
-Qwen4::WMat Qwen4::host_wmat_rows(const WMat& w, int64_t off,
-                                  int64_t rows) const {
-    return rows_slice(w, off, rows);
-}
-void Qwen4::host_gemv2(const WMat& w1, const WMat& w2, const float* x,
-                       float* y1, float* y2) const {
-    wgemv2(w1, w2, x, y1, y2);
-}
-void Qwen4::host_gemm(const WMat& w, const float* X, int n, float* Y) const {
-    wgemm(w, X, n, Y);
+    return forward_tokens(tokens, pos, "qwen4",
+                          [&](int tok, int p, float* out) {
+                              return graph_forward(tok, p, out, nullptr);
+                          });
 }
 
 Qwen4::~Qwen4() = default;
@@ -1330,24 +1252,15 @@ void Qwen4::ensure_rope(int p) {
     const ModelConfig& c = cfg_;
     const int rot_dim = std::max(8, (int)(c.head_dim * c.rot_factor)) & ~7;
     const int half    = std::min(rot_dim / 2, c.head_dim / 2);
-    if (rope_p_ == p && (int)rope_cos_.size() == half) return;
-    rope_p_ = p;
-    rope_cos_.assign((size_t)half, 0.f);
-    rope_sin_.assign((size_t)half, 0.f);
-    ops::rope_tables(p, half, rot_dim, (float)c.rope_theta,
-                     rope_cos_.data(), rope_sin_.data());
+    rope_.configure(half, rot_dim, (float)c.rope_theta);
+    rope_.ensure(p);
 }
 
 void Qwen4::ensure_idx_rope(int p) {
     const ModelConfig& c = cfg_;
-    const int idm  = c.indexer_head_dim;
-    const int half = idm / 2;
-    if (idx_p_ == p && (int)idx_cos_.size() == half) return;
-    idx_p_ = p;
-    idx_cos_.assign((size_t)half, 0.f);
-    idx_sin_.assign((size_t)half, 0.f);
-    ops::rope_tables(p, half, idm, (float)c.rope_theta, idx_cos_.data(),
-                     idx_sin_.data());
+    const int idm = c.indexer_head_dim;
+    idx_rope_.configure(idm / 2, idm, (float)c.rope_theta);
+    idx_rope_.ensure(p);
 }
 
 // ---------------------------------------------------------------------------
@@ -1366,65 +1279,11 @@ std::string Qwen4::build_chat_prompt(const std::string& user_text) const {
     return p;
 }
 
-namespace {
-
-// think 段流式过滤器（-think 关闭时使用）：与 Qwen35 同语义，
-// 缓冲整段思考内容，闭合则丢弃；未闭合（截断）在 flush 时回吐。
-class ThinkTagFilter final : public Model::StreamFilter {
-public:
-    std::string feed(const std::string& piece) override {
-        buf_ += piece;
-        std::string out;
-        size_t pos = 0;
-        for (;;) {
-            const size_t p = in_think_ ? buf_.find(kThinkClose, pos)
-                                       : buf_.find(kThinkOpen, pos);
-            if (p == std::string::npos) break;
-            if (!in_think_) {
-                out += buf_.substr(pos, p - pos);
-            } else {
-                think_buf_.clear();  // think 闭合：缓冲内容整体丢弃
-            }
-            pos       = p + (in_think_ ? kThinkCloseLen : kThinkOpenLen);
-            in_think_ = !in_think_;
-            if (!in_think_) think_buf_.clear();
-        }
-        constexpr size_t kTailKeep = 8;  // 最长标签 8 字节，跨 piece 匹配
-        if (!in_think_) {
-            const size_t safe = buf_.size() - pos > kTailKeep
-                                    ? buf_.size() - pos - kTailKeep
-                                    : 0;
-            if (safe > 0) out += buf_.substr(pos, safe);
-            buf_ = buf_.substr(pos + safe);
-        } else {
-            think_buf_ += buf_.substr(pos);
-            buf_.clear();
-        }
-        return out;
-    }
-
-    std::string flush() override {
-        if (!in_think_) return std::move(buf_);
-        buf_.clear();
-        return std::move(think_buf_);
-    }
-
-private:
-    static constexpr const char* kThinkOpen  = "<" "think" ">";
-    static constexpr const char* kThinkClose = "<" "/think" ">";
-    static constexpr size_t kThinkOpenLen  = 7;  // sizeof("" + "think" + ">")
-    static constexpr size_t kThinkCloseLen = 8;  // sizeof("" + "/think" + ">")
-    std::string buf_;
-    std::string think_buf_;
-    bool        in_think_ = true;  // prompt 已预填 think 开标签，输出从 think 段内开始
-};
-
-} // namespace
-
 std::unique_ptr<Model::StreamFilter>
 Qwen4::create_stream_filter() const {
     if (think_on_) return Model::create_stream_filter();
-    return std::make_unique<ThinkTagFilter>();
+    // prompt 已预填 think 开标签，输出从 think 段内开始
+    return Model::make_think_tag_filter(true);
 }
 
 } // namespace lhm

@@ -2,7 +2,72 @@
 // 键与推导由各模型覆盖 parse_config 自行处理（见 model.h 注释）。
 #include "models/model.h"
 
+#include <cstring>
+
 namespace lhm {
+
+namespace {
+
+class ThinkTagFilter final : public Model::StreamFilter {
+public:
+    explicit ThinkTagFilter(bool start_in_think) : in_think_(start_in_think) {}
+
+    std::string feed(const std::string& piece) override {
+        buf_ += piece;
+        std::string out;
+        size_t pos = 0;
+        for (;;) {
+            const size_t p = in_think_ ? buf_.find(kThinkClose, pos)
+                                       : buf_.find(kThinkOpen, pos);
+            if (p == std::string::npos) break;
+            if (!in_think_) {
+                out += buf_.substr(pos, p - pos);
+            } else {
+                think_buf_.clear();  // think 闭合：缓冲内容整体丢弃
+            }
+            // kThinkOpen/kThinkClose 是 const char*：用 strlen 而非 sizeof，
+            // 否则 64-bit 上 sizeof(kThinkClose)-1==7 会漏掉 '>'。
+            pos       = p + (in_think_ ? std::strlen(kThinkClose)
+                                       : std::strlen(kThinkOpen));
+            in_think_ = !in_think_;
+            if (!in_think_) think_buf_.clear();
+        }
+        constexpr size_t kTailKeep = 8;  // 最长标签 8 字节，跨 piece 匹配
+        if (!in_think_) {
+            const size_t safe = buf_.size() - pos > kTailKeep
+                                    ? buf_.size() - pos - kTailKeep
+                                    : 0;
+            if (safe > 0) out += buf_.substr(pos, safe);
+            buf_ = buf_.substr(pos + safe);
+        } else {
+            // think 内容全部缓冲（flush 未闭合时回吐），buf_ 清空
+            think_buf_ += buf_.substr(pos);
+            buf_.clear();
+        }
+        return out;
+    }
+
+    std::string flush() override {
+        if (!in_think_) return std::move(buf_);
+        // 未闭合 think 段（截断）：回吐缓冲的思考内容
+        buf_.clear();
+        return std::move(think_buf_);
+    }
+
+private:
+    static constexpr const char* kThinkOpen  = "<think>";
+    static constexpr const char* kThinkClose = "</think>";
+    std::string buf_;
+    std::string think_buf_;
+    bool        in_think_ = false;
+};
+
+} // namespace
+
+std::unique_ptr<Model::StreamFilter> Model::make_think_tag_filter(
+    bool start_in_think) {
+    return std::make_unique<ThinkTagFilter>(start_in_think);
+}
 
 ModelConfig Model::parse_config(const LmfReader& lmf) const {
     ModelConfig c;

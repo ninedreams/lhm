@@ -47,7 +47,7 @@
 
 namespace lhm {
 
-class MuseGlimmer final : public ModelBase, public kernels::Host {
+class MuseGlimmer final : public ModelBase {
 public:
     MuseGlimmer() = default;
     ~MuseGlimmer() override = default;
@@ -67,8 +67,8 @@ public:
 
     bool supports_speculative() const override;
 
-    std::string dump_compute_graph() const override {
-        return graph_ready_ ? decode_graph_.dump() : std::string();
+    const ComputeGraph* main_decode_graph() const override {
+        return graph_ready_ ? &decode_graph_ : nullptr;
     }
 
     // Muse Glimmer ATEM 对话模板（简化版，无 tools）：system 段固定指令
@@ -81,7 +81,6 @@ public:
     // 开启 think 时显示），to=user / commentary 为可见回复。流式输出统一
     // 经 AtemFilter 剥离协议标记（<|start|>/<|message|>/<|eom|>/<|eot|>）。
     bool supports_think() const override { return true; }
-    void set_think_enabled(bool on) override { think_on_ = on; }
     std::unique_ptr<StreamFilter> create_stream_filter() const override;
 
     int64_t runtime_memory() const override;
@@ -100,24 +99,10 @@ private:
         FBuf k_cache, v_cache;       // (max_ctx, nk*hd)
     };
 
-    // ---- kernels::Host：注册式 kernel 的 host 侧能力 -------------------
-    void host_gemv(const WMat& w, const float* x, float* y) const override;
-    void host_gemv_perm(const WMat& w, const int32_t* perm, int64_t rows,
-                        const float* x, float* y) const override;
-    WMat host_wmat_rows(const WMat& w, int64_t off,
-                        int64_t rows) const override;
-    void host_gemv2(const WMat& w1, const WMat& w2, const float* x,
-                    float* y1, float* y2) const override;
-    void host_gemm(const WMat& w, const float* X, int n,
-                   float* Y) const override;
-    ThreadPool& host_pool() const override { return ModelBase::pool(); }
-
     void emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                     int& fnorm_slot, int& logits_slot);
     void build_compute_graph();
-    void build_gemm_tail(int n);
     bool graph_forward(int token, int pos, float* logits, float* fnorm_out);
-    bool graph_lm_head_batch(const float* X, int n, float* Y);
     void ensure_rope(int pos);
 
     std::vector<Layer> layers_;
@@ -131,24 +116,16 @@ private:
 
     ComputeGraph decode_graph_;    // 单 token：层堆栈 + final norm + LMHead
     ComputeGraph body_graph_;      // 单 token：层堆栈 + final norm（无 LMHead）
-    ComputeGraph tail_graph_;      // 批量 LMHead（n 行 Gemm + scale + softcap）
+    GemmTailHelper tail_;          // 批量 LMHead（n 行 Gemm + scale + softcap）
     std::unique_ptr<kernels::HostGraphExecutor> decode_exec_;
     std::unique_ptr<kernels::HostGraphExecutor> body_exec_;
-    std::unique_ptr<kernels::HostGraphExecutor> tail_exec_;
-    duma::BackendKind host_kind_ = duma::BackendKind::Cpu;
-    bool graph_ready_ = false;
-    bool graph_dev_failed_ = false;
     int  decode_x_slot_ = -1, decode_logits_slot_ = -1;
     int  body_x_slot_ = -1, body_fnorm_slot_ = -1;
-    int  tail_x_slot_ = -1, tail_out_slot_ = -1, tail_n_ = 0;
 
     // RoPE 表：sliding 层按位置刷新；full 层 NoPE 恒等表（cos=1, sin=0）
-    int                rope_pos_ = -1;
-    std::vector<float> rope_cos_, rope_sin_;
+    RopeCache          rope_;
     std::vector<float> rope_cos_none_, rope_sin_none_;
 
-    // think 开关（-think）：开启时流式输出包含 to=self 私有推理
-    bool think_on_ = false;
 };
 
 } // namespace lhm

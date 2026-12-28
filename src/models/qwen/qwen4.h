@@ -41,7 +41,7 @@
 
 namespace lhm {
 
-class Qwen4 final : public ModelBase, public kernels::Host {
+class Qwen4 final : public ModelBase {
 public:
     Qwen4() = default;
     // 析构在 .cpp 中定义：执行器成员为不完整类型。
@@ -58,7 +58,6 @@ public:
 
     // chat 模板 / think（官方 Qwen4-35B-A3B 模板，含 Reasoning effort 系统段）
     bool supports_think() const override { return true; }
-    void set_think_enabled(bool on) override { think_on_ = on; }
     std::string build_chat_prompt(const std::string& user_text) const override;
     // -think 关闭时过滤思考段，只输出最终答复
     std::unique_ptr<StreamFilter> create_stream_filter() const override;
@@ -177,18 +176,6 @@ private:
     // layer_types 数组一致性校验 + QSA compress ratios 赋值
     void apply_layer_types(const LmfReader& lmf);
 
-    // ---- kernels::Host：注册式 kernel 的 host 侧能力 -------------------
-    void host_gemv(const WMat& w, const float* x, float* y) const override;
-    void host_gemv_perm(const WMat& w, const int32_t* perm, int64_t rows,
-                        const float* x, float* y) const override;
-    WMat host_wmat_rows(const WMat& w, int64_t off,
-                        int64_t rows) const override;
-    void host_gemv2(const WMat& w1, const WMat& w2, const float* x,
-                    float* y1, float* y2) const override;
-    void host_gemm(const WMat& w, const float* X, int n,
-                   float* Y) const override;
-    ThreadPool& host_pool() const override { return ModelBase::pool(); }
-
     // ---- 计算图（唯一执行路径）------------------------------------------
     void emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
                     int& ple_emb_slot, int& out_slot, int& logits_slot);
@@ -207,15 +194,9 @@ private:
     // 计算图 / 执行器（body 图止于 head mixer，decode 图多一个 LMHead）
     ComputeGraph body_graph_, decode_graph_;
     std::unique_ptr<kernels::HostGraphExecutor> body_exec_, decode_exec_;
-    duma::BackendKind host_kind_ = duma::BackendKind::Cpu;
-    bool graph_ready_ = false;
-public:
-    // 计算图稳定快照（tools/graph_dump + ci/check_graph.py golden）
-    std::string dump_compute_graph() const override {
-        return graph_ready_ ? decode_graph_.dump() : std::string();
+    const ComputeGraph* main_decode_graph() const override {
+        return graph_ready_ ? &decode_graph_ : nullptr;
     }
-private:
-    bool graph_dev_failed_ = false;
     int  body_res_slot_ = -1, body_emb_slot_ = -1, body_out_slot_ = -1;
     int  decode_res_slot_ = -1, decode_emb_slot_ = -1, decode_logits_slot_ = -1;
     WMat embed_;                        // (vocab, H)
@@ -232,14 +213,8 @@ private:
     // token 历史（PLE n-gram 哈希用；按位置记录，reset 清 -1）
     std::vector<int> tok_hist_;
 
-    // RoPE 缓存
-    bool think_on_ = false;   // think 开关（Engine 经 set_think_enabled 下发）
-
-    // RoPE 缓存
-    int rope_p_ = -1;
-    std::vector<float> rope_cos_, rope_sin_;
-    int idx_p_ = -1;
-    std::vector<float> idx_cos_, idx_sin_;   // indexer rope
+    // RoPE 缓存（主注意力 + indexer 各一套）
+    RopeCache rope_, idx_rope_;
 
     // 递推状态快照（save/restore；KV cache 按位置覆写无需快照）
     struct Snapshot {

@@ -43,30 +43,6 @@ Qwen35::Qwen35() = default;
 Qwen35::~Qwen35() = default;   // graph_exec_ 在此可见完整类型
 
 // ---------------------------------------------------------------------------
-// kernels::Host：注册式 kernel 访问通用能力的唯一入口。
-// 只做转发，不含任何 OpType / 后端判定；分派已收敛到 KernelTable。
-// ---------------------------------------------------------------------------
-void Qwen35::host_gemv(const WMat& w, const float* x, float* y) const {
-    wgemv(w, x, y);
-}
-void Qwen35::host_gemv_perm(const WMat& w, const int32_t* perm, int64_t rows,
-                            const float* x, float* y) const {
-    wgemv_rows_perm(w, perm, rows, x, y);
-}
-Qwen35::WMat Qwen35::host_wmat_rows(const WMat& w, int64_t off,
-                                    int64_t rows) const {
-    return rows_slice(w, off, rows);
-}
-void Qwen35::host_gemv2(const WMat& w1, const WMat& w2, const float* x,
-                        float* y1, float* y2) const {
-    wgemv2(w1, w2, x, y1, y2);
-}
-void Qwen35::host_gemm(const WMat& w, const float* X, int n, float* Y) const {
-    wgemm(w, X, n, Y);
-}
-ThreadPool& Qwen35::host_pool() const { return ModelBase::pool(); }
-
-// ---------------------------------------------------------------------------
 // config 解析（Qwen3.5 特有键；通用键见 Model::parse_config 默认实现）
 // ---------------------------------------------------------------------------
 ModelConfig Qwen35::parse_config(const LmfReader& lmf) const {
@@ -171,14 +147,14 @@ int64_t Qwen35::runtime_memory() const {
     }
     bytes += f32bytes(final_norm_);
     // RoPE cos/sin 缓存（按位置复用）
-    bytes += f32bytes(rope_cos_) + f32bytes(rope_sin_);
+    bytes += (int64_t)rope_.bytes();
     // 计算图激活槽位（页对齐堆缓冲）：decode 单 token 图 + prefill/
     // verify 批量图 + Gemm 批量尾图（懒构建，未建时为 0）
     bytes += (int64_t)decode_graph_.pool().total_elems() *
              (int64_t)sizeof(float);
     bytes += (int64_t)verify_graph_.pool().total_elems() *
              (int64_t)sizeof(float);
-    bytes += (int64_t)gemm_graph_.pool().total_elems() *
+    bytes += (int64_t)gemm_tail_.graph().pool().total_elems() *
              (int64_t)sizeof(float);
     return bytes;
 }
@@ -200,11 +176,7 @@ bool Qwen35::init(const ModelConfig& cfg, const std::string& backend) {
     // 之后模型/执行器只查 BackendCapability，不持有布尔开关。
     //   metal：权重投影走 Apple GPU（统一内存零拷贝，load 期注册 mmap）；
     //   cuda ：权重整体上传显存（x/y 每次经 PCIe 往返，同步语义）。
-    const duma::BackendKind kind = kernels::probe(backend.c_str());
-    const auto& cap = kernels::cap(kind);
-    LHM_INFO("qwen35::init: backend={} kind={} available={} dtypes={:#x}",
-             backend, (int)kind, cap.available ? "true" : "false",
-             cap.gemv_dtypes);
+    probe_backend(backend, "qwen35");
     if (cfg_.lin_num_k_heads <= 0) cfg_.lin_num_k_heads = cfg_.lin_num_v_heads;
     if (cfg_.lin_conv_kernel <= 0) cfg_.lin_conv_kernel = 4;
 
@@ -586,8 +558,7 @@ bool Qwen35::init_device_state() {
              ok ? "-" : state_.error());
     if (ok) {
         // host 侧 rope 表按位置复用；设备副本由管理器每 token 上传。
-        rope_cos_.assign((size_t)half, 0.f);
-        rope_sin_.assign((size_t)half, 0.f);
+        rope_.configure(half, rot_dim, (float)c.rope_theta);
     }
     return ok;
 }
@@ -599,9 +570,7 @@ bool Qwen35::load_weights(const LmfReader& lmf) {
     // 权重 mmap 注册/上传统一交给 KernelTable（按 probe 选中的后端）：
     // Metal 注册为 GPU 可访问共享内存（零拷贝）；CUDA 整体上传显存。
     // 失败时对应 BackendCapability 被关闭，后续 kernel 显式落回 CPU。
-    LHM_DEBUG("qwen35: register weights {} MB", lmf.mmap_size() >> 20);
-    if (kernels::selected() != duma::BackendKind::Cpu)
-        kernels::register_weights(lmf.mmap_base(), lmf.mmap_size());
+    register_weight_mmap(lmf);
 
     // 内嵌 chat_template.jinja（converter 写入 asset）：带 reasoning_effort
     // 变量的模板 = Qwen3.8 官方模板，thinking 开启时需追加 reasoning
@@ -723,17 +692,19 @@ bool Qwen35::load_weights(const LmfReader& lmf) {
             LHM_WARN("cuda: 设备镜像就绪但能力位 device_resident/graph_capture "
                      "不全，decode 图走 host 执行器");
         }
-        host_kind_   = kernels::gemv_active(duma::BackendKind::Metal)
-                           ? duma::BackendKind::Metal
-                           : duma::BackendKind::Cpu;
+        host_kind_ = select_host_kind();
         graph_exec_ = std::make_unique<kernels::HostGraphExecutor>(
                 std::cref(*this), host_kind_, cfg_.max_ctx, &graph_dev_failed_);
         // prefill/verify 图与 Gemm 批量尾图共用 host 执行器（CUDA 持久
         // 状态驻显存时 verify_ready_ 为 false，投机走 decode 图逐 token）
         verify_exec_ = std::make_unique<kernels::HostGraphExecutor>(
                 std::cref(*this), host_kind_, cfg_.max_ctx, &graph_dev_failed_);
-        gemm_exec_   = std::make_unique<kernels::HostGraphExecutor>(
-                std::cref(*this), host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+        gemm_tail_.configure(lm_head_, cfg_.hidden_size, cfg_.vocab_size,
+                             0.f, 1.f,
+                             std::make_unique<kernels::HostGraphExecutor>(
+                                 std::cref(*this), host_kind_, cfg_.max_ctx,
+                                 &graph_dev_failed_),
+                             "qwen35", true);
         // load 期冻结两套 kernel 计划并按需录制整图（执行器类在下方定义，
         // 故经这个后置函数统一调用）；缺 kernel 直接加载失败，不静默兜底。
         if (!freeze_executor_plans()) return false;
@@ -761,14 +732,11 @@ bool Qwen35::load_weights(const LmfReader& lmf) {
 
 // RoPE cos/sin 按位置缓存：同一位置的多个
 // full-attn 层只算一次 pow/cos/sin）。
-void Qwen35::ensure_rope(int p, int half, int rot_dim) {
-    if (rope_p_ == p && (int)rope_cos_.size() == half) return;
-    rope_p_ = p;
-    rope_cos_.assign((size_t)half, 0.f);
-    rope_sin_.assign((size_t)half, 0.f);
-    // 频率/角度数学唯一实现在 duma::ref（ops::rope_tables 是薄封装）
-    ops::rope_tables(p, half, rot_dim, (float)cfg_.rope_theta,
-                     rope_cos_.data(), rope_sin_.data());
+void Qwen35::ensure_rope(int p) {
+    const int rot_dim = std::max(8, (int)(cfg_.head_dim * cfg_.rot_factor)) & ~7;
+    const int half    = std::min(rot_dim / 2, cfg_.head_dim / 2);
+    rope_.configure(half, rot_dim, (float)cfg_.rope_theta);
+    rope_.ensure(p);
 }
 
 // ---------------------------------------------------------------------------
@@ -787,12 +755,7 @@ bool Qwen35::capture_decode_graph() {
         LHM_WARN("capture_decode_graph: cuda_exec_ is null");
         return false;
     }
-    LHM_INFO("capture_decode_graph: starting capture ({} nodes)",
-             decode_graph_.num_nodes());
-    const bool recorded = cuda_exec_->capture(decode_graph_);
-    state_.discard_trial();
-    LHM_INFO("capture_decode_graph: recorded={}", recorded ? "yes" : "no");
-    return recorded;
+    return capture_and_discard(*cuda_exec_, decode_graph_, state_, "qwen35");
 }
 
 // load 期一次性冻结执行计划：capture 内只跑已冻结的 plan，不查表。
@@ -870,9 +833,7 @@ bool Qwen35::graph_forward(int token, int pos, float* logits,
                     sizeof(float) * (size_t)c.hidden_size);
 
     // RoPE（按位置缓存）
-    const int rot_dim = std::max(8, (int)(c.head_dim * c.rot_factor)) & ~7;
-    const int half    = std::min(rot_dim / 2, c.head_dim / 2);
-    ensure_rope(pos, half, rot_dim);
+    ensure_rope(pos);
 
     // 持久状态已驻显存时不得在主机上继续（KV cache 主机副本已过期），
     // 由调用方显式报错，绝不静默算出错误结果。
@@ -881,8 +842,8 @@ bool Qwen35::graph_forward(int token, int pos, float* logits,
     ExecContext ctx;
     ctx.token      = token;
     ctx.pos        = pos;
-    ctx.rope_cos   = rope_cos_.data();
-    ctx.rope_sin   = rope_sin_.data();
+    ctx.rope_cos   = rope_.cos();
+    ctx.rope_sin   = rope_.sin();
     ctx.logits     = logits;
     ctx.vocab_size = c.vocab_size;
     return decode_graph_.execute(*graph_exec_, ctx);
@@ -910,15 +871,13 @@ bool Qwen35::graph_forward_nologits(int token, int pos,
     if (emb_override)
         std::memcpy(verify_graph_.pool().ptr(verify_x_slot_),
                     emb_override, sizeof(float) * (size_t)c.hidden_size);
-    const int rot_dim = std::max(8, (int)(c.head_dim * c.rot_factor)) & ~7;
-    const int half    = std::min(rot_dim / 2, c.head_dim / 2);
-    ensure_rope(pos, half, rot_dim);
+    ensure_rope(pos);
 
     ExecContext ctx;
     ctx.token      = token;
     ctx.pos        = pos;
-    ctx.rope_cos   = rope_cos_.data();
-    ctx.rope_sin   = rope_sin_.data();
+    ctx.rope_cos   = rope_.cos();
+    ctx.rope_sin   = rope_.sin();
     ctx.vocab_size = c.vocab_size;
     return verify_graph_.execute(*verify_exec_, ctx);
 }
@@ -929,45 +888,7 @@ bool Qwen35::graph_forward_nologits(int token, int pos,
 // 图 LMHead 的 gemv 逐位一致（wgemm 与 wgemv 同 dtype 分派/累加顺序，
 // 见 ModelBase::wgemm），保证量化权重下 greedy argmax 验证不漂移。
 bool Qwen35::gemm_tail(const float* X, int n, float* Y) {
-    const ModelConfig& c = cfg_;
-    if (n <= 0 || !gemm_exec_) return false;
-    ComputeGraph& g = gemm_graph_;
-    if (n > gemm_cap_) {
-        g.clear();
-        GraphBuilder b(g);
-        gemm_in_slot_ = b.alloc((size_t)n * (size_t)c.hidden_size);
-        b.mark_external_input(gemm_in_slot_);
-        gemm_out_slot_ = b.alloc((size_t)n * (size_t)c.vocab_size);
-        MatAttrs ma;
-        ma.weight = &lm_head_;
-        ma.rows   = (uint32_t)c.vocab_size;
-        ma.cols   = (uint32_t)c.hidden_size;
-        ma.n      = n;
-        b.add_node(OpType::Gemm, {gemm_in_slot_}, {gemm_out_slot_}, ma);
-        if (!b.finalize(false)) {
-            LHM_ERROR("gemm_graph: finalize 失败: {}", b.error());
-            gemm_cap_ = 0;
-            return false;
-        }
-        if (!gemm_exec_->freeze_plan(g, nullptr)) {
-            LHM_ERROR("gemm_graph: kernel 计划生成失败");
-            gemm_cap_ = 0;
-            return false;
-        }
-        gemm_cap_ = n;
-        LHM_INFO("gemm_graph: 批量尾图就绪（B={}，{}x{} logits 一次算出）",
-                 n, n, c.vocab_size);
-    }
-    // 本轮候选数可能小于容量：只改节点 attrs 的 n，执行计划不变。
-    std::get<MatAttrs>(g.mutable_nodes()[0].attrs).n = n;
-    std::memcpy(g.pool().ptr(gemm_in_slot_), X,
-                sizeof(float) * (size_t)n * (size_t)c.hidden_size);
-    ExecContext ctx;
-    ctx.vocab_size = c.vocab_size;
-    if (!g.execute(*gemm_exec_, ctx)) return false;
-    std::memcpy(Y, g.pool().ptr(gemm_out_slot_),
-                sizeof(float) * (size_t)n * (size_t)c.vocab_size);
-    return true;
+    return gemm_tail_.run(X, n, Y);
 }
 
 // 按图执行一次单 token decode（CUDA 设备执行器）：
@@ -989,19 +910,17 @@ bool Qwen35::graph_forward_cuda(int token, int pos, float* logits,
                     emb_override, sizeof(float) * (size_t)c.hidden_size);
 
     // RoPE cos/sin（按位置缓存 + 每 token 更新设备副本）
-    const int rot_dim = std::max(8, (int)(c.head_dim * c.rot_factor)) & ~7;
-    const int half    = std::min(rot_dim / 2, c.head_dim / 2);
-    ensure_rope(pos, half, rot_dim);
+    ensure_rope(pos);
     // 每 token 的可变参数（rope 表 + 位置）由 L0 状态管理器上传；
     // kernel 只持有固定设备指针，因此整图可复用录制好的执行计划。
-    if (!state_.begin_step(pos, rope_cos_.data(), rope_sin_.data()))
+    if (!state_.begin_step(pos, rope_.cos(), rope_.sin()))
         return false;
 
     ExecContext ctx;
     ctx.token         = token;
     ctx.pos           = pos;
-    ctx.rope_cos      = rope_cos_.data();
-    ctx.rope_sin      = rope_sin_.data();
+    ctx.rope_cos      = rope_.cos();
+    ctx.rope_sin      = rope_.sin();
     ctx.rope_cos_dev  = state_.rope_cos();
     ctx.rope_sin_dev  = state_.rope_sin();
     ctx.pos_dev       = state_.position();
@@ -1043,12 +962,6 @@ bool Qwen35::graph_forward_cuda(int token, int pos, float* logits,
 std::vector<float> Qwen35::forward(const std::vector<int>& tokens,
                                    int pos) {
     const ModelConfig& c = cfg_;
-    std::vector<float> logits;
-    if (tokens.empty()) return logits;
-    if (!graph_ready_) {
-        LHM_ERROR("forward: decode 计算图未构建，无法执行");
-        return logits;
-    }
     LHM_TRACE("qwen35::forward: {} tokens @ pos {} (path={})",
               tokens.size(), pos,
               state_.ready() ? "cuda"
@@ -1058,78 +971,39 @@ std::vector<float> Qwen35::forward(const std::vector<int>& tokens,
     // 唯一执行路径：按计算图逐 token 递推（prefill 与 decode 同构）。
     // CUDA 后端图内持久状态驻显存，输入输出只有 embedding H2D / logits
     // D2H；任何 kernel 失败都显式报错，不回退主机计算（主机副本已过期）。
-    logits.resize((size_t)c.vocab_size);
     // 多模态注入状态复位（span 相对本次 tokens 下标）
     emb_cursor_ = 0;
     const bool has_emb = !pending_emb_.empty();
     // prefill 图（host）：多 token prefill 时前缀 token 走无 LMHead 的
     // 层堆栈图（只推进 KV/递推状态），只有最后一个 token 过 decode 图
     // 算 logits——消除 prefill 期逐 token 的 vocab 级 LMHead 开销。
-    if (tokens.size() > 1 && !state_.ready() && verify_ready_ &&
-        verify_exec_ && verify_exec_->plan_ready()) {
-        for (size_t ti = 0; ti + 1 < tokens.size(); ++ti) {
-            const int tok = tokens[ti];
-            const int p   = pos + (int)ti;
-            if (p >= c.max_ctx || tok < 0 || tok >= c.vocab_size) {
-                logits.clear();
-                return logits;
-            }
-            if (!graph_forward_nologits(tok, p, emb_row_for((int)ti))) {
-                LHM_ERROR("forward: token {} @pos {} prefill 图执行失败",
-                          tok, p);
-                logits.clear();
-                return logits;
-            }
-        }
-        const int last = tokens.back();
-        const int lp   = pos + (int)tokens.size() - 1;
-        if (lp >= c.max_ctx || last < 0 || last >= c.vocab_size) {
-            logits.clear();
-            return logits;
-        }
-        if (!graph_forward(last, lp, logits.data(),
-                           emb_row_for((int)tokens.size() - 1))) {
-            LHM_ERROR("forward: token {} @pos {} 图执行失败", last, lp);
-            logits.clear();
-            return logits;
-        }
-        // 注入 span 必须全部命中（否则 prompt 与 span 不符，显式失败）
-        if (has_emb && emb_cursor_ < (int)pending_emb_.size()) {
-            LHM_ERROR("forward: 多模态注入 span 未被完整消费"
-                      "（cursor={}, 共 {} 段），prompt 与 span 不符",
-                      emb_cursor_, pending_emb_.size());
-            logits.clear();
-            return logits;
-        }
-        return logits;
-    }
-    for (size_t ti = 0; ti < tokens.size(); ++ti) {
-        const int tok = tokens[ti];
-        const int p   = pos + (int)ti;
-        if (p >= c.max_ctx || tok < 0 || tok >= c.vocab_size) {
-            logits.clear();
-            return logits;
-        }
-        const float* ov = has_emb ? emb_row_for((int)ti) : nullptr;
-        const bool ok = state_.ready()
-                            ? graph_forward_cuda(tok, p, logits.data(), ov)
-                            : graph_forward(tok, p, logits.data(), ov);
-        if (!ok) {
-            LHM_ERROR("forward: token {} @pos {} 图执行失败", tok, p);
-            logits.clear();
-            return logits;
-        }
-    }
+    const bool use_verify_prefix =
+        tokens.size() > 1 && !state_.ready() && verify_ready_ &&
+        verify_exec_ && verify_exec_->plan_ready();
+    std::vector<float> logits = forward_tokens(
+        tokens, pos, "qwen35", [&](int tok, int p, float* out) {
+            if (p >= c.max_ctx || tok < 0 || tok >= c.vocab_size)
+                return false;
+            const int ti = p - pos;
+            const float* ov = has_emb ? emb_row_for(ti) : nullptr;
+            if (use_verify_prefix && !out)
+                return graph_forward_nologits(tok, p, ov);
+            const bool ok = state_.ready()
+                                ? graph_forward_cuda(tok, p, out, ov)
+                                : graph_forward(tok, p, out, ov);
+            if (ok && state_.ready()) state_dev_ = StateDev::Device;
+            return ok;
+        });
+    if (logits.empty()) return logits;
+    // 注入 span 必须全部命中（否则 prompt 与 span 不符，显式失败）
     if (has_emb && emb_cursor_ < (int)pending_emb_.size()) {
-        LHM_ERROR("forward: 多模态注入 span 未被完整消费，prompt 与 "
-                  "span 不符");
-        logits.clear();
-        return logits;
+        LHM_ERROR("forward: 多模态注入 span 未被完整消费"
+                  "（cursor={}, 共 {} 段），prompt 与 span 不符",
+                  emb_cursor_, pending_emb_.size());
+        return {};
     }
-    if (state_.ready()) state_dev_ = StateDev::Device;
     return logits;
 }
-
 
 // ---------------------------------------------------------------------------
 // 投机解码（speculative decoding）verify 路径
@@ -1186,13 +1060,7 @@ bool Qwen35::supports_speculative() const {
     if (state_.ready()) return false;
     if (!verify_ready_ || !verify_exec_ || !verify_exec_->plan_ready())
         return false;
-    const duma::KernelTable& t = duma::KernelTable::instance();
-    for (const auto& nd : verify_graph_.nodes()) {
-        const duma::KernelEntry* e =
-            t.get(kernels::op_id(nd.op), host_kind_);
-        if (!e || !e->cap.snapshot_safe) return false;
-    }
-    return true;
+    return snapshot_safe_all(verify_graph_, host_kind_);
 }
 
 void Qwen35::reset_state() {
@@ -1316,70 +1184,11 @@ std::string Qwen35::build_chat_prompt(
     return prompt;
 }
 
-namespace {
-
-// think 段流式过滤器（think 关闭时使用）：跨 token 增量匹配。
-// think 段内容整体缓冲（而非边收边丢）：闭合则丢弃；未闭合（如
-// max_tokens 截断在思考中途）在 flush 时回吐，避免空响应。
-class ThinkTagFilter final : public Model::StreamFilter {
-public:
-    std::string feed(const std::string& piece) override {
-        buf_ += piece;
-        std::string out;
-        size_t pos = 0;
-        for (;;) {
-            const size_t p = in_think_ ? buf_.find(kThinkClose, pos)
-                                       : buf_.find(kThinkOpen, pos);
-            if (p == std::string::npos) break;
-            if (!in_think_) {
-                out += buf_.substr(pos, p - pos);
-            } else {
-                think_buf_.clear();  // think 闭合：缓冲内容整体丢弃
-            }
-            // kThinkOpen/kThinkClose 是 const char*：sizeof 得到指针宽度而非
-            // 标签长度（64-bit 上 sizeof(kThinkClose)-1==7，会漏掉 '>'）。
-            pos       = p + (in_think_ ? std::strlen(kThinkClose)
-                                       : std::strlen(kThinkOpen));
-            in_think_ = !in_think_;
-            if (!in_think_) think_buf_.clear();
-        }
-        constexpr size_t kTailKeep = 8;  // 最长标签 8 字节，跨 piece 匹配
-        if (!in_think_) {
-            const size_t safe = buf_.size() - pos > kTailKeep
-                                    ? buf_.size() - pos - kTailKeep
-                                    : 0;
-            if (safe > 0) out += buf_.substr(pos, safe);
-            buf_ = buf_.substr(pos + safe);
-        } else {
-            // think 内容全部缓冲（flush 未闭合时回吐），buf_ 清空
-            think_buf_ += buf_.substr(pos);
-            buf_.clear();
-        }
-        return out;
-    }
-
-    std::string flush() override {
-        if (!in_think_) return std::move(buf_);
-        // 未闭合 think 段（截断）：回吐缓冲的思考内容
-        buf_.clear();
-        return std::move(think_buf_);
-    }
-
-private:
-    static constexpr const char* kThinkOpen  = "<think>";
-    static constexpr const char* kThinkClose = "</think>";
-    std::string buf_;
-    std::string think_buf_;
-    bool        in_think_ = false;
-};
-
-} // namespace
-
 std::unique_ptr<Model::StreamFilter>
 Qwen35::create_stream_filter() const {
     // think 开启时直通（思考原样输出），关闭时过滤 think 段
     if (think_on_) return Model::create_stream_filter();
-    return std::make_unique<ThinkTagFilter>();
+    return Model::make_think_tag_filter(false);
 }
 
 } // namespace lhm

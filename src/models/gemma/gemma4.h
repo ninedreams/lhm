@@ -40,7 +40,7 @@
 
 namespace lhm {
 
-class Gemma4 final : public ModelBase, public kernels::Host {
+class Gemma4 final : public ModelBase {
 public:
     Gemma4() = default;
     // 析构在 .cpp 中定义：执行器成员为不完整类型。
@@ -74,9 +74,8 @@ public:
     // 某个算子缺 kernel 或未声明快照语义，这里会自动变假而非误开。
     bool supports_speculative() const override;
 
-    // 计算图稳定快照（tools/graph_dump + ci/check_graph.py golden）
-    std::string dump_compute_graph() const override {
-        return graph_ready_ ? decode_graph_.dump() : std::string();
+    const ComputeGraph* main_decode_graph() const override {
+        return graph_ready_ ? &decode_graph_ : nullptr;
     }
 
     // Gemma4 对话模板（canonical chat template 简化版，无工具/思考）：
@@ -136,18 +135,6 @@ private:
         float layer_scalar = 1.f;
     };
 
-    // ---- kernels::Host：注册式 kernel 的 host 侧能力 -------------------
-    void host_gemv(const WMat& w, const float* x, float* y) const override;
-    void host_gemv_perm(const WMat& w, const int32_t* perm, int64_t rows,
-                        const float* x, float* y) const override;
-    WMat host_wmat_rows(const WMat& w, int64_t off,
-                        int64_t rows) const override;
-    void host_gemv2(const WMat& w1, const WMat& w2, const float* x,
-                    float* y1, float* y2) const override;
-    void host_gemm(const WMat& w, const float* X, int n,
-                   float* Y) const override;
-    ThreadPool& host_pool() const override { return ModelBase::pool(); }
-
     // ---- 计算图 --------------------------------------------------------
     // 图堆栈 emit：decode 图（含 final RMSNorm + LMHead）与 body 图
     //（止于 final RMSNorm，供 forward_all 攒批后走 Gemm 批量尾图）共用。
@@ -163,13 +150,10 @@ private:
     bool cuda_decode_active() const {
         return graph_cuda_ready_ && decode_cuda_exec_ != nullptr;
     }
-    void build_gemm_tail(int n);
     // 按图执行一次单 token 前向；logits 为空指针时只写到 fnorm 槽
     bool graph_forward(int token, int pos, float* logits, float* fnorm_out);
     // 设备驻留路径：embedding/PLE H2D → RoPE/pos 上传 → 设备图执行 → 回拷。
     bool graph_forward_cuda(int token, int pos, float* logits, float* fnorm_out);
-    // 批量 LMHead 尾图：X (n,H) 行主序 → Y (n,vocab)（含 softcap）
-    bool graph_lm_head_batch(const float* X, int n, float* Y);
 
     // 按位置缓存两套 RoPE cos/sin 表（full / sliding）
     void ensure_rope(int pos);
@@ -187,29 +171,22 @@ private:
     // ---- 图 / 执行器 ---------------------------------------------------
     ComputeGraph decode_graph_;   // 单 token：层堆栈 + final norm + LMHead
     ComputeGraph body_graph_;     // 单 token：层堆栈 + final norm（无 LMHead）
-    ComputeGraph tail_graph_;     // 批量 LMHead（n 行 Gemm + softcap）
+    GemmTailHelper tail_;         // 批量 LMHead（n 行 Gemm + softcap）
     std::unique_ptr<kernels::HostGraphExecutor> decode_exec_;
     std::unique_ptr<kernels::HostGraphExecutor> body_exec_;
-    std::unique_ptr<kernels::HostGraphExecutor> tail_exec_;
     // CUDA 设备驻留状态与设备执行器（decode 录制整图；body 逐节点执行）
     duma::StateManager state_;
     std::vector<kernels::DeviceView> decode_dev_views_;
     std::vector<kernels::DeviceView> body_dev_views_;
     std::unique_ptr<kernels::DeviceGraphExecutor> decode_cuda_exec_;
     std::unique_ptr<kernels::DeviceGraphExecutor> body_cuda_exec_;
-    duma::BackendKind host_kind_ = duma::BackendKind::Cpu;
-    bool graph_ready_ = false;
     bool graph_cuda_ready_ = false;
-    bool graph_dev_failed_ = false;
     int  decode_x_slot_ = -1, decode_pe_slot_ = -1, decode_logits_slot_ = -1;
     int  body_x_slot_ = -1, body_pe_slot_ = -1, body_fnorm_slot_ = -1;
-    int  tail_x_slot_ = -1, tail_out_slot_ = -1, tail_n_ = 0;
 
     // RoPE cos/sin 按位置缓存（full 层用 rope_theta + partial rotary，
     // sliding 层用 rope_local_theta 全旋转）
-    int                rope_pos_ = -1;
-    std::vector<float> rope_cos_f_, rope_sin_f_;
-    std::vector<float> rope_cos_s_, rope_sin_s_;
+    RopeCache rope_f_, rope_s_;
 
     float embed_scale_      = 1.f;  // sqrt(hidden)
     float ple_embed_scale_  = 1.f;  // sqrt(ple_dim)

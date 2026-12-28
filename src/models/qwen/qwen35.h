@@ -30,7 +30,7 @@ namespace lhm {
 // 的权重投影与线程池，不再在模型层写 OpType 分派。
 // 非 final：Qwen3.5-VL（视觉塔）等变体继承本类复用全部文本栈
 //（图构建 / forward / 投机 / think），只加多模态编码与注入。
-class Qwen35 : public ModelBase, public kernels::Host {
+class Qwen35 : public ModelBase {
 public:
     Qwen35();
     // 析构在 .cpp 中定义：graph_exec_ 持有不完整类型 HostGraphExecutor
@@ -53,9 +53,8 @@ public:
     // think 开关由 chat template 预填充实现（官方 enable_thinking 语义）：
     // 关闭时 assistant 段预填空 think 段，模型视思考已结束直接输出正文；
     // 开启时预填开标签，模型先输出思考再输出正文。关闭时流式输出还需
-    // 过滤 think 段（跨 token 增量匹配，见 ThinkTagFilter）。
+    // 过滤 think 段（跨 token 增量匹配，见 Model::make_think_tag_filter）。
     bool supports_think() const override { return true; }
-    void set_think_enabled(bool on) override { think_on_ = on; }
     std::string build_chat_prompt(
         const std::string& user_text) const override;
     std::unique_ptr<StreamFilter> create_stream_filter() const override;
@@ -75,8 +74,8 @@ public:
     bool graph_exec() const { return graph_ready_; }
     // 只读观测接口（跨后端 golden 用）：不修改执行路径。
     const ComputeGraph& decode_graph() const { return decode_graph_; }
-    std::string dump_compute_graph() const override {
-        return graph_ready_ ? decode_graph_.dump() : std::string();
+    const ComputeGraph* main_decode_graph() const override {
+        return graph_ready_ ? &decode_graph_ : nullptr;
     }
     // 跨后端 golden 的只读观测：由 Capability 推导，不再是字段。
     bool metal_gemv_active() const {
@@ -162,19 +161,15 @@ private:
     bool verify_ready_       = false;  // prefill/verify 图已构建且可执行
     int  verify_x_slot_      = -1;     // 图输入槽（embedding 输出）
     int  verify_fnorm_slot_  = -1;     // final RMSNorm 输出槽
-    duma::BackendKind host_kind_ = duma::BackendKind::Cpu;  // host 执行器后端
     std::unique_ptr<kernels::HostGraphExecutor> verify_exec_;  // verify 图 host 执行器
     // 按图执行一次单 token 前向（prefill/verify 图，无 LMHead）：
     // 只推进 KV cache 与递推状态，fnorm 留在槽位由调用方取走。
     bool graph_forward_nologits(int token, int pos,
                                 const float* emb_override = nullptr);
     // ---- Gemm 批量尾图（OpType::Gemm 落地）-------------------------------
-    // gemm_graph_：单 Gemm 节点，X (n,H) 行主序 → Y (n,vocab)。容量
-    //（n 上限）按首次/增长需求懒重建；每次 verify 的候选数小于容量时
-    // 改写节点 attrs 的 n。
-    ComputeGraph                  gemm_graph_;
-    std::unique_ptr<kernels::HostGraphExecutor> gemm_exec_;
-    int  gemm_in_slot_ = -1, gemm_out_slot_ = -1, gemm_cap_ = 0;
+    // 容量（n 上限）按首次/增长需求懒重建；每次 verify 的候选数小于
+    // 容量时只改写节点 attrs 的 n。
+    GemmTailHelper gemm_tail_;
     bool gemm_tail(const float* X, int n, float* Y);
     // ---- 计算图执行 --------------------------------------------------
     // 执行器按后端选择同一张图：
@@ -191,17 +186,6 @@ private:
     // logits D2H；持久状态（KV cache / deltanet）驻显存。
     bool graph_forward_cuda(int token, int pos, float* logits,
                             const float* emb_override = nullptr);
-    // kernels::Host：把 ModelBase 的通用能力转发给注册式 kernel。
-    void host_gemv(const WMat& w, const float* x, float* y) const override;
-    void host_gemv_perm(const WMat& w, const int32_t* perm, int64_t rows,
-                        const float* x, float* y) const override;
-    WMat host_wmat_rows(const WMat& w, int64_t off,
-                        int64_t rows) const override;
-    void host_gemv2(const WMat& w1, const WMat& w2, const float* x,
-                    float* y1, float* y2) const override;
-    void host_gemm(const WMat& w, const float* X, int n,
-                   float* Y) const override;
-    ThreadPool& host_pool() const override;
     // 持久状态所在设备。L0 状态管理器就绪后状态驻显存，主机副本不再
     // 参与计算（快照/重置由管理器的 clear_state 显式处理）；此时禁止
     // 任何 host 计算路径介入，避免"状态分裂"。
@@ -211,15 +195,13 @@ private:
     // load 期冻结 host/cuda 两套 kernel 执行计划
     bool freeze_executor_plans();
     // RoPE cos/sin 按位置缓存
-    void ensure_rope(int p, int half, int rot_dim);
+    void ensure_rope(int p);
     std::unique_ptr<kernels::HostGraphExecutor>     graph_exec_;
     std::unique_ptr<kernels::DeviceGraphExecutor> cuda_exec_;
-    bool graph_ready_ = false;      // 图已构建且可执行（host）
     bool graph_cuda_ready_ = false; // 图已构建且设备镜像可用（CUDA）
     int  graph_x_slot_ = -1;        // 图输入槽（embedding 输出）
     int  graph_logits_slot_ = -1;   // 图输出槽（LMHead 输出）
     StateDev state_dev_ = StateDev::Host;  // 持久状态当前所在设备
-    bool graph_dev_failed_ = false;        // 设备 kernel 失败标记
 
     std::vector<Layer> layers_;
     WMat embed_;      // (vocab, hidden)
@@ -233,12 +215,9 @@ private:
     std::vector<std::vector<std::vector<float>>> step_states_;
     int spec_steps_ = 0;   // 当前快照步容量（0 = 未初始化）
 
-    // RoPE cos/sin 按位置缓存：同 token 的多个 full-attn 层共享一次
-    // pow/cos/sin 计算（原来逐层重复，8 层 × half 次）
-    int               rope_p_ = -1;
-    std::vector<float> rope_cos_, rope_sin_;
+    // RoPE cos/sin 按位置缓存：同 token 的多个 full-attn 层与设备副本共享
+    RopeCache rope_;
 
-    bool think_on_ = false;   // think 开关（Engine 经 set_think_enabled 下发）
     // 内嵌 chat_template.jinja 是否带 reasoning_effort 指令（Qwen3.8 官方
     // 模板：thinking 开启时 system 段追加 reasoning effort 说明，默认
     // xhigh）。旧 lmf（Qwen3.5-4B）无该 asset 或模板不含该变量时保持
