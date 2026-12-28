@@ -114,8 +114,10 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
   单架构语义 → Extension）。`finalize()` 会强制扩展算子带
   `clone_params`（参数必须深拷贝进节点，图活过构造作用域）且参数非空。
 
-- **类型化 attrs**：原 35 字段大联合 `OpParams` 拆成 5 个 attrs 结构
-  （`std::variant`），`finalize()` 校验 op ↔ attrs 类型、形状与槽位容量。
+- **类型化 attrs**：原 35 字段大联合 `OpParams` 拆成 8 个 attrs 结构
+  （`NormAttrs / ElemAttrs / MatAttrs / AttnAttrs / DeltaAttrs / GluAttrs /
+  ScaleAttrs / ExtensionAttrs`，`std::variant`），`finalize()` 校验 op ↔ attrs
+  类型、形状与槽位容量。
 - **`TensorDesc` / `MemoryPlane`**：槽位描述（shape/dtype/stride/slot）在
   L1，页对齐分配、Metal 共享内存注册与 CUDA 设备镜像在 L0 `MemoryPlane`
   （保留 16KB 页对齐语义）；`finalize` 的 liveness 规划可压缩物理槽位。
@@ -203,7 +205,8 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
    一次能力（`BackendCapability`），显式指定不可用后端时加载失败并报错，
    不终止进程。
    **后端契约**：设备驻留后端（`device_resident`，即 CUDA）只有实现了设备
-   执行器的架构能用（`Model::has_device_executor()`，当前仅 Qwen3.5 系列）。
+   执行器的架构能用（`Model::has_device_executor()`，当前 Qwen3.5 系列与
+   Gemma4）。
    其余架构在 `-device auto` 下会被跳过并打日志说明，显式 `-device cuda`
    直接加载失败——不存在「要了 GPU、实际悄悄跑 CPU」的静默降级；模型
    `init` 里还会再断言一次同样的契约。

@@ -32,24 +32,26 @@ public:
             in_think_ = !in_think_;
             if (!in_think_) think_buf_.clear();
         }
-        constexpr size_t kTailKeep = 8;  // 最长标签 8 字节，跨 piece 匹配
-        if (!in_think_) {
-            const size_t safe = buf_.size() - pos > kTailKeep
-                                    ? buf_.size() - pos - kTailKeep
-                                    : 0;
-            if (safe > 0) out += buf_.substr(pos, safe);
-            buf_ = buf_.substr(pos + safe);
+        // 两种状态下都要保留最长标签（</think> 8 字节）的尾部在 buf_，
+        // 否则 </think> 跨 piece 断开时无法与下一批拼合匹配。
+        constexpr size_t kTailKeep = 8;
+        const size_t     safe      = buf_.size() - pos > kTailKeep
+                                         ? buf_.size() - pos - kTailKeep
+                                         : 0;
+        if (in_think_) {
+            // think 内容整体缓冲（闭合丢弃，未闭合在 flush 时回吐）
+            think_buf_ += buf_.substr(pos, safe);
         } else {
-            // think 内容全部缓冲（flush 未闭合时回吐），buf_ 清空
-            think_buf_ += buf_.substr(pos);
-            buf_.clear();
+            if (safe > 0) out += buf_.substr(pos, safe);
         }
+        buf_ = buf_.substr(pos + safe);
         return out;
     }
 
     std::string flush() override {
         if (!in_think_) return std::move(buf_);
-        // 未闭合 think 段（截断）：回吐缓冲的思考内容
+        // 未闭合 think 段（截断）：回吐缓冲的思考内容与尾部未匹配片段
+        think_buf_ += buf_;
         buf_.clear();
         return std::move(think_buf_);
     }

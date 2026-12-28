@@ -138,18 +138,19 @@ model cases=24  params cases=8  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 
 | 项 | 判据 | 受控更新 |
 |---|---|---|
-| `layers/<rule>` | 10 条分层/同源规则（6 条 `hard` + 4 条 `ratchet`）。`hard` 规则必须恒为 0；`ratchet` 规则以 `ci/layers.json` 的现状违规数为上限，**只允许持平或下降**。规则 glob 匹配不到任何文件（路径失效）一律判 FAIL，避免"空转 PASS" | `python3 ci/check_layers.py --update-baseline` |
+| `layers/<rule>` | 11 条分层/同源规则（7 条 `hard` + 4 条 `ratchet`）。`hard` 规则必须恒为 0；`ratchet` 规则以 `ci/layers.json` 的现状违规数为上限，**只允许持平或下降**。规则 glob 匹配不到任何文件（路径失效）一律判 FAIL，避免"空转 PASS" | `python3 ci/check_layers.py --update-baseline` |
 | `lhm-graph-dump/tiny_f32` | `lhm-graph-dump -m tests/tiny_e2e/tiny.lmf` 与 `ci/golden/graph_tiny_f32.txt` 逐行一致 | `python3 ci/check_graph.py --update-golden` |
 | `lhm-graph-dump/gemma4_f32` | 同上，对 `tests/tiny_e2e/tiny_gemma4.lmf`（`tests/make_tiny_gemma4.py` 生成，混合注意力 + PLE + GeGLU + KV 共享） | 同上 |
 | `lhm-graph-dump/qwen4_f32` | 同上，对 `tests/tiny_e2e/tiny_qwen4.lmf`（`tests/make_tiny_qwen4.py` 生成，超连接 + interleaved qkvz + DeltaNet） | 同上 |
 | `lhm-graph-dump/qwen38_f32` | 同上，对 `tests/tiny_e2e/tiny_qwen38.lmf`（`tests/make_tiny_qwen38.py` 生成，Qwen3.8 `output_gate_type=swish` + partial RoPE） | 同上 |
-| `lhm-graph-dump/qwen35_4b_q4km` | 同上，对 `~/.lhm/models/qwen3.5-4b-q4_k_m.lmf`（本机 410 节点 / 315 槽 / 6564KB）；模型缺失记 SKIP 不判失败 | 同上 |
+| `lhm-graph-dump/muse_glimmer_f32` | 同上，对 `tests/tiny_e2e/tiny_muse_glimmer.lmf`（`tests/make_tiny_muse_glimmer.py` 生成，sliding/full 混合 + NoPE full 层 + gated attention + QK plain norm） | 同上 |
+| `lhm-graph-dump/qwen35_4b_q4km` | 同上，对 `~/.lhm/models/qwen3.5-4b-q4_k_m.lmf`（本机 412 行）；模型缺失记 SKIP 不判失败 | 同上 |
 
 `lhm-graph-dump` 输出字段固定、不含指针地址（设备指针仅以 `devmask` 表示是否绑定），因此同一模型在 cpu/metal/cuda 下应得到同一份 dump。
 
 dump 格式为 **v2**：每行在原有的定长列后追加两个投影列——`|st=` 图外状态声明（`id:kind:elems:shared_of`，Gemma4 YOCO 的 KV 跨层共享即靠 `shared_of` 体现），`|a=attrs 明细`（8 类 attrs 全部投影：维度、开关位、`softcap`、`row_perm` 条数与指纹、以及每个指针是否在场；`ExtensionAttrs` 由 L3 描述符的 `dump_attrs` 投影，输出与原先 typed attrs 逐字一致）。
 
-golden 共 5 份：`check_graph.py` 冻结 4 份（tiny 29 行 / gemma4 122 行 / qwen4 28 行 / qwen35-4b 412 行），第 5 份量化 tiny（`graph_tiny_quant_q4km.txt`，29 行）由 `ctest` 的 `backend_golden` 比对——量化 fixture 在测试进程内确定性生成到 `build/unittests/`，不入库，所以它不能进 `check_graph.py` 的 case 列表（没有稳定的 .lmf 路径）。`backend_golden` 同时校验 CPU→Metal 数值一致性。维护入口：`python3 ci/check_graph.py --update-golden` 刷前 4 份，`LHM_UPDATE_GOLDEN=1 ./build/bin/test_backend_golden` 刷量化那份。
+golden 共 7 份：`check_graph.py` 冻结 6 份（tiny 29 行 / gemma4 122 行 / qwen4 28 行 / qwen38 29 行 / muse_glimmer 65 行 / qwen35-4b 412 行），第 7 份量化 tiny（`graph_tiny_quant_q4km.txt`，29 行）由 `ctest` 的 `backend_golden` 比对——量化 fixture 在测试进程内确定性生成到 `build/unittests/`，不入库，所以它不能进 `check_graph.py` 的 case 列表（没有稳定的 .lmf 路径）。`backend_golden` 同时校验 CPU→Metal 数值一致性。维护入口：`python3 ci/check_graph.py --update-golden` 刷前 6 份，`LHM_UPDATE_GOLDEN=1 ./build/bin/test_backend_golden` 刷量化那份。
 
 **能力位与执行器契约**由 `ctest` 的 `backend_caps` 目标（`unittests/test_backend_caps.cpp`，4 例）守卫：`KernelCapability::snapshot_safe` 默认必须是 `false`（fail-closed，漏声明的算子只会关掉投机，不会误开）；`KernelTable` 里每个已注册的 `(op, backend)` 都必须显式声明它；`BackendCapability` 的路径形态位（`device_resident` / `graph_capture`）与可用性无关，只有两者同时就绪才允许设备执行器，且 `DeviceGraphExecutor::freeze_plan` 在能力位不足时显式拒绝。另有模型侧契约（`test_gemma4` / `test_qwen4`）：对设备驻留后端 `init` 必须返回 false。
 
@@ -166,9 +167,9 @@ attrs/op 不符、形状、重复写、in-place 别名、未定义输入/乱序�
 dump、liveness 压缩、中性 capture/launch API、clear 后重建）。
 `ci/check_layers.py` 的 `graph_no_device_api` 硬规则现在覆盖
 `src/graph/**`，保证 L1 不直连设备 API。图 IR 不改槽位布局：
-`lhm-graph-dump` 四份 golden（tiny 29 行 / gemma4 122 行 / qwen4 28 行 /
-qwen35-4b 412 行）逐行一致，生产用 `finalize(false)`，liveness 压缩
-只由单测显式开启。
+`lhm-graph-dump` 六份 golden（tiny 29 行 / gemma4 122 行 / qwen4 28 行 /
+qwen38 29 行 / muse_glimmer 65 行 / qwen35-4b 412 行）逐行一致，生产用
+`finalize(false)`，liveness 压缩只由单测显式开启。
 
 `model_no_raw_device_state` 也已收紧——至此 11 条规则、4 条 ratchet
 **全部为 0**；`src/models/**`（含 ModelBase）再出现
