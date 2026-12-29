@@ -1,5 +1,5 @@
 // 多模态媒体库统一入口：
-//   - 魔数探测分发（png / jpeg / bmp / ppm / gif / wav / avi-mjpeg）
+//   - 魔数探测分发（png / jpeg / bmp / ppm / gif / wav / mp3 / avi-mjpeg）
 //   - 文件与目录加载
 //   - base64 编解码（server data URL）
 //   - 图像预处理（Qwen-VL 系 smart resize / 双线性 / CHW 归一化）
@@ -142,7 +142,11 @@ bool decode_audio(const uint8_t* data, size_t n, int target_rate, Audio& out,
         if (n >= 12 && std::memcmp(data, "RIFF", 4) == 0 &&
             std::memcmp(data + 8, "WAVE", 4) == 0)
             return decode_wav(data, n, target_rate, out, err);
-        if (err) *err = "unknown audio format (supported: wav)";
+        // MP3：ID3v2 头，或直接以帧同步（11 个 1）开头。
+        if ((n >= 3 && std::memcmp(data, "ID3", 3) == 0) ||
+            (n >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0))
+            return decode_mp3(data, n, target_rate, out, err);
+        if (err) *err = "unknown audio format (supported: wav, mp3)";
         return false;
     });
 }

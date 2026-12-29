@@ -30,7 +30,7 @@ src/       头文件与实现同目录存放（-I src 后按 lmf/lmf.h 形式引
   runtime/     Engine：模型 + tokenizer + 采样 + 解码循环：engine.h + engine.cpp
   client/      lhm-cli 交互式命令行
   server/      lhm-server：HTTP/JSON + SSE，OpenAI 兼容 /v1/chat/completions
-media/     多模态 M1 媒体解码与预处理（自研 png/jpeg/gif/wav，零外部依赖，
+media/     多模态 M1 媒体解码与预处理（自研 png/jpeg/gif/wav/mp3，零外部依赖，
            独立子系统，不进主分层 IR/kernel 派发；见「多模态子系统」）
 web/       浏览器前端（静态页面，调用 server API）
 tools/     lhm-safetensors2lmf（模型转换）、lhm-safetensors-quantize（直接量化）、lhm-lmf-inspect（容器查看）、lhm-quantize（量化）
@@ -116,8 +116,8 @@ L3 的只读观测口是 `Model::dump_compute_graph()`：它返回 decode 图的
   data URL 使用。各格式实现分布在 `image_png.cpp / image_jpeg.cpp /
   image_misc.cpp / audio.cpp / video.cpp / inflate.cpp`。
 - **格式矩阵与限制**：PNG（8-bit 灰度/RGB/调色板/alpha 丢弃，不支持
-  16-bit/interlace）、JPEG（baseline 灰度/RGB、4:2:0/4:4:4、restart marker，
-  不支持 progressive）、BMP（24/32-bit 非压缩）、PPM（P5/P6）、WAV
+  16-bit/interlace）、JPEG（baseline SOF0 / progressive SOF2，灰度/RGB、
+  4:2:0/4:4:4、restart marker）、BMP（24/32-bit 非压缩）、PPM（P5/P6）、WAV
   （PCM 8/16/24/32-bit、float、任意声道→mono、重采样）、GIF（多帧按视频
   处理、LZW、89a）、AVI/MJPEG（`00dc` 帧序列）、帧目录（按文件名排序）。
 - **预处理**（同在 M1，`media/media.h`）：`smart_resize`（Qwen-VL 语义：

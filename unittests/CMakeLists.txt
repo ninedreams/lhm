@@ -48,7 +48,7 @@ target_compile_definitions(test_qwen35 PRIVATE
 target_link_libraries(test_qwen35 PRIVATE duma ${LHM_CUDA_LINK} lhm_common gtest_main)
 add_test(NAME qwen35 COMMAND test_qwen35)
 
-# 多模态媒体解码（自研 png/jpeg/gif/wav + 预处理）
+# 多模态媒体解码（自研 png/jpeg/gif/wav/mp3 + 预处理）
 add_executable(test_media test_media.cpp
     $<TARGET_OBJECTS:lhm_media>)
 target_include_directories(test_media PRIVATE

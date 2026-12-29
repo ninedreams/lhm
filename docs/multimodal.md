@@ -44,7 +44,7 @@
 
 ```
 > /image photo.png        # 图片入队（下次提问一并发送）
-> /audio voice.wav        # 音频入队
+> /audio voice.wav        # 音频入队（wav / mp3）
 > /video clip.gif         # 视频（GIF / AVI-MJPEG / 帧目录）
 > /file note.md           # 文本文件入队
 > 这张图里有什么？        # 队列 + 文本一起发

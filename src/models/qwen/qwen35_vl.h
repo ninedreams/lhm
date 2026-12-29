@@ -43,6 +43,11 @@ public:
     // 由 -multimodal（ModelConfig::multimodal）决定：false 时视觉塔
     // 不加载，能力入口整体关闭（文本栈照常工作）
     bool supports_multimodal() const override { return mm_enabled_; }
+    // 只支持图片/视频（视觉塔）；音频无编码器，显式不支持
+    bool supports_media(media::ContentPart::Kind kind) const override {
+        return mm_enabled_ && (kind == media::ContentPart::Kind::Image ||
+                               kind == media::ContentPart::Kind::Video);
+    }
     // 图片：(H/32)*(W/32)（smart_resize 后，32 = patch 16 × merge 2）；
     // 视频：时间槽数 × 上式；音频：-1（Qwen3.5-VL 无音频塔）
     int media_token_count(const media::ContentPart& part) const override;

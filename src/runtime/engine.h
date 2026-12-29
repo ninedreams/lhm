@@ -97,6 +97,13 @@ public:
         return model_ && model_->supports_multimodal();
     }
 
+    // 某类媒体输入是否可用（透传 Model::supports_media）。调用方
+    // 据此在加载/编码前显式拒绝不支持的媒体种类（如图片/视频/音频
+    // 按模型实际编码器判定），并提示对应错误。
+    bool supports_media(media::ContentPart::Kind kind) const {
+        return model_ && model_->supports_media(kind);
+    }
+
     // Reset KV cache (start a fresh conversation turn).
     void reset();
 

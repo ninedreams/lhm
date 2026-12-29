@@ -9,6 +9,8 @@
 
 ## 支持的模型
 
+本项目只专注于 40B 以内参数的模型。
+
 | 架构名（arch） | 模型 | 说明 |
 |---|---|---|
 | `qwen3.5` | Qwen3.5 | 混合架构：full-attention + Gated DeltaNet 线性注意力，支持 think 模式 |

@@ -176,6 +176,39 @@ TEST(MediaImage, JpegSubsampling420) {
     EXPECT_LT(mean_abs_err(img), 4.0) << "4:2:0 色度下采样误差过大";
 }
 
+TEST(MediaImage, JpegProgressive444) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("grad_prog444.jpg", raw));
+    Image       img;
+    std::string err;
+    ASSERT_TRUE(decode_image(raw.data(), raw.size(), img, &err)) << err;
+    ASSERT_EQ(img.w, 32);
+    ASSERT_EQ(img.h, 32);
+    EXPECT_LT(mean_abs_err(img), 2.0) << "progressive 4:4:4 均值误差过大";
+}
+
+TEST(MediaImage, JpegProgressive420) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("grad_prog420.jpg", raw));
+    Image       img;
+    std::string err;
+    ASSERT_TRUE(decode_image(raw.data(), raw.size(), img, &err)) << err;
+    ASSERT_EQ(img.w, 32);
+    ASSERT_EQ(img.h, 32);
+    EXPECT_LT(mean_abs_err(img), 3.0) << "progressive 4:2:0 均值误差过大";
+}
+
+TEST(MediaImage, JpegProgressive420Restart) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("grad_prog420_rst.jpg", raw));
+    Image       img;
+    std::string err;
+    ASSERT_TRUE(decode_image(raw.data(), raw.size(), img, &err)) << err;
+    ASSERT_EQ(img.w, 32);
+    ASSERT_EQ(img.h, 32);
+    EXPECT_LT(mean_abs_err(img), 3.0) << "progressive + RSTn 均值误差过大";
+}
+
 // ---- WAV + 重采样 -----------------------------------------------------------
 
 TEST(MediaAudio, WavStereoMonoAndResample) {
@@ -197,6 +230,48 @@ TEST(MediaAudio, WavStereoMonoAndResample) {
     for (float v : a8.pcm_mono) peak = std::max(peak, std::abs((double)v));
     EXPECT_GT(peak, 0.25);
     EXPECT_LT(peak, 0.45);
+}
+
+// MP3（自研 Layer III 解码器）：24 帧 44.1kHz 立体声 joint stereo 切片，
+// 参考值由独立解码器（minimp3）对拍得到（逐样本差 < 1e-5）。
+TEST(MediaAudio, Mp3Layer3Decode) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("music.mp3", raw));
+    Audio       a;
+    std::string err;
+    ASSERT_TRUE(decode_audio(raw.data(), raw.size(), 0, a, &err)) << err;
+    EXPECT_EQ(a.sample_rate, 44100);
+    ASSERT_EQ(a.pcm_mono.size(), 27648u);   // 24 帧 × 1152
+
+    double peak = 0, sq = 0;
+    for (float v : a.pcm_mono) {
+        peak = std::max(peak, std::abs((double)v));
+        sq += (double)v * (double)v;
+    }
+    const double rms = std::sqrt(sq / (double)a.pcm_mono.size());
+    EXPECT_NEAR(peak, 0.9927, 5e-3);
+    EXPECT_NEAR(rms, 0.3980, 5e-3);
+    // 逐样本抽查（对齐参考解码器输出）
+    EXPECT_NEAR(a.pcm_mono[0], 0.0f, 1e-6);
+    EXPECT_NEAR(a.pcm_mono[5000], 0.316793, 1e-4);
+    EXPECT_NEAR(a.pcm_mono[10000], -0.191312, 1e-4);
+    EXPECT_NEAR(a.pcm_mono[20000], 0.411420, 1e-4);
+
+    // 重采样到 16k
+    Audio a16;
+    ASSERT_TRUE(decode_audio(raw.data(), raw.size(), 16000, a16, &err)) << err;
+    EXPECT_EQ(a16.sample_rate, 16000);
+    EXPECT_EQ(a16.pcm_mono.size(), 10031u);
+}
+
+TEST(MediaAudio, Mp3RejectsGarbage) {
+    // ID3 头 + 非 Layer III 数据：应报错而不是崩溃
+    std::vector<uint8_t> bad = {'I', 'D', '3', 4, 0, 0, 0, 0, 0, 0,
+                                0xFF, 0xFB, 0x90, 0x00};
+    Audio       a;
+    std::string err;
+    EXPECT_FALSE(decode_audio(bad.data(), bad.size(), 16000, a, &err));
+    EXPECT_FALSE(err.empty());
 }
 
 // ---- GIF --------------------------------------------------------------------
@@ -501,4 +576,14 @@ TEST(MediaRobust, JpegSosSegmentTooShort) {
     EXPECT_FALSE(decode_image(jpg, sizeof(jpg), img, &err));
     EXPECT_FALSE(err.empty());
     EXPECT_TRUE(img.rgb.empty());
+}
+
+TEST(MediaRobust, JpegProgressiveTruncatedRejected) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("grad_prog420.jpg", raw));
+    ASSERT_GT(raw.size(), 20u);
+    Image       img;
+    std::string err;
+    EXPECT_FALSE(decode_image(raw.data(), raw.size() - 20, img, &err));
+    EXPECT_FALSE(err.empty());
 }

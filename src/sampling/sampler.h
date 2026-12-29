@@ -16,8 +16,10 @@ struct SampleParams {
     // （>0 除以 p、<0 乘以 p）。1.0 = 关闭。由 Engine::generate 施加，
     // 用于抑制小模型/量化模型在长文生成时的重复退化（否则不会自然
     // 产出停止符，一路复读到 max 而表现为“回答未完成”）。
+    // 窗口须覆盖模型的整段重复单元（实测多模态图片描述段落约 100+ token，
+    // 64 窗口无法阻止整段复读，256 可覆盖）。
     float    repeat_penalty = 1.1f;
-    int      repeat_last_n  = 64;
+    int      repeat_last_n  = 256;
 };
 
 class Sampler {

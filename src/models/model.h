@@ -235,6 +235,13 @@ public:
     //（图片/语音/视频的通用能力入口，/health 透传）。
     virtual bool supports_multimodal() const { return false; }
 
+    // supports_media()：某类媒体输入是否可用（能力预检）。调用方
+    // （CLI 入队、server 解析）据此在加载/编码前显式拒绝不支持的
+    // 媒体种类（如 VL 模型不支持 audio），而不是等到 chat 阶段才失败。
+    virtual bool supports_media(media::ContentPart::Kind) const {
+        return false;
+    }
+
     // 媒体段在 prompt 里占多少个 token（模型自己给出：图片按
     // patch 网格、视频乘帧数等）。返回 <0 表示该模型不支持这种媒体
     //（Engine 据此显式报错「arch 'xxx' does not support xx input」）。

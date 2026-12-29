@@ -47,7 +47,7 @@ DEFINE_int32(top_k, 20, "top-k sampling");
 DEFINE_double(top_p, 0.8, "top-p (nucleus) sampling");
 DEFINE_double(repeat_penalty, 1.1,
               "repetition penalty over recent tokens (1.0 = disabled)");
-DEFINE_int32(repeat_last_n, 64,
+DEFINE_int32(repeat_last_n, 256,
              "apply repetition penalty to this many recent tokens");
 DEFINE_int32(max_new_tokens, 2048, "max new tokens per turn");
 DEFINE_uint64(seed, 42, "sampling seed (0 = nondeterministic)");
@@ -136,6 +136,16 @@ int main(int argc, char** argv) {
             std::fputs("\x1b[31m用法: /image /audio /video <路径>"
                        "\x1b[0m\n",
                        stderr);
+            return false;
+        }
+        // 模型不支持该媒体种类：入队前显式报错，不静默丢给 chat
+        if (!engine.supports_media(kind)) {
+            const char* name =
+                kind == lhm::media::ContentPart::Kind::Image ? "image"
+                : kind == lhm::media::ContentPart::Kind::Audio ? "audio"
+                : "video";
+            std::fprintf(stderr, "\x1b[31m当前模型不支持 %s 输入\x1b[0m\n",
+                         name);
             return false;
         }
         lhm::media::ContentPart p;
@@ -230,7 +240,6 @@ int main(int argc, char** argv) {
                             std::fputs(piece.c_str(), stdout);
                             std::fflush(stdout);
                         });
-            // 不论成败都清空（失败已由 Engine 报错；重复报错无意义）
             pending.clear();
         } else {
             engine.chat(line, FLAGS_max_new_tokens, [](const std::string& piece) {
@@ -238,6 +247,11 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             });
         }
+        // 请求失败（媒体种类不支持 / prompt 超上下文 / prefill 失败等）：
+        // 必须显式提示，否则表现为"没输出"而非报错
+        if (!engine.last_error().empty())
+            std::fprintf(stderr, "\x1b[31m请求失败: %s\x1b[0m\n",
+                         engine.last_error().c_str());
         std::fputc('\n', stdout);
         // 性能统计：prefill（prompt forward）与 decode（逐 token 解
         // 码）分开，stderr 输出不打断 stdout 文本流

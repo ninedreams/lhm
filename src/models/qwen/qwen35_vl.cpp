@@ -617,6 +617,12 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
                 for (int j = 0; j < hidden; ++j) row[j] += b.fc2_b[j];
             }
         });
+        // MLP 残差：x = x + mlp(norm2(x))（与 HF vision block 对齐）
+        parallel_for(n_patch * (int64_t)hidden, 4096,
+                     [&](int64_t r0, int64_t r1) {
+                         for (int64_t r = r0; r < r1; ++r) x[(size_t)r] +=
+                             f2[(size_t)r];
+                     });
     }
 
     // ---- merger：norm -> mg*mg 空间拼接 -> linear_fc1(+bias) -> gelu(erf)
