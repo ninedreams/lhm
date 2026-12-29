@@ -11,3 +11,6 @@ logs
 /ci/out
 /ci/__pycache__
 .DS_Store
+images
+videos
+audios
