@@ -760,9 +760,9 @@ std::string Engine::chat(const std::vector<media::ContentPart>& parts,
         text += piece;
         if (on_text) on_text(piece);
     };
-    auto gen = generate(ids, max_new, [&](int id) {
-        emit(flt->feed(tok_.decode({id}, true)));
-    });
+    auto gen = generate(
+        ids, max_new, [&](int id) { emit(flt->feed(tok_.decode({id}, true))); },
+        std::move(spans));
     (void)gen;
     emit(flt->flush());
     return text;

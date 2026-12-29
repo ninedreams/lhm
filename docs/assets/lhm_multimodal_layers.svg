@@ -1,0 +1,95 @@
+<svg viewBox="0 0 680 500" width="100%" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>lhm 多模态管线 M1-M3</title>
+<desc>M1 媒体解码把文件解成 ContentPart，M2 通用管线把媒体展开成占位符并注入 embedding，M3 模型媒体塔（Qwen3.5-VL 视觉塔）产出 embedding。入口是 CLI/server/web，终点是统一的 generate。</desc>
+<style><![CDATA[
+  :root {
+    --muted-foreground: #6b7280;
+    --stage1-bg: #eef4fd; --stage1-border: #a8c6ec; --stage1-text: #17365d; --stage1-sub: #456a97;
+    --stage2-bg: #eefaf1; --stage2-border: #a6d9b8; --stage2-text: #1d5032; --stage2-sub: #48795b;
+    --stage3-bg: #fdf0ea; --stage3-border: #edb39e; --stage3-text: #6b2f1d; --stage3-sub: #915a44;
+    --io-bg: #f4f4f5; --io-border: #d4d4d8; --io-text: #3f3f46; --io-sub: #71717a;
+  }
+  .th { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+  .ts { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+  .tt { font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+  .s1 rect { fill: var(--stage1-bg); stroke: var(--stage1-border); }
+  .s1 .th { fill: var(--stage1-text); } .s1 .ts, .s1 .tt { fill: var(--stage1-sub); }
+  .s2 rect { fill: var(--stage2-bg); stroke: var(--stage2-border); }
+  .s2 .th { fill: var(--stage2-text); } .s2 .ts, .s2 .tt { fill: var(--stage2-sub); }
+  .s3 rect { fill: var(--stage3-bg); stroke: var(--stage3-border); }
+  .s3 .th { fill: var(--stage3-text); } .s3 .ts, .s3 .tt { fill: var(--stage3-sub); }
+  .io rect { fill: var(--io-bg); stroke: var(--io-border); }
+  .io .th { fill: var(--io-text); } .io .ts { fill: var(--io-sub); }
+  .arr { stroke: var(--muted-foreground); }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --muted-foreground: #9ca3af;
+      --stage1-bg: #16283f; --stage1-border: #3b6494; --stage1-text: #dbe9fb; --stage1-sub: #a7c4e6;
+      --stage2-bg: #14301f; --stage2-border: #3f7a55; --stage2-text: #d3f2dc; --stage2-sub: #9dccae;
+      --stage3-bg: #3a201a; --stage3-border: #9a5a44; --stage3-text: #fbe0d3; --stage3-sub: #dfae98;
+      --io-bg: #27272a; --io-border: #52525b; --io-text: #e4e4e7; --io-sub: #a1a1aa;
+    }
+  }
+]]></style>
+<defs>
+  <marker id="mh-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+</defs>
+
+<!-- 入口 -->
+<g class="io">
+  <rect x="40" y="20" width="600" height="48" rx="10" stroke-width="0.5"/>
+  <text class="th" x="60" y="38" dominant-baseline="central">入口</text>
+  <text class="ts" x="60" y="55" dominant-baseline="central">CLI /image /audio /video /file · server content 数组 · web 附件上传</text>
+</g>
+
+<!-- M1 -->
+<g class="s1">
+  <rect x="40" y="88" width="600" height="104" rx="10" stroke-width="0.5"/>
+  <text class="th" x="60" y="110" dominant-baseline="central">M1 · 媒体解码（media/，自研、零外部依赖）</text>
+  <text class="ts" x="60" y="133" dominant-baseline="central">PNG(inflate) · JPEG(baseline) · BMP · PPM · GIF(LZW) · WAV(重采样) · AVI/MJPEG · base64 · 文本</text>
+  <rect x="60" y="148" width="174" height="32" rx="6" stroke-width="0.5"/>
+  <text class="tt" x="147" y="164" text-anchor="middle" dominant-baseline="central">decode → ContentPart</text>
+  <rect x="248" y="148" width="182" height="32" rx="6" stroke-width="0.5"/>
+  <text class="tt" x="339" y="164" text-anchor="middle" dominant-baseline="central">smart_resize(factor=patch×merge)</text>
+  <rect x="444" y="148" width="176" height="32" rx="6" stroke-width="0.5"/>
+  <text class="tt" x="532" y="164" text-anchor="middle" dominant-baseline="central">resize_bilinear · normalize_chw</text>
+</g>
+
+<!-- M2 -->
+<g class="s2">
+  <rect x="40" y="212" width="600" height="104" rx="10" stroke-width="0.5"/>
+  <text class="th" x="60" y="234" dominant-baseline="central">M2 · 通用多模态管线（与模型无关，Engine::chat(parts)）</text>
+  <text class="ts" x="60" y="257" dominant-baseline="central">能力检测 → 占位符展开 → token span 定位 → encode_media → PrecomputedEmb 注入 → 后清空</text>
+  <rect x="60" y="272" width="132" height="32" rx="6" stroke-width="0.5"/>
+  <text class="tt" x="126" y="288" text-anchor="middle" dominant-baseline="central">1 展开 placeholder×N</text>
+  <rect x="204" y="272" width="132" height="32" rx="6" stroke-width="0.5"/>
+  <text class="tt" x="270" y="288" text-anchor="middle" dominant-baseline="central">2 找连续 span</text>
+  <rect x="348" y="272" width="132" height="32" rx="6" stroke-width="0.5"/>
+  <text class="tt" x="414" y="288" text-anchor="middle" dominant-baseline="central">3 encode_media</text>
+  <rect x="492" y="272" width="128" height="32" rx="6" stroke-width="0.5"/>
+  <text class="tt" x="556" y="288" text-anchor="middle" dominant-baseline="central">4 prefill 注入/清</text>
+</g>
+
+<!-- M3 -->
+<g class="s3">
+  <rect x="40" y="336" width="600" height="82" rx="10" stroke-width="0.5"/>
+  <text class="th" x="60" y="358" dominant-baseline="central">M3 · 模型媒体塔（arch 特有，Qwen3.5-VL 为 BLIND-PORT）</text>
+  <text class="ts" x="60" y="381" dominant-baseline="central">Conv3d patchify → ViT blocks → merger(ln_q → 2×2 拼接 → MLP) → (n×hidden) embedding</text>
+  <text class="tt" x="60" y="402" dominant-baseline="central">qwen35_vl 支持 image/video；audio 返回 -1 显式拒绝 · -multimodal=false 整塔不加载</text>
+</g>
+
+<!-- 终点 -->
+<g class="io">
+  <rect x="40" y="438" width="600" height="46" rx="10" stroke-width="0.5"/>
+  <text class="th" x="60" y="456" dominant-baseline="central">统一生成路径</text>
+  <text class="ts" x="60" y="473" dominant-baseline="central">generate：prefill 前下发 embedding，decode / 投机 verify 与纯文本逐位一致</text>
+</g>
+
+<!-- 竖向箭头 -->
+<line class="arr" x1="340" y1="68" x2="340" y2="86" stroke-width="1" marker-end="url(#mh-arrow)"/>
+<line class="arr" x1="340" y1="192" x2="340" y2="210" stroke-width="1" marker-end="url(#mh-arrow)"/>
+<line class="arr" x1="340" y1="316" x2="340" y2="334" stroke-width="1" marker-end="url(#mh-arrow)"/>
+<line class="arr" x1="340" y1="418" x2="340" y2="436" stroke-width="1" marker-end="url(#mh-arrow)"/>
+</svg>

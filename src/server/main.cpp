@@ -43,7 +43,7 @@ DEFINE_uint64(seed, 42, "sampling seed (0 = nondeterministic)");
 DEFINE_double(repeat_penalty, 1.1,
               "repetition penalty over recent tokens (1.0 = disabled; "
               ">1 disables speculative decoding)");
-DEFINE_int32(repeat_last_n, 64,
+DEFINE_int32(repeat_last_n, 256,
              "apply repetition penalty to this many recent tokens");
 DEFINE_int32(reserve_cpus, 4,
              "CPUs reserved for local/system; model compute uses the rest");

@@ -191,6 +191,10 @@ TEST(Qwen35VL, RegistryAndCapability) {
     auto model = load_vl(lmf);
     ASSERT_TRUE(model != nullptr);
     EXPECT_TRUE(model->supports_multimodal());
+    // 能力预检：图片/视频可用，音频无编码器（显式不支持）
+    EXPECT_TRUE(model->supports_media(media::ContentPart::Kind::Image));
+    EXPECT_TRUE(model->supports_media(media::ContentPart::Kind::Video));
+    EXPECT_FALSE(model->supports_media(media::ContentPart::Kind::Audio));
     // 占位符（tokenizer.json 需有同名 special token）
     EXPECT_EQ(model->media_placeholder(media::ContentPart::Kind::Image),
               "<|image_pad|>");
@@ -296,6 +300,9 @@ TEST(Qwen35VL, MultimodalDisabledTextOnly) {
     ASSERT_TRUE(model->init(cfg, "cpu"));
     ASSERT_TRUE(model->load_weights(lmf));
     EXPECT_FALSE(model->supports_multimodal());
+    EXPECT_FALSE(model->supports_media(media::ContentPart::Kind::Image));
+    EXPECT_FALSE(model->supports_media(media::ContentPart::Kind::Video));
+    EXPECT_FALSE(model->supports_media(media::ContentPart::Kind::Audio));
     EXPECT_EQ(model->media_token_count(make_image_part()), -1);
     std::vector<std::vector<float>> vecs;
     EXPECT_FALSE(model->encode_media({make_image_part()}, vecs));

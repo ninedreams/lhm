@@ -116,6 +116,7 @@ add_library(lhm_media OBJECT
     media/image_jpeg.cpp
     media/image_misc.cpp
     media/audio.cpp
+    media/audio_mp3.cpp
     media/video.cpp)
 target_include_directories(lhm_media PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(lhm_media PUBLIC lhm_common)

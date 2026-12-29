@@ -30,7 +30,8 @@ src/       头文件与实现同目录存放（-I src 后按 lmf/lmf.h 形式引
   runtime/     Engine：模型 + tokenizer + 采样 + 解码循环：engine.h + engine.cpp
   client/      lhm-cli 交互式命令行
   server/      lhm-server：HTTP/JSON + SSE，OpenAI 兼容 /v1/chat/completions
-media/     L1 媒体解码与预处理（自研 png/jpeg/gif/wav，零外部依赖）
+media/     多模态 M1 媒体解码与预处理（自研 png/jpeg/gif/wav/mp3，零外部依赖，
+           独立子系统，不进主分层 IR/kernel 派发；见「多模态子系统」）
 web/       浏览器前端（静态页面，调用 server API）
 tools/     lhm-safetensors2lmf（模型转换）、lhm-safetensors-quantize（直接量化）、lhm-lmf-inspect（容器查看）、lhm-quantize（量化）
 unittests/ ctest 套件；tests/ 端到端脚本（run_tests.sh）
@@ -85,6 +86,128 @@ L3 的只读观测口是 `Model::dump_compute_graph()`：它返回 decode 图的
    `duma::StateManager`、设备视图与失败标记）。
 5. `Sampler` 采样下一个 token，循环直到 EOT/im_end 或 max_tokens。
 6. client（stdio）或 server（SSE 流式）输出增量文本。
+
+多模态输入（图片/音频/视频/文本附件）是这条数据流的旁路扩展，详见下节；
+它不改变上面的图执行路径，只在 prefill 前注入一段 embedding。
+
+## 多模态子系统（M1 / M2 / M3）
+
+> **术语边界**：本节的 **M1/M2/M3** 指多模态管线内部的三段，与主分层的
+> **L0(duma) / L1(图 IR) / L2(runtime+kernels) / L3(models)** 无关。媒体解码
+> 虽落在 `media/`（独立子系统，不进主分层的 IR/kernel 派发），但它属于 M1；
+> 主分层 L3 里只有 M3 媒体塔这一小段是架构特有的，M1/M2 都是模型无关的通用代码。
+
+![lhm 多模态管线 M1-M3](assets/lhm_multimodal_layers.svg)
+
+**三段职责一句话**：M1 把字节解成 `ContentPart`；M2 把 `ContentPart`
+变成 prompt 里的占位符 span 和 prefill 注入的 embedding；M3 由模型把媒体
+编码成 embedding。M2 与模型无关，M3 是唯一需要新模型接入时实现的部分。
+
+### M1 · 媒体解码（`media/`，自研、零外部依赖）
+
+- **数据结构**（`media/media.h`）：`ContentPart{Kind, text, image, audio,
+  video}` 是一次输入的一段；`Image{w,h,rgb}` 交织 RGB（alpha 丢弃）、
+  `Audio{sample_rate, pcm_mono}` 单声道 `[-1,1]`、`Video{frames,fps}`。
+  CLI / server 负责把路径或 base64 变成字节并解码；**Engine 与模型层只消费
+  解码结果**，不碰文件 IO 或编码格式。
+- **解码 API**：`decode_image / decode_audio / decode_video`（魔数探测、
+  字节→结构，失败写 `*err`）；文件入口 `load_image_file / load_audio_file /
+  load_video / load_text_file`；`base64_decode / base64_encode` 供 server 的
+  data URL 使用。各格式实现分布在 `image_png.cpp / image_jpeg.cpp /
+  image_misc.cpp / audio.cpp / video.cpp / inflate.cpp`。
+- **格式矩阵与限制**：PNG（8-bit 灰度/RGB/调色板/alpha 丢弃，不支持
+  16-bit/interlace）、JPEG（baseline SOF0 / progressive SOF2，灰度/RGB、
+  4:2:0/4:4:4、restart marker）、BMP（24/32-bit 非压缩）、PPM（P5/P6）、WAV
+  （PCM 8/16/24/32-bit、float、任意声道→mono、重采样）、GIF（多帧按视频
+  处理、LZW、89a）、AVI/MJPEG（`00dc` 帧序列）、帧目录（按文件名排序）。
+- **预处理**（同在 M1，`media/media.h`）：`smart_resize`（Qwen-VL 语义：
+  factor 对齐 + 像素预算夹紧）、`resize_bilinear`（RGB）、`normalize_chw`
+  （mean/std 归一化到 CHW 行主序 float）。
+- **鲁棒性即契约**：所有解码器对畸形输入必须显式返回 false（截断 LZW、
+  过短 SOF/SOS、调色板越界、超大尺寸、inflate 炸弹等），各有 ctest 用例；
+  解码失败绝不能静默产出半张图喂给模型。
+
+### M2 · 通用多模态管线（与模型无关，`Engine::chat(parts)`）
+
+M2 只依赖 `Model` 的 8 个虚函数（`src/models/model.h`，均有"不支持即默认
+失败"的实现），不含任何 arch 特判，因此新增多模态模型时 M2 一行不改：
+
+| 虚函数 | 作用 | 默认 / 失败语义 |
+|---|---|---|
+| `supports_multimodal()` | 声明是否有任何媒体编码路径，`/health.multimodal` 透传 | 默认 `false`；CLI 据此隐藏 `/image` 等命令 |
+| `media_token_count(part)` | 媒体段占几个 token（图片按 patch 网格、视频乘帧数） | 返回 `<0` = 不支持该媒体，Engine 显式报 `arch 'xxx' does not support yy input` |
+| `media_placeholder(kind)` | 占位符模板，重复 N 次拼进 user 文本 | 空串 = 不支持；**必须是 tokenizer.json 里存在的 special token** |
+| `media_span_prefix(kind)` / `media_span_suffix(kind)` | span 包夹 token（如 Qwen-VL 的 `<|vision_start|>` / `<|vision_end|>`） | 空串 = 无包夹；包夹 token 走正常查表，只有 pad 段被注入 |
+| `encode_media(parts, out)` | 在 M3 里跑媒体编码器，产出每段 `n×hidden` 向量 | 默认 `false` = 编码失败，Engine 显式报错 |
+| `set_input_embeddings(embs)` / `clear_input_embeddings()` | 下发 / 清空 prefill 注入段 | 默认空实现；约定 set 后只跑一次 prefill，Engine 立即 clear |
+
+`Engine::chat(parts)` 的流水线（`src/runtime/engine.cpp`，对应图中 M2 四步）：
+
+1. **能力检测 + prompt 展开**（`build_parts_prompt`）：逐段处理，文本段原样
+   拼接；媒体段先查 `media_token_count`，再把 `prefix + placeholder×n +
+   suffix` 拼进 user 文本，记一个 `MediaSpan{n_tok, placeholder, part_index}`。
+   不支持的媒体在这里显式失败，**不会静默忽略**。
+2. **token span 定位**：套完 chat 模板后整串 encode，用 tokenizer 把
+   placeholder 编成**单个 token id**（必须 `encode(ph).size()==1`，否则报
+   "placeholder is not a single token"），按顺序在前次 cursor 之后找连续
+   n 个该 id，得到 `PrecomputedEmb{token_start, n×hidden 行主序 embeddings}`。
+   找不到连续 span 即报错，不猜测位置。
+3. **编码**：把媒体段收集起来调 `Model::encode_media(parts, vecs)`；随后校验
+   每段 `vecs[m].size() == n_tok × hidden`，尺寸不符即加载/请求失败。
+4. **注入与清理**：`set_input_embeddings(spans)` 下发，`generate` 在 prefill
+   阶段按下标替换 embedding 后**立即清空**；decode 与投机 verify 路径不注入，
+   与纯文本逐位一致。`reset()` 与 chat 入口保证每轮从干净状态开始。
+
+**开关 `-multimodal`（cli/server 同名 flag，默认 `false`）**：透传为
+`Engine::Params.multimodal → ModelConfig.multimodal`。`false` 时 M3 整塔不
+初始化、不加载 `visual.*` 张量（留在 lmf 里 mmap 不常驻，省内存），
+`supports_multimodal` 返回 false，媒体请求显式报错；`true` 才开放媒体入口。
+`/health` 的 `multimodal` 字段是 web 面板与调用方的能力探测口。
+
+### M3 · 模型媒体塔（arch 特有，当前 `qwen35_vl`）
+
+- **结构**：`src/models/qwen/qwen35_vl.{h,cpp}`，视觉配置由 lmf 的
+  `vision.*` KV 解析（`parse_config` 覆盖），权重名 `visual.*`（converter
+  已把 HF 的 `model.visual.*` 重命名）。流水：
+  `Conv3d patchify → pos_embed → ViT blocks（norm1 → qkv → attn → proj →
+  norm2 → MLP） → merger（norm → 2×2 拼接 → MLP）`，输出维度必须等于文本
+  `hidden_size`（不等即 init 失败）。`encode_media` 走 MM 分支产出
+  `n×hidden` embedding；`audio` 返回 -1 显式拒绝（当前 VL 只覆盖视觉塔）。
+- **状态**：**BLIND-PORT**——结构与数值语义按 Qwen2.5-VL / Qwen3-VL
+  （HF transformers）盲写重建，**未经真实权重数值对齐**。所有盲写点以
+  `// BLIND-PORT:` 注释标注，拿到 Qwen3.5-VL 权重后按 `docs/multimodal.md`
+  §5 的 10 项清单逐段核对（权重命名、M-RoPE 三段、window attention、
+  QuickGELU、CLIP mean/std、patch/merger 序、preprocessor asset 等）。
+- **CPU 数学同源**：视觉塔是唯一保留手写逐层 forward 的部分，其标量/逐行
+  数学同样只能调用 `duma::reference_ops.h`（见「约束与约定」）。
+
+### 三处入口与数据流归属
+
+| 入口 | 媒体来源 | 解码发生在 | 传给 Engine 的形态 |
+|---|---|---|---|
+| CLI（`src/client/main.cpp`） | `/image /audio /video /file <路径>` 入队，下次文本提问一并发 | CLI 进程，`load_media` | `vector<ContentPart>` → `chat(parts)` |
+| Server（`src/server/main.cpp`） | OpenAI `content` 数组：`text / image_url / input_audio / video_url`，data URL 或 `-media_root` 下的本地路径 | server 进程，`parse_content` | 同上；SSE 流式也走 `chat(parts)` |
+| Web（`web/index.html`） | 📎 附件（≤4），组装 content 数组 | 经 server | 同上；历史只存文本，附件不重传 |
+
+限制：单请求图片+视频 ≤ 4（Qwen-VL 上限约定），视频帧数 ≤ 128（可调）。
+`-media_root` 是 server 本地媒体路径的白名单根目录；请求里的本地路径必须是
+**相对该 root 的文件名**（或绝对路径且 realpath 落在 root 内），否则 400——
+server 会把相对路径拼上 root 前缀，传完整相对路径会重复拼接导致找不到文件。
+
+### 测试与验证边界
+
+- `ctest`：`media`（各格式解码 vs Python fixture、inflate、base64、预处理、
+  畸形输入鲁棒性）与 `qwen35_vl`（能力接口、token 数、encode_media+注入
+  prefill、缺视觉权重显式失败、`-multimodal=false` 文本栈正常）两套套件。
+- 端到端可用合成 tiny VL fixture（文本栈 + 1 层视觉塔 + 内嵌带
+  `<|image_pad|>` 等 special token 的 tokenizer）覆盖 CLI/server 全链路，
+  构造脚本见 `build/mm_e2e/`（验证用，非入库产物）。
+- **数值语义尚不能验**：M3 为盲写，测试只证明形状/有限性/注入链路正确，
+  不代表视觉输出语义对；需真实 Qwen3.5-VL 权重按 §5 清单与 HF 对拍。
+
+更完整的格式矩阵、BLIND-PORT 核对清单与端到端走读见
+[docs/multimodal.md](multimodal.md) 与
+[docs/walkthrough/qwen35_vl_walkthrough.md](walkthrough/qwen35_vl_walkthrough.md)。
 
 ## 计算图执行模型
 

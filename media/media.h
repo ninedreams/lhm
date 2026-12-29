@@ -8,7 +8,7 @@
 //     但代码适配本项目：spdlog 日志、显式错误串、C++17）。
 //   - 支持的容器/编码：
 //       图片：PNG（8bit，全部 5 种行滤波，不支持 interlace）、
-//             JPEG（baseline，SOF0；progressive/算术编码显式报错）、
+//             JPEG（baseline SOF0 / progressive SOF2；算术编码显式报错）、
 //             BMP（24/32bit 无压缩）、PPM/PGM（P5/P6）
 //       音频：WAV（PCM u8/s16/s24/s32、float32/64；多声道取均值）+
 //             线性插值重采样
@@ -92,6 +92,9 @@ bool decode_jpeg(const uint8_t* data, size_t n, Image& out, std::string* err);
 bool decode_bmp(const uint8_t* data, size_t n, Image& out, std::string* err);
 bool decode_ppm(const uint8_t* data, size_t n, Image& out, std::string* err);
 bool decode_wav(const uint8_t* data, size_t n, int target_rate, Audio& out,
+                std::string* err);
+// MP3（MPEG-1 / MPEG-2 LSF / MPEG-2.5 Layer III），自研解码器。
+bool decode_mp3(const uint8_t* data, size_t n, int target_rate, Audio& out,
                 std::string* err);
 bool decode_gif(const uint8_t* data, size_t n, int max_frames, Video& out,
                 std::string* err);

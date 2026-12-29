@@ -1,10 +1,10 @@
-// JPEG 解码（baseline 顺序 DCT，ISO/IEC 10918-1 / ITU T.81）。
+// JPEG 解码（baseline SOF0 + progressive SOF2，ISO/IEC 10918-1 / ITU T.81）。
 //
 // 支持：
-//   - SOF0（baseline）：1（灰度）/ 3（YCbCr）分量，任意 2x1/1x2/2x2/
+//   - SOF0（baseline 顺序 DCT）/ SOF2（progressive 逐次逼近，DC/AC 多扫描）：
+//     1（灰度）/ 3（YCbCr）分量，任意 2x1/1x2/2x2/
 //     4x1 等采样因子组合（通用 upsample：水平/垂直复制，兼容 420/422）
-//   - DQT（任意 precision 0；多表）、DHT（多表）、SOS 多扫描段
-//     （baseline 下每个扫描段覆盖全部分量）、RSTn 重启标记
+//   - DQT（任意 precision 0；多表）、DHT（多表）、SOS 多扫描段、RSTn 重启标记
 //   - 无损（SOF3）/ 算术编码 / 差分（SOF5-15）显式报错
 //
 // 实现要点：
@@ -128,6 +128,7 @@ struct JpegState {
     bool     qtab_defined[4] = {};
     JHuff      huff_dc[4], huff_ac[4];
     int        restart_interval = 0;
+    bool       progressive = false;   // SOF2
 };
 
 // zigzag 序 -> 自然序
@@ -213,6 +214,108 @@ bool decode_block(JBitReader& br, const JHuff& dc, const JHuff& ac,
     return true;
 }
 
+// ---------------- 渐进式（SOF2）逐次逼近解码 ----------------------------
+// 熵编码段结束位置：跳过 0xFF00 填充与 RSTn，遇到其它标记即止。
+size_t find_entropy_end(const uint8_t* d, size_t n, size_t p) {
+    size_t i = p;
+    while (i + 1 < n) {
+        if (d[i] != 0xFF) { ++i; continue; }
+        const uint8_t m = d[i + 1];
+        if (m == 0x00 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+        if (m == 0xFF) { ++i; continue; }
+        return i;
+    }
+    return n;
+}
+
+// 修正位：非零系数追加一个低位幅度位（符号沿用已有符号）
+inline void refine_coeff(JBitReader& br, int16_t& c, int p1) {
+    if (c == 0) return;
+    if (br.bit_read()) c = (int16_t)(c + (c > 0 ? p1 : -p1));
+}
+
+// AC 首次扫描（Ah == 0）：符号-幅度编码，值左移 Al 存入 zigzag 序系数
+bool prog_ac_first(JBitReader& br, const JHuff& ac, int16_t* blk, int ss,
+                   int se, int al, int& eobrun) {
+    if (eobrun > 0) { --eobrun; return !br.eof; }
+    int k = ss;
+    while (k <= se) {
+        const int rs = ac.decode(br);
+        if (rs < 0) return false;
+        const int r = rs >> 4, s = rs & 15;
+        if (s == 0) {
+            if (r == 15) { k += 16; continue; }   // ZRL
+            int run = 1 << r;
+            if (r > 0) {
+                run += br.read(r);
+                if (br.eof) return false;
+            }
+            eobrun = run - 1;
+            return true;
+        }
+        k += r;
+        if (k > se) return false;
+        int v = br.read(s);
+        if (br.eof) return false;
+        if (v < (1 << (s - 1))) v -= (1 << s) - 1;
+        blk[k] = (int16_t)(v << al);
+        ++k;
+    }
+    return !br.eof;
+}
+
+// AC 修正扫描（Ah > 0）：不发送新符号，只追加幅度位与新置位系数
+bool prog_ac_refine(JBitReader& br, const JHuff& ac, int16_t* blk, int ss,
+                    int se, int al, int& eobrun) {
+    const int p1 = 1 << al;
+    int k = ss;
+    if (eobrun > 0) {
+        for (; k <= se; ++k) refine_coeff(br, blk[k], p1);
+        --eobrun;
+        return !br.eof;
+    }
+    while (k <= se) {
+        const int rs = ac.decode(br);
+        if (rs < 0) return false;
+        int r = rs >> 4;
+        const int s = rs & 15;
+        if (s == 0) {
+            if (r == 15) {   // ZRL：跳过 16 个零系数（非零系数只做修正）
+                int zeros = 16;
+                while (k <= se && zeros > 0) {
+                    if (blk[k] != 0) refine_coeff(br, blk[k], p1);
+                    else --zeros;
+                    ++k;
+                }
+                if (br.eof) return false;
+                continue;
+            }
+            int run = 1 << r;
+            if (r > 0) {
+                run += br.read(r);
+                if (br.eof) return false;
+            }
+            for (; k <= se; ++k) refine_coeff(br, blk[k], p1);
+            eobrun = run - 1;
+            return !br.eof;
+        }
+        if (s != 1) return false;   // 修正扫描的新系数幅度位宽只能为 1
+        const int b = br.bit_read();
+        if (br.eof) return false;
+        // 跳过 r 个零系数，途中非零系数只做修正
+        while (k <= se) {
+            if (blk[k] != 0) { refine_coeff(br, blk[k], p1); ++k; continue; }
+            if (r > 0) { --r; ++k; continue; }
+            break;
+        }
+        if (k > se) return false;
+        blk[k] = (int16_t)(b ? p1 : -p1);
+        ++k;
+        if (br.eof) return false;
+    }
+    return !br.eof;
+}
+
 // ---------------- upsample（最近邻，采样格内复制）-------------------------
 // 采样因子语义：hmax/vmax 是 MCU 内的块网格；分量平面分辨率是全图的
 // (c.hs/hmax, c.vs/vmax)。Y（hs=hmax）本来就是全分辨率，无需上采样；
@@ -247,10 +350,12 @@ bool decode_jpeg(const uint8_t* data, size_t n, Image& out,
     bool   sof_seen      = false;
     bool   scan_done     = false;
     // 扫描段解码 lambda：`body` 是 SOS 段体起点，`seg_end` 是段尾
-    // （off + seglen）。段内所有字段都必须先验证在 [body, seg_end) 内：
+    // （off + seglen），`ent_end` 是随后的熵编码数据结束位置（下一个
+    // 标记的偏移）。段内所有字段都必须先验证在 [body, seg_end) 内：
     // 只校验 seglen >= 2 时，ns / 分量表 / SsSeAhAl 会把 p 推过文件尾，
     // 随后 `n - p` 作为 size_t 下溢成天文数字 → 位读取器越界读。
-    auto decode_scan = [&](size_t body, size_t seg_end) -> bool {
+    auto decode_scan = [&](size_t body, size_t seg_end,
+                           size_t ent_end) -> bool {
         if (body >= seg_end) {
             if (err) *err = "jpeg: empty SOS segment";
             return false;
@@ -265,6 +370,7 @@ bool decode_jpeg(const uint8_t* data, size_t n, Image& out,
             if (err) *err = "jpeg: SOS segment too short";
             return false;
         }
+        JComponent* scan_comp[3] = {};
         size_t p = body + 1;
         for (int i = 0; i < ns; ++i, p += 2) {
             const int cid = data[p];
@@ -278,20 +384,52 @@ bool decode_jpeg(const uint8_t* data, size_t n, Image& out,
             }
             c->td = tt >> 4;
             c->ta = tt & 15;
-            if (c->td > 3 || c->ta > 3 ||
-                !st.huff_dc[c->td].ready || !st.huff_ac[c->ta].ready) {
-                if (err) *err = "jpeg: huffman table not defined";
+            if (c->td > 3 || c->ta > 3) {
+                if (err) *err = "jpeg: bad huffman table id";
                 return false;
             }
+            scan_comp[i] = c;
         }
-        p += 3;   // Ss, Se, Ah/Al（baseline 忽略）
-        // 压缩数据：从 p 起到文件尾（RSTn 标记在位流内由填充逻辑处理）。
-        // 必须保证 p < n：否则 n - p 下溢，位读取器会读到分配区之外。
-        if (p >= n) {
+        // Ss, Se, Ah/Al
+        const int ss = data[p], se = data[p + 1];
+        const int ah = data[p + 2] >> 4, al = data[p + 2] & 15;
+        p += 3;
+        if (st.progressive) {
+            if (ss > se || se > 63 || ah > 13 || al > 13 ||
+                (ss == 0 && se != 0)) {
+                if (err) *err = "jpeg: bad progressive scan parameters";
+                return false;
+            }
+            // 渐进式各扫描段只要求本次用到的表已定义
+            for (int i = 0; i < ns; ++i) {
+                JComponent* pc = scan_comp[i];
+                if (ss == 0) {
+                    if (ah == 0 && !st.huff_dc[pc->td].ready) {
+                        if (err) *err = "jpeg: huffman table not defined";
+                        return false;
+                    }
+                } else if (!st.huff_ac[pc->ta].ready) {
+                    if (err) *err = "jpeg: huffman table not defined";
+                    return false;
+                }
+            }
+        } else {
+            for (int i = 0; i < ns; ++i) {
+                JComponent* bc = scan_comp[i];
+                if (!st.huff_dc[bc->td].ready ||
+                    !st.huff_ac[bc->ta].ready) {
+                    if (err) *err = "jpeg: huffman table not defined";
+                    return false;
+                }
+            }
+        }
+        // 压缩数据：[p, ent_end)（RSTn 标记在位流内由填充逻辑处理）。
+        // 必须保证 p <= ent_end 且 p < n：否则长度下溢，位读取器越界读。
+        if (p >= n || ent_end > n || p > ent_end) {
             if (err) *err = "jpeg: no entropy-coded data after SOS";
             return false;
         }
-        JBitReader br(data + p, n - p);
+        JBitReader br(data + p, ent_end - p);
         // MCU 网格
         int hmax = 1, vmax = 1;
         for (int i = 0; i < st.ncomp; ++i) {
@@ -300,95 +438,136 @@ bool decode_jpeg(const uint8_t* data, size_t n, Image& out,
         }
         const int mcux = (st.w + hmax * 8 - 1) / (hmax * 8);
         const int mcuy = (st.h + vmax * 8 - 1) / (vmax * 8);
-        int16_t zz[64];
-        for (int c = 0; c < st.ncomp; ++c) {
-            JComponent& cc = st.comp[c];
-            cc.bw = mcux * cc.hs;
-            cc.bh = mcuy * cc.vs;
-            cc.coeffs.assign((size_t)cc.bw * cc.bh * 64, 0);
-            cc.dc_pred = 0;
-        }
+        // 系数缓冲在 SOF 解析后已一次性分配（渐进式多扫描段必须保留
+        // 此前扫描累积的系数）；这里只重置本扫描段的 DC 预测与 EOBRUN。
+        for (int i = 0; i < ns; ++i) scan_comp[i]->dc_pred = 0;
+        int eobrun = 0;
+        // 重启间隔：倒计时归零时跳过 RSTn 并重置预测器
         int rst_countdown = st.restart_interval;
-        for (int my = 0; my < mcuy; ++my) {
-            for (int mx = 0; mx < mcux; ++mx) {
-                if (st.ncomp == 1) {
-                    JComponent& cc = st.comp[0];
-                    const int bx = mx, by = my;
-                    if (!decode_block(br, st.huff_dc[cc.td],
-                                      st.huff_ac[cc.ta],
-                                      cc.dc_pred, zz))
+        auto restart = [&](bool is_last) -> bool {
+            if (st.restart_interval <= 0) return true;
+            if (--rst_countdown > 0) return true;
+            rst_countdown = st.restart_interval;
+            if (is_last) return true;
+            // 跳到标记：位读取器停在标记前（eof）
+            br.align();
+            // 寻找 RSTn（找不到 = 流截断，显式失败）
+            bool found = false;
+            while (br.byte + 1 < br.n) {
+                if (br.p[br.byte] == 0xFF && br.p[br.byte + 1] >= 0xD0 &&
+                    br.p[br.byte + 1] <= 0xD7) {
+                    br.byte += 2;
+                    found = true;
+                    break;
+                }
+                ++br.byte;
+            }
+            if (!found) return false;
+            br.eof = false;
+            for (int i = 0; i < ns; ++i) scan_comp[i]->dc_pred = 0;
+            eobrun = 0;
+            return true;
+        };
+        if (st.progressive) {
+            // ---- 渐进式（SOF2）逐次逼近 ----
+            auto do_block = [&](JComponent& cc, int bx, int by) -> bool {
+                int16_t* blk = &cc.coeffs[(size_t)(by * cc.bw + bx) * 64];
+                if (ss == 0) {
+                    if (ah == 0) {
+                        const int t = st.huff_dc[cc.td].decode(br);
+                        if (t < 0 || t > 15) return false;
+                        int diff = 0;
+                        if (t > 0) {
+                            diff = br.read(t);
+                            if (br.eof) return false;
+                            if (diff < (1 << (t - 1)))
+                                diff -= (1 << t) - 1;
+                        }
+                        cc.dc_pred += diff;
+                        blk[0] = (int16_t)(cc.dc_pred << al);
+                    } else if (br.bit_read()) {
+                        // DC 修正：算术右移逐次逼近，残差恒加正
+                        blk[0] = (int16_t)(blk[0] + (1 << al));
+                    }
+                } else if (ah == 0) {
+                    if (!prog_ac_first(br, st.huff_ac[cc.ta], blk, ss, se,
+                                       al, eobrun))
                         return false;
-                    std::memcpy(&cc.coeffs[(size_t)(by * cc.bw + bx) * 64],
-                                zz, 64 * sizeof(int16_t));
-                } else {
-                    for (int ci = 0; ci < st.ncomp; ++ci) {
-                        JComponent& cc = st.comp[ci];
-                        for (int v = 0; v < cc.vs; ++v) {
-                            for (int u = 0; u < cc.hs; ++u) {
-                                const int bx = mx * cc.hs + u;
-                                const int by = my * cc.vs + v;
-                                if (!decode_block(
-                                        br, st.huff_dc[cc.td],
-                                        st.huff_ac[cc.ta],
-                                        cc.dc_pred, zz))
-                                    return false;
-                                std::memcpy(
-                                    &cc.coeffs
-                                        [(size_t)(by * cc.bw + bx) * 64],
-                                    zz, 64 * sizeof(int16_t));
+                } else if (!prog_ac_refine(br, st.huff_ac[cc.ta], blk, ss,
+                                           se, al, eobrun)) {
+                    return false;
+                }
+                return !br.eof;
+            };
+            if (ns == 1) {
+                // 非交织扫描：只遍历本分量实际块（不按 MCU 网格补齐）
+                JComponent& cc = *scan_comp[0];
+                const int cw  = (st.w * cc.hs + hmax - 1) / hmax;
+                const int chh = (st.h * cc.vs + vmax - 1) / vmax;
+                const int bwc = (cw + 7) / 8;
+                const int bhc = (chh + 7) / 8;
+                for (int by = 0; by < bhc; ++by) {
+                    for (int bx = 0; bx < bwc; ++bx) {
+                        if (!do_block(cc, bx, by)) return false;
+                        if (!restart(by == bhc - 1 && bx == bwc - 1))
+                            return false;
+                    }
+                }
+            } else {
+                for (int my = 0; my < mcuy; ++my) {
+                    for (int mx = 0; mx < mcux; ++mx) {
+                        for (int i = 0; i < ns; ++i) {
+                            JComponent& cc = *scan_comp[i];
+                            for (int v = 0; v < cc.vs; ++v) {
+                                for (int u = 0; u < cc.hs; ++u) {
+                                    if (!do_block(cc, mx * cc.hs + u,
+                                                  my * cc.vs + v))
+                                        return false;
+                                }
+                            }
+                        }
+                        if (!restart(my == mcuy - 1 && mx == mcux - 1))
+                            return false;
+                    }
+                }
+            }
+        } else {
+            // ---- baseline：单扫描段覆盖全部分量 ----
+            int16_t zz[64];
+            for (int my = 0; my < mcuy; ++my) {
+                for (int mx = 0; mx < mcux; ++mx) {
+                    if (ns == 1) {
+                        JComponent& cc = *scan_comp[0];
+                        const int bx = mx, by = my;
+                        if (!decode_block(br, st.huff_dc[cc.td],
+                                          st.huff_ac[cc.ta],
+                                          cc.dc_pred, zz))
+                            return false;
+                        std::memcpy(
+                            &cc.coeffs[(size_t)(by * cc.bw + bx) * 64],
+                            zz, 64 * sizeof(int16_t));
+                    } else {
+                        for (int ci = 0; ci < ns; ++ci) {
+                            JComponent& cc = *scan_comp[ci];
+                            for (int v = 0; v < cc.vs; ++v) {
+                                for (int u = 0; u < cc.hs; ++u) {
+                                    const int bx = mx * cc.hs + u;
+                                    const int by = my * cc.vs + v;
+                                    if (!decode_block(
+                                            br, st.huff_dc[cc.td],
+                                            st.huff_ac[cc.ta],
+                                            cc.dc_pred, zz))
+                                        return false;
+                                    std::memcpy(
+                                        &cc.coeffs
+                                            [(size_t)(by * cc.bw + bx) * 64],
+                                        zz, 64 * sizeof(int16_t));
+                                }
                             }
                         }
                     }
-                }
-                // restart interval
-                if (st.restart_interval > 0 && --rst_countdown == 0 &&
-                    !(my == mcuy - 1 && mx == mcux - 1)) {
-                    // 跳到标记：位读取器停在标记前（eof）
-                    br.align();
-                    // 寻找 RSTn（找不到 = 流截断，显式失败）
-                    bool found = false;
-                    while (br.byte + 1 < br.n) {
-                        if (br.p[br.byte] == 0xFF &&
-                            br.p[br.byte + 1] >= 0xD0 &&
-                            br.p[br.byte + 1] <= 0xD7) {
-                            br.byte += 2;
-                            found = true;
-                            break;
-                        }
-                        ++br.byte;
-                    }
-                    if (!found) return false;
-                    br.eof = false;
-                    for (int c = 0; c < st.ncomp; ++c)
-                        st.comp[c].dc_pred = 0;
-                    rst_countdown = st.restart_interval;
-                }
-            }
-        }
-        // 系数 -> 空域（float 去量化 + zigzag -> 自然序 + IDCT）
-        for (int ci = 0; ci < st.ncomp; ++ci) {
-            JComponent& cc = st.comp[ci];
-            if (cc.tq > 3 || !st.qtab_defined[cc.tq]) {
-                if (err) *err = "jpeg: undefined quantization table";
-                return false;
-            }
-            const int  cw  = cc.bw * kDCTBlockSize;
-            const int  chh = cc.bh * kDCTBlockSize;
-            cc.pix.assign((size_t)cw * chh, 0);
-            const uint16_t* qt = st.qtab[cc.tq];
-            for (int by = 0; by < cc.bh; ++by) {
-                for (int bx = 0; bx < cc.bw; ++bx) {
-                    const int16_t* q = &cc.coeffs
-                        [(size_t)(by * cc.bw + bx) * 64];
-                    float nat[64];
-                    for (int zz = 0; zz < 64; ++zz) {
-                        const int nz = kZigZag[zz];   // 自然序下标
-                        nat[nz] = (float)q[zz] * (float)qt[nz];
-                    }
-                    idct_block(nat,
-                               cc.pix.data() +
-                                   (size_t)(by * 8) * cw + bx * 8,
-                               cw);
+                    if (!restart(my == mcuy - 1 && mx == mcux - 1))
+                        return false;
                 }
             }
         }
@@ -409,7 +588,8 @@ bool decode_jpeg(const uint8_t* data, size_t n, Image& out,
         }
         const size_t body = off + 2;
         switch (marker) {
-        case 0xC0: {   // SOF0 baseline
+        case 0xC0: case 0xC2: {   // SOF0 baseline / SOF2 progressive
+            st.progressive = (marker == 0xC2);
             // 段体固定 6 字节（precision + h + w + ncomp）+ 每分量 3 字节。
             // 只查 seglen < 8 时，ncomp=3 会读到段体之后（可能是文件尾），
             // 所以先保证能读到 ncomp，再按 ncomp 精确校验段长。
@@ -446,16 +626,31 @@ bool decode_jpeg(const uint8_t* data, size_t n, Image& out,
                     return false;
                 }
             }
+            // 系数缓冲一次性分配（渐进式多扫描段在同一下标上累积系数）
+            int hmax = 1, vmax = 1;
+            for (int i = 0; i < st.ncomp; ++i) {
+                hmax = std::max(hmax, st.comp[i].hs);
+                vmax = std::max(vmax, st.comp[i].vs);
+            }
+            const int mcux = (st.w + hmax * 8 - 1) / (hmax * 8);
+            const int mcuy = (st.h + vmax * 8 - 1) / (vmax * 8);
+            for (int i = 0; i < st.ncomp; ++i) {
+                JComponent& cc = st.comp[i];
+                cc.bw = mcux * cc.hs;
+                cc.bh = mcuy * cc.vs;
+                cc.coeffs.assign((size_t)cc.bw * cc.bh * 64, 0);
+                cc.dc_pred = 0;
+            }
             sof_seen = true;
             break;
         }
-        case 0xC1: case 0xC2: case 0xC3:
+        case 0xC1: case 0xC3:
         case 0xC5: case 0xC6: case 0xC7:
         case 0xC9: case 0xCA: case 0xCB:
         case 0xCD: case 0xCE: case 0xCF: {
             if (err)
-                *err = "jpeg: only baseline (SOF0) supported "
-                       "(progressive/lossless/arithmetic rejected)";
+                *err = "jpeg: only SOF0/SOF2 supported "
+                       "(lossless/arithmetic/differential rejected)";
             return false;
         }
         case 0xC4: {   // DHT
@@ -513,26 +708,51 @@ bool decode_jpeg(const uint8_t* data, size_t n, Image& out,
             break;
         case 0xDA: {   // SOS
             if (!sof_seen) {
-                if (err) *err = "jpeg: SOS before SOF0";
+                if (err) *err = "jpeg: SOS before SOF";
                 return false;
             }
-            if (!decode_scan(body, off + seglen)) return false;
+            const size_t ent_start = off + seglen;
+            const size_t ent_end   = find_entropy_end(data, n, ent_start);
+            if (!decode_scan(body, ent_start, ent_end)) return false;
             scan_done = true;
-            break;
+            // 跳到本次扫描熵编码数据之后的标记（支持多扫描段）
+            off = ent_end;
+            continue;
         }
         default:
             break;   // APPn / COM / 其它：跳过
         }
         off += seglen;
-        if (scan_done) {
-            // 扫描后的压缩数据已消费；从剩余字节里找下一个标记段
-            // （多扫描段 baseline 少见，这里直接终止于首个扫描完成）
-            break;
-        }
     }
     if (!scan_done) {
         if (err) *err = "jpeg: no scan data";
         return false;
+    }
+    // 系数 -> 空域（float 去量化 + zigzag -> 自然序 + IDCT）
+    for (int ci = 0; ci < st.ncomp; ++ci) {
+        JComponent& cc = st.comp[ci];
+        if (cc.tq > 3 || !st.qtab_defined[cc.tq]) {
+            if (err) *err = "jpeg: undefined quantization table";
+            return false;
+        }
+        const int  cw  = cc.bw * kDCTBlockSize;
+        const int  chh = cc.bh * kDCTBlockSize;
+        cc.pix.assign((size_t)cw * chh, 0);
+        const uint16_t* qt = st.qtab[cc.tq];
+        for (int by = 0; by < cc.bh; ++by) {
+            for (int bx = 0; bx < cc.bw; ++bx) {
+                const int16_t* q = &cc.coeffs
+                    [(size_t)(by * cc.bw + bx) * 64];
+                float nat[64];
+                for (int zz = 0; zz < 64; ++zz) {
+                    const int nz = kZigZag[zz];   // 自然序下标
+                    nat[nz] = (float)q[zz] * (float)qt[nz];
+                }
+                idct_block(nat,
+                           cc.pix.data() + (size_t)(by * 8) * cw + bx * 8,
+                           cw);
+            }
+        }
     }
     // ---- 重建 RGB ------------------------------------------------------
     out.w = st.w;
