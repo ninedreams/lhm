@@ -270,7 +270,7 @@ python3 ci/ci.py model --tier mid --quant q4_k_m --clients cli --devices metal -
 # mid / full 全矩阵（需 ~/.lhm/models 下有量化模型，或允许现场量化）
 python3 ci/ci.py mid
 python3 ci/ci.py full --allow-quantize
-python3 ci/ci.py fetch --tier full --allow-quantize       # 先预置 8 种量化模型
+python3 ci/ci.py fetch --tier full --allow-quantize       # 先预置 9 种量化模型
 ```
 
 模型、量化、后端、题数、题集、客户端都可配，详见 `docs/ci.md`。cli 客户端一次进程送 N 题再 `exit`，靠 stderr 统计块切分回答；server 走 `/v1/chat/completions` + `/health.last_stats`。

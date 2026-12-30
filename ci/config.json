@@ -75,7 +75,7 @@
     "high": {
       "stages": ["build", "ops", "model", "params"],
       "clients": ["cli", "server"],
-      "quants": ["q4_k_m", "q5_k_m", "q6_k_m", "q8_0"],
+      "quants": ["q4_k_m", "q5_k_m", "q6_k_m", "q8_0", "q4_0"],
       "devices": ["cuda", "metal", "cpu"],
       "questions": 20,
       "balanced_languages": true,
@@ -86,7 +86,7 @@
     "full": {
       "stages": ["build", "ops", "model", "params"],
       "clients": ["cli", "server"],
-      "quants": ["q2_k_m", "q3_k_m", "q4_k_m", "q5_k_m", "q6_k_m", "q8_0", "q4_k_s", "q6_k_s"],
+      "quants": ["q2_k_m", "q3_k_m", "q4_k_m", "q5_k_m", "q6_k_m", "q8_0", "q4_k_s", "q6_k_s", "q8_k"],
       "devices": ["cuda", "metal", "cpu"],
       "questions": "all",
       "balanced_languages": true,

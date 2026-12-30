@@ -320,10 +320,11 @@ CI（`ci/config.json` profiles，详见 [CI 文档](ci.md)）：
 |---|---|
 | `base` / `fast` | `q4_k_m` |
 | `mid` | `q4_k_m, q5_k_m, q6_k_m` |
-| `high` | `q4_k_m, q5_k_m, q6_k_m, q8_0` |
-| `full` | `q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s` |
+| `high` | `q4_k_m, q5_k_m, q6_k_m, q8_0, q4_0` |
+| `full` | `q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s, q8_k` |
 
-**q4_0 与 q8_k 目前没有任何 CI 覆盖**，改动 `quant.cpp` 的这两个分支时需手工验证。
+`q4_0` 由 `high` 档覆盖、`q8_k` 由 `full` 档覆盖（两者不作主推，但每档均有
+端到端回归）；改动 `quant.cpp` 对应分支时跑 `high` / `full` 即可验证。
 
 ## 9. 已知限制与坑
 
@@ -364,4 +365,4 @@ CI（`ci/config.json` profiles，详见 [CI 文档](ci.md)）：
 | 要质量、能接受体积 | `-q q6_k_m` | 2.5× 压缩，误差界 maxamax/63 |
 | 近似无损基线 | `-q q8_0`（或 f16） | 1.9× 压缩；q8_0 块 32 兼容 ggml 布局 |
 | 极限压缩 / 内存受限 | `-q q2_k_m` | 6.9× 压缩；CPU / CUDA / Metal 均有对应 gemv 内核 |
-| 不建议 | `-q q8_k`、`-q q4_0` | 前者 CI 未覆盖、收益不如 q8_0；后者 CPU 无融合内核、精度不如 q4_k |
+| 不建议为主推 | `-q q8_k`、`-q q4_0` | q8_k 收益不如 q8_0（体积/精度接近、内核覆盖少）；q4_0 CPU 无融合内核、精度不如 q4_k；二者已在 CI 覆盖（`high` 含 q4_0、`full` 含 q8_k）做回归验证 |

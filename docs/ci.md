@@ -73,10 +73,10 @@ python3 ci/ci.py fetch --quant q6_k_m
 | `base` | build, model | cli | q4_k_m | auto | 2 | 无 | 否 |
 | `fast` | build, model, params | cli, server | q4_k_m | cuda, metal | 5 | 2 个 | 否 |
 | `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal | 10（7 中 3 英） | 4 个 | 是 |
-| `high` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m, q8_0 | cuda, metal, cpu | 20（13 中 7 英） | 6 个 | 是 |
-| `full` | build, ops, model, params | cli, server | 8 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 9 个 | 是 |
+| `high` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m, q8_0, q4_0 | cuda, metal, cpu | 20（13 中 7 英） | 6 个 | 是 |
+| `full` | build, ops, model, params | cli, server | 9 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 9 个 | 是 |
 
-full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s`。
+full 的 9 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s, q8_k`。
 
 矩阵规模 = `len(quants) × len(devices) × len(clients)` 个 model case，以及 `len(param_cases) × len(params_clients) × len(params_devices)` 个 params case（`params_devices` 默认 `["auto"]`，设备维长度为 1；`devices=auto` 设备维长度为 1，`all` 与列表按本机探测到的可用后端过滤后计数）：
 
@@ -85,8 +85,8 @@ full 的 8 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6
 | base | 1 | 0 | 2 题（`devices=auto`） |
 | fast | 8 | 4 | 5 题（cuda、metal 两种设备；params 跑 greedy_base、spec_once） |
 | mid | 24 | 8 | 每题 10 个问题（cuda、metal 两种设备；params 跑 4 个 case） |
-| high | 48 | 12 | 每题 20 个问题（cuda、metal、cpu 三种设备；params 跑 6 个 case） |
-| full | 96 | 18 | 每题 30 个问题（cuda、metal、cpu 三种设备） |
+| high | 60 | 12 | 每题 20 个问题（cuda、metal、cpu 三种设备；params 跑 6 个 case） |
+| full | 108 | 18 | 每题 30 个问题（cuda、metal、cpu 三种设备） |
 
 `--dry-run` 输出示例（mid）：
 
@@ -405,7 +405,7 @@ python3 ci/ci.py fast --questions-file /tmp/my_questions.json --questions 5 \
 python3 ci/ci.py model --tier mid --quant q4_k_m --clients cli --devices metal \
     --questions 5 --update-baseline
 
-# 为 full 预置 8 种量化（耗时，需联网）
+# 为 full 预置 9 种量化（耗时，需联网）
 python3 ci/ci.py fetch --tier full --allow-quantize
 ```
 
