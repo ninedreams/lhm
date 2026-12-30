@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace lhm::media {
@@ -48,14 +50,54 @@ struct Video {
 // 一次多模态输入的一段：文本 or 已解码媒体。
 // CLI / Server 负责把路径、base64 变成字节并解码；Engine / 模型层
 // 只消费这里的结果。
+//
+// 元数据（kind）与负载（data）分离：data 是 std::variant，只持有当前
+// 种类的一份负载（避免胖结构体同时保留 text/image/audio/video 四份
+// 成员带来的拷贝与默认构造成本；新增媒体种类时只扩展 variant 与
+// 工厂/访问器，不必改结构体内存布局）。
+// kind 与 data 的类型必须一致：优先用 make_* 工厂构造；直接改 kind 时
+// 必须先给 data 赋对应类型的值，否则访问器会抛 std::bad_variant_access。
 struct ContentPart {
     enum class Kind { Text, Image, Audio, Video };
-    Kind        kind = Kind::Text;
-    std::string text;   // Kind::Text
-    Image       image;  // Kind::Image
-    Audio       audio;  // Kind::Audio
-    Video       video;  // Kind::Video
+    using Data = std::variant<std::string, Image, Audio, Video>;
 
+    Kind kind = Kind::Text;
+    Data data = std::string{};
+
+    static ContentPart make_text(std::string s) {
+        ContentPart p;
+        p.kind = Kind::Text;
+        p.data = std::move(s);
+        return p;
+    }
+    static ContentPart make_image(Image img) {
+        ContentPart p;
+        p.kind = Kind::Image;
+        p.data = std::move(img);
+        return p;
+    }
+    static ContentPart make_audio(Audio audio) {
+        ContentPart p;
+        p.kind = Kind::Audio;
+        p.data = std::move(audio);
+        return p;
+    }
+    static ContentPart make_video(Video video) {
+        ContentPart p;
+        p.kind = Kind::Video;
+        p.data = std::move(video);
+        return p;
+    }
+
+    // 负载访问器：kind 与 data 不匹配时抛 std::bad_variant_access。
+    std::string& text() { return std::get<std::string>(data); }
+    const std::string& text() const { return std::get<std::string>(data); }
+    Image& image() { return std::get<Image>(data); }
+    const Image& image() const { return std::get<Image>(data); }
+    Audio& audio() { return std::get<Audio>(data); }
+    const Audio& audio() const { return std::get<Audio>(data); }
+    Video& video() { return std::get<Video>(data); }
+    const Video& video() const { return std::get<Video>(data); }
 };
 
 // ---- 解码 API（魔数探测，字节 -> 结构）----------------------------------

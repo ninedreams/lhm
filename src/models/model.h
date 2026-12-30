@@ -103,6 +103,12 @@ struct ModelConfig {
     int    vision_min_pixels  = 0;   // preprocessor size.shortest_edge
     int    vision_max_pixels  = 0;   // size.longest_edge（代码内按
                                      // max_pos*patch^2 再 clamp）
+    // 视频本地计算预算（可配置，KV "vision.video_max_tokens" /
+    // "vision.video_max_frames"；<=0 用默认 1024 / 32）：
+    //   本地视觉塔是 f32 CPU 批量 gemm，按官方总预算跑 1080p/10 帧要
+    //   数十分钟，这里把全片 token 与抽帧数夹到本地可控上限。
+    int    vision_video_max_tokens = 1024;
+    int    vision_video_max_frames = 32;
     // 是否加载视觉塔（多模态）权重：Engine::Params.multimodal 透传
     //（cli/server 的 -multimodal，默认 false 省 内存）。
     // 默认 true：不经 Engine 的路径（单测直接构造 ModelConfig）行为
@@ -280,10 +286,16 @@ public:
         return false;
     }
 
+    // 是否实现了媒体 embedding 注入（set_input_embeddings 有实际生效）。
+    // 默认 false：只实现 encode_media 却漏掉注入实现的模型会被 Engine
+    // 显式拒绝，避免「编码成功但注入被静默忽略」——不静默约定。
+    virtual bool supports_embedding_injection() const { return false; }
+
     // prefill 输入注入：span 内的 embedding 查表被替换。约定：
     //   - set 之后只允许一次 forward(prompt, pos)（prefill）
     //   - Engine 在 prefill 后立即 clear（decode/投机不变）
     //   - span 未命中 / 越界 / 尺寸不符由模型显式报错
+    //   - 覆盖者必须同时覆盖 supports_embedding_injection() 返回 true
     virtual void set_input_embeddings(std::vector<PrecomputedEmb> embs) {
         (void)embs;
     }

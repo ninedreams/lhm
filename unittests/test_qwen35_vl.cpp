@@ -163,11 +163,10 @@ std::string write_tiny_vl_lmf(const std::string& path, bool with_vision = true) 
 }
 
 media::ContentPart make_image_part() {
-    media::ContentPart p;
-    p.kind         = media::ContentPart::Kind::Image;
-    p.image.w      = 8;
-    p.image.h      = 8;
-    p.image.rgb.assign(8 * 8 * 3, 128);
+    media::ContentPart p = media::ContentPart::make_image({});
+    p.image().w = 8;
+    p.image().h = 8;
+    p.image().rgb.assign(8 * 8 * 3, 128);
     return p;
 }
 
@@ -191,6 +190,9 @@ TEST(Qwen35VL, RegistryAndCapability) {
     auto model = load_vl(lmf);
     ASSERT_TRUE(model != nullptr);
     EXPECT_TRUE(model->supports_multimodal());
+    // 注入能力自检：模型声明实现了 embedding 注入（Engine 据此拒绝
+    // 「编码成功但注入被静默忽略」的模型）
+    EXPECT_TRUE(model->supports_embedding_injection());
     // 能力预检：图片/视频可用，音频无编码器（显式不支持）
     EXPECT_TRUE(model->supports_media(media::ContentPart::Kind::Image));
     EXPECT_TRUE(model->supports_media(media::ContentPart::Kind::Video));
@@ -216,8 +218,7 @@ TEST(Qwen35VL, MediaTokenCount) {
     auto img = make_image_part();
     EXPECT_EQ(model->media_token_count(img), 4);
     // audio：显式不支持
-    media::ContentPart au;
-    au.kind = media::ContentPart::Kind::Audio;
+    media::ContentPart au = media::ContentPart::make_audio({});
     EXPECT_EQ(model->media_token_count(au), -1);
     lmf.close();
 }

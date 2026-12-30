@@ -97,6 +97,8 @@ public:
     // forward 的 prefill 循环对每个 token 查 pending_emb_：命中 span
     // 时用预计算 embedding 行替换查表结果；decode/投机路径（clear
     // 之后）与无多模态现状逐位一致。
+    // forward 结束会自检 span 是否全部命中（未命中返回空 logits）。
+    bool supports_embedding_injection() const override { return true; }
     void set_input_embeddings(std::vector<PrecomputedEmb> embs) override;
     void clear_input_embeddings() override;
 

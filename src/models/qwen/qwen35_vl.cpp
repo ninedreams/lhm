@@ -13,6 +13,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
+
+#include <nlohmann/json.hpp>
 
 #include "common/log.h"
 #include "duma/reference_ops.h"
@@ -20,6 +23,43 @@
 #include "models/qwen/qwen35_vl.h"
 
 namespace lhm {
+
+namespace {
+
+// 解析 lmf 内嵌的 JSON 配置资产：解析失败显式告警并返回空对象
+// （调用方回退默认值，不让异常穿出 load_weights）。
+nlohmann::json parse_asset_json(const char* name, const std::string& text) {
+    try {
+        return nlohmann::json::parse(text);
+    } catch (const std::exception& e) {
+        LHM_WARN("qwen35_vl: {} parse failed ({}), using defaults", name,
+                 e.what());
+        return nlohmann::json{};
+    }
+}
+
+// 从 JSON 对象取 3 元 float 数组（缺键 / 形状不符 / 非数返回 false）。
+bool json_float3(const nlohmann::json& j, const char* key, float dst[3]) {
+    if (!j.is_object() || !j.contains(key)) return false;
+    const auto& a = j.at(key);
+    if (!a.is_array() || a.size() != 3) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!a[(size_t)i].is_number()) return false;
+        dst[i] = a[(size_t)i].get<float>();
+    }
+    return true;
+}
+
+// 从 JSON 对象取正数（缺键 / 非数 / <=0 返回 0）。
+double json_positive(const nlohmann::json& j, const char* key) {
+    if (!j.is_object() || !j.contains(key)) return 0;
+    const auto& v = j.at(key);
+    if (!v.is_number()) return 0;
+    const double d = v.get<double>();
+    return d > 0 ? d : 0;
+}
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // 配置解析
@@ -56,6 +96,11 @@ ModelConfig Qwen35VL::parse_config(const LmfReader& lmf) const {
         cfg.vision_min_pixels = (int)v;
     if (lmf.get_int("vision.max_pixels", v))
         cfg.vision_max_pixels = (int)v;
+    // 视频本地预算（可配置覆盖；缺键保留 ModelConfig 默认 1024 / 32）
+    if (lmf.get_int("vision.video_max_tokens", v) && v > 0)
+        cfg.vision_video_max_tokens = (int)v;
+    if (lmf.get_int("vision.video_max_frames", v) && v > 0)
+        cfg.vision_video_max_frames = (int)v;
     return cfg;
 }
 
@@ -91,6 +136,13 @@ bool Qwen35VL::init(const ModelConfig& cfg, const std::string& backend) {
     int       want_max =
         cfg.vision_max_pixels > 0 ? cfg.vision_max_pixels : pos_cap;
     vcfg_.max_pixels = std::min(want_max, pos_cap);
+    // 视频本地计算预算（KV 可配；<=0 用默认）
+    vcfg_.v_tok_max = cfg.vision_video_max_tokens > 0
+                          ? cfg.vision_video_max_tokens
+                          : 1024;
+    vcfg_.v_frames_max = cfg.vision_video_max_frames > 0
+                             ? cfg.vision_video_max_frames
+                             : 32;
     if (vcfg_.hidden % vcfg_.num_heads != 0) {
         LHM_ERROR("qwen35_vl: vision hidden {} not divisible by heads {}",
                   vcfg_.hidden, vcfg_.num_heads);
@@ -113,37 +165,19 @@ bool Qwen35VL::load_weights(const LmfReader& lmf) {
     if (!mm_enabled_) return true;
 
     // ---- preprocessor 配置（asset preprocessor_config.json）-----------
-    // 轻量提取 image_mean / image_std 数组（不引 json 依赖：模型层
-    // 只需要这两个 3 元数组；缺失时保持 VisionCfg 默认 CLIP 值）。
+    // 用 nlohmann::json 解析 image_mean / image_std（缺失 / 解析失败时
+    // 保持 VisionCfg 默认 CLIP 值）。
     std::string ppc;
     if (lmf.read_asset("preprocessor_config.json", ppc)) {
-        auto grab3 = [&ppc](const char* key, float dst[3]) {
-            const std::string pat = std::string("\"") + key + "\"";
-            size_t p = ppc.find(pat);
-            if (p == std::string::npos) return false;
-            p = ppc.find('[', p);
-            if (p == std::string::npos) return false;
-            float  v[3] = {0, 0, 0};
-            char*  end  = nullptr;
-            for (int i = 0; i < 3; ++i) {
-                v[i] = std::strtof(ppc.c_str() + p + 1, &end);
-                if (end == ppc.c_str() + p + 1) return false;
-                p = (size_t)(end - ppc.c_str());
-                p = ppc.find(',', p);
-                if (p == std::string::npos && i < 2) return false;
-            }
-            dst[0] = v[0];
-            dst[1] = v[1];
-            dst[2] = v[2];
-            return true;
-        };
+        const nlohmann::json pj =
+            parse_asset_json("preprocessor_config.json", ppc);
         float m[3], s[3];
-        if (grab3("image_mean", m)) {
+        if (json_float3(pj, "image_mean", m)) {
             vcfg_.mean[0] = m[0];
             vcfg_.mean[1] = m[1];
             vcfg_.mean[2] = m[2];
         }
-        if (grab3("image_std", s)) {
+        if (json_float3(pj, "image_std", s)) {
             vcfg_.stdv[0] = s[0];
             vcfg_.stdv[1] = s[1];
             vcfg_.stdv[2] = s[2];
@@ -160,25 +194,23 @@ bool Qwen35VL::load_weights(const LmfReader& lmf) {
     // 4096, longest_edge=25165824，fps/帧数走类默认 2/4/768）。
     std::string vppc;
     if (lmf.read_asset("video_preprocessor_config.json", vppc)) {
-        auto grab_num = [&vppc](const char* key) -> double {
-            const std::string pat = std::string("\"") + key + "\"";
-            size_t p = vppc.find(pat);
-            if (p == std::string::npos) return 0;
-            p = vppc.find(':', p);
-            if (p == std::string::npos) return 0;
-            char* end = nullptr;
-            const double v = std::strtod(vppc.c_str() + p + 1, &end);
-            return (end == vppc.c_str() + p + 1) ? 0 : v;
-        };
-        const double se = grab_num("shortest_edge");
-        const double le = grab_num("longest_edge");
+        const nlohmann::json vj =
+            parse_asset_json("video_preprocessor_config.json", vppc);
+        // size.* 优先取嵌套 "size" 对象，兼容顶层平铺写法
+        const nlohmann::json vsize =
+            (vj.is_object() && vj.contains("size") &&
+             vj.at("size").is_object())
+                ? vj.at("size")
+                : vj;
+        const double se = json_positive(vsize, "shortest_edge");
+        const double le = json_positive(vsize, "longest_edge");
         if (se > 0) vcfg_.v_min_pixels = (int)se;
         if (le > 0) vcfg_.v_max_pixels = (int)le;
-        const double fps = grab_num("fps");
+        const double fps = json_positive(vj, "fps");
         if (fps > 0) vcfg_.v_fps = (float)fps;
-        const double minf = grab_num("min_frames");
+        const double minf = json_positive(vj, "min_frames");
         if (minf > 0) vcfg_.v_min_frames = (int)minf;
-        const double maxf = grab_num("max_frames");
+        const double maxf = json_positive(vj, "max_frames");
         if (maxf > 0) vcfg_.v_max_frames = (int)maxf;
         LHM_INFO("qwen35_vl: video preprocessor pixels [{}..{}] "
                  "fps={} frames [{}..{}]",
@@ -332,16 +364,11 @@ static void video_smart_resize(int num_frames, int& w, int& h,
     w = (int)w_bar;
 }
 
-// 视频 token 上限（本地计算预算保护，非模型约束）：
+// 视频本地计算预算保护（非模型约束，可经 lmf KV vision.video_max_tokens
+// / vision.video_max_frames 配置，见 VisionCfg::v_tok_max / v_frames_max）：
 // 官方视频预算是「全片 24M 像素 ≈ 24k token」（GPU 场景）；本地视觉塔
-// 是 f32 CPU 批量 gemm，按官方预算跑 1080p/10 帧要数十分钟。这里把
-// 全片 token 夹到 1024（约 1.8 张图的信息量），主体/变化趋势足够，
-// 耗时可控（1080p/10 帧片段 → 950 token，约 2 分钟）。
-constexpr int kVideoMaxTokens = 1024;
-// 视频帧数上限（同上，本地预算）：帧数越多每帧分辨率越低（总 token
-// 有上限），32 帧在 1024 token 下每帧仍有 ~200×320 的可读分辨率。
-constexpr int kVideoMaxFrames = 32;
-
+// 是 f32 CPU 批量 gemm，按官方预算跑 1080p/10 帧要数十分钟。默认把
+// 全片 token 夹到 1024（约 1.8 张图的信息量），帧数夹到 32。
 bool Qwen35VL::plan_video(const media::Video& video,
                           VideoPlan& plan) const {
     plan = VideoPlan{};
@@ -358,7 +385,7 @@ bool Qwen35VL::plan_video(const media::Video& video,
     n = std::max(n, vcfg_.v_min_frames);
     n = std::min(n, vcfg_.v_max_frames);
     n = std::min(n, total);
-    n = std::min(n, kVideoMaxFrames);
+    n = std::min(n, std::max(1, vcfg_.v_frames_max));
     if (n <= 0) return false;
     plan.idx.resize((size_t)n);
     for (int i = 0; i < n; ++i)
@@ -369,7 +396,7 @@ bool Qwen35VL::plan_video(const media::Video& video,
     // 2) 像素预算：官方总预算与本地 token 上限取小后做 smart_resize
     const int     temporal = vcfg_.temporal > 0 ? vcfg_.temporal : 1;
     const int64_t tok_cap_px =
-        (int64_t)kVideoMaxTokens * temporal * f * f;
+        (int64_t)std::max(1, vcfg_.v_tok_max) * temporal * f * f;
     int64_t max_px = vcfg_.v_max_pixels;
     if (max_px <= 0 || max_px > tok_cap_px) max_px = tok_cap_px;
     if (max_px > (1ll << 30)) max_px = 1ll << 30;
@@ -392,14 +419,14 @@ int Qwen35VL::media_token_count(const media::ContentPart& part) const {
     // 保证输出为 factor 整数倍，token 数即 (H/f)*(W/f)）
     const int f = vcfg_.patch * vcfg_.merge;
     if (part.kind == K::Image) {
-        int w = part.image.w, h = part.image.h;
+        int w = part.image().w, h = part.image().h;
         if (w <= 0 || h <= 0) return -1;
         media::smart_resize(w, h, f, vcfg_.min_pixels, vcfg_.max_pixels);
         return (h / f) * (w / f);
     }
     if (part.kind == K::Video) {
         VideoPlan plan;
-        if (!plan_video(part.video, plan)) return -1;
+        if (!plan_video(part.video(), plan)) return -1;
         return plan.tokens;
     }
     return -1;   // audio：Qwen3.5-VL 只覆盖视觉塔，显式不支持
@@ -454,69 +481,8 @@ static void layer_norm(const float* x, const float* w, const float* b,
 // 唯一实现在 L0 duma::ref::gelu_tanh（与文本栈 GeGLU 共用同一份常数，
 // 避免视觉塔与文本栈的 tanh 近似常数漂移）；下面直接用 ref 的版本。
 
-bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
-                             std::vector<float>& out,
-                             int min_px, int max_px,
-                             int fixed_w, int fixed_h) {
-    if (frames.empty()) return false;
-    const auto t0  = std::chrono::steady_clock::now();
-    const int f    = vcfg_.patch * vcfg_.merge;
-    int       W    = frames[0].w, H = frames[0].h;
-    if (W <= 0 || H <= 0) return false;
-    // 视频路径：尺寸由 plan_video 按「全部帧合计」预算算好，直接采用
-    if (fixed_w > 0 && fixed_h > 0) {
-        W = fixed_w;
-        H = fixed_h;
-    } else {
-        media::smart_resize(W, H, f, min_px, max_px);
-    }
-
-    // ---- 帧预处理：resize + normalize + 补齐 temporal 倍数 --------------
-    std::vector<std::vector<float>> chw;   // 每帧 (3*W*H)
-    chw.reserve(frames.size() + vcfg_.temporal);
-    std::vector<uint8_t> resized;
-    for (const auto& img : frames) {
-        media::resize_bilinear(img.rgb.data(), img.w, img.h, W, H, resized);
-        std::vector<float> plane;
-        media::normalize_chw(resized.data(), W, H, vcfg_.mean, vcfg_.stdv,
-                             plane);
-        chw.push_back(std::move(plane));
-    }
-    while ((int)chw.size() % vcfg_.temporal != 0)
-        chw.push_back(chw.back());   // 复制尾帧补时间对
-
-    // ---- patchify：Conv3d(k=(temporal,patch,patch)) 等价展平 gemm ------
-    const int pt = vcfg_.patch;
-    const int ph = H / pt, pw = W / pt;
-    const int nt = (int)chw.size() / vcfg_.temporal;
-    const int n_patch = nt * ph * pw;
-    const int in_dim  = 3 * vcfg_.temporal * pt * pt;
-    // 输入布局按 (C, T, H, W) 展平（已按真实权重验证）
-    std::vector<float> X((size_t)n_patch * (size_t)in_dim);
-    for (int s = 0; s < nt; ++s) {
-        for (int py = 0; py < ph; ++py) {
-            for (int px = 0; px < pw; ++px) {
-                const size_t row =
-                    (size_t)((s * ph + py) * pw + px) * (size_t)in_dim;
-                for (int c = 0; c < 3; ++c) {
-                    for (int t = 0; t < vcfg_.temporal; ++t) {
-                        const float* src = chw[(size_t)(s * vcfg_.temporal + t)]
-                                .data() + (size_t)c * (size_t)(W * H);
-                        float* dst = X.data() + row +
-                                     (size_t)(c * vcfg_.temporal * pt * pt +
-                                              t * pt * pt);
-                        for (int dy = 0; dy < pt; ++dy) {
-                            const float* srow =
-                                src + (size_t)(py * pt + dy) * W +
-                                (size_t)(px * pt);
-                            std::memcpy(dst + (size_t)dy * pt, srow,
-                                        sizeof(float) * (size_t)pt);
-                        }
-                    }
-                }
-            }
-        }
-    }
+bool Qwen35VL::build_pos_grid(int ph, int pw,
+                               std::vector<float>& pe_grid) const {
     // 位置编码：表是 (side x side, hidden) 的方形可学习网格（
     // side = sqrt(num_position_embeddings)，Qwen3.8-27B = 48），
     // 按 bilinear + align_corners=True 插值到实际 (ph, pw) 网格
@@ -528,7 +494,7 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
                   "a perfect square", vcfg_.max_pos);
         return false;
     }
-    std::vector<float> pe_grid((size_t)ph * pw * (size_t)vcfg_.hidden);
+    pe_grid.assign((size_t)ph * pw * (size_t)vcfg_.hidden, 0.f);
     parallel_for((int64_t)ph, 1, [&](int64_t y0, int64_t y1) {
         for (int64_t py = y0; py < y1; ++py) {
             const float sy = ph > 1
@@ -565,7 +531,62 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
         }
     });
 
-    std::vector<float> x((size_t)n_patch * (size_t)vcfg_.hidden);
+    return true;
+}
+
+bool Qwen35VL::patchify_frames(const std::vector<media::Image>& frames,
+                               int W, int H, int& ph, int& pw, int& nt,
+                               std::vector<float>& x) const {
+    // ---- 帧预处理：resize + normalize + 补齐 temporal 倍数 --------------
+    std::vector<std::vector<float>> chw;   // 每帧 (3*W*H)
+    chw.reserve(frames.size() + vcfg_.temporal);
+    std::vector<uint8_t> resized;
+    for (const auto& img : frames) {
+        media::resize_bilinear(img.rgb.data(), img.w, img.h, W, H, resized);
+        std::vector<float> plane;
+        media::normalize_chw(resized.data(), W, H, vcfg_.mean, vcfg_.stdv,
+                             plane);
+        chw.push_back(std::move(plane));
+    }
+    while ((int)chw.size() % vcfg_.temporal != 0)
+        chw.push_back(chw.back());   // 复制尾帧补时间对
+
+    // ---- patchify：Conv3d(k=(temporal,patch,patch)) 等价展平 gemm ------
+    const int pt = vcfg_.patch;
+    ph = H / pt;
+    pw = W / pt;
+    nt = (int)chw.size() / vcfg_.temporal;
+    const int n_patch = nt * ph * pw;
+    const int in_dim  = 3 * vcfg_.temporal * pt * pt;
+    // 输入布局按 (C, T, H, W) 展平（已按真实权重验证）
+    std::vector<float> X((size_t)n_patch * (size_t)in_dim);
+    for (int s = 0; s < nt; ++s) {
+        for (int py = 0; py < ph; ++py) {
+            for (int px = 0; px < pw; ++px) {
+                const size_t row =
+                    (size_t)((s * ph + py) * pw + px) * (size_t)in_dim;
+                for (int c = 0; c < 3; ++c) {
+                    for (int t = 0; t < vcfg_.temporal; ++t) {
+                        const float* src = chw[(size_t)(s * vcfg_.temporal + t)]
+                                .data() + (size_t)c * (size_t)(W * H);
+                        float* dst = X.data() + row +
+                                     (size_t)(c * vcfg_.temporal * pt * pt +
+                                              t * pt * pt);
+                        for (int dy = 0; dy < pt; ++dy) {
+                            const float* srow =
+                                src + (size_t)(py * pt + dy) * W +
+                                (size_t)(px * pt);
+                            std::memcpy(dst + (size_t)dy * pt, srow,
+                                        sizeof(float) * (size_t)pt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::vector<float> pe_grid;
+    if (!build_pos_grid(ph, pw, pe_grid)) return false;
+    x.assign((size_t)n_patch * (size_t)vcfg_.hidden, 0.f);
     wgemm(patch_w_, X.data(), n_patch, x.data());
     parallel_for(n_patch, 64, [&](int64_t r0, int64_t r1) {
         for (int64_t i = r0; i < r1; ++i) {
@@ -578,7 +599,12 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
                 row[j] += patch_b_[j] + pe[j];
         }
     });
+    return true;
+}
 
+void Qwen35VL::run_vision_blocks(std::vector<float>& x, int ph, int pw,
+                                 int nt) const {
+    const int n_patch = nt * ph * pw;
     // ---- 视觉塔 blocks ------------------------------------------------
     const int  hidden = vcfg_.hidden;
     const int  hd     = hidden / vcfg_.num_heads;
@@ -726,8 +752,13 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
                      });
     }
 
+}
+
+void Qwen35VL::run_merger(const std::vector<float>& x, int ph, int pw,
+                          int nt, std::vector<float>& out) const {
     // ---- merger：norm -> mg*mg 空间拼接 -> linear_fc1(+bias) -> gelu(erf)
     //      -> linear_fc2(+bias) -> (tokens, out_hidden=文本 hidden) -------
+    const int hidden = vcfg_.hidden;
     const int mg  = vcfg_.merge;
     const int oph = ph / mg, opw = pw / mg;
     const int n_tok = nt * oph * opw;
@@ -771,6 +802,41 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
             }
         }
     }
+}
+
+bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
+                             std::vector<float>& out,
+                             int min_px, int max_px,
+                             int fixed_w, int fixed_h) {
+    if (frames.empty()) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int  f  = vcfg_.patch * vcfg_.merge;
+    int        W  = frames[0].w, H = frames[0].h;
+    if (W <= 0 || H <= 0) return false;
+    // 视频路径：尺寸由 plan_video 按「全部帧合计」预算算好，直接采用
+    if (fixed_w > 0 && fixed_h > 0) {
+        W = fixed_w;
+        H = fixed_h;
+    } else {
+        media::smart_resize(W, H, f, min_px, max_px);
+    }
+    int                ph = 0, pw = 0, nt = 0;
+    std::vector<float> x;
+    if (!patchify_frames(frames, W, H, ph, pw, nt, x)) return false;
+    run_vision_blocks(x, ph, pw, nt);
+    run_merger(x, ph, pw, nt, out);
+    // 输出有限性校验：NaN/Inf 注入前缀会污染 KV 并让后续逐 token
+    // 发散，必须在进入文本栈之前显式失败。
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (!std::isfinite(out[i])) {
+            LHM_ERROR("qwen35_vl: vision encode produced non-finite value "
+                      "at element {}", i);
+            out.clear();
+            return false;
+        }
+    }
+    const int n_patch = nt * ph * pw;
+    const int n_tok = (int)out.size() / std::max(1, vcfg_.out_hidden);
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
@@ -793,7 +859,7 @@ bool Qwen35VL::encode_media(const std::vector<media::ContentPart>& parts,
     for (size_t i = 0; i < parts.size(); ++i) {
         const auto& p = parts[i];
         if (p.kind == media::ContentPart::Kind::Image) {
-            if (!encode_frames({p.image}, out[i],
+            if (!encode_frames({p.image()}, out[i],
                                vcfg_.min_pixels, vcfg_.max_pixels))
                 return false;
             continue;
@@ -801,19 +867,20 @@ bool Qwen35VL::encode_media(const std::vector<media::ContentPart>& parts,
         if (p.kind == media::ContentPart::Kind::Video) {
             // 抽帧 + 全片总像素预算（与 media_token_count 同一份规划）
             VideoPlan plan;
-            if (!plan_video(p.video, plan)) {
+            if (!plan_video(p.video(), plan)) {
                 LHM_ERROR("qwen35_vl: encode_media: video plan failed "
                           "({} frames, {}x{})",
-                          p.video.frames.size(), p.video.frames[0].w,
-                          p.video.frames[0].h);
+                          p.video().frames.size(), p.video().frames[0].w,
+                          p.video().frames[0].h);
                 return false;
             }
             std::vector<media::Image> sampled;
             sampled.reserve(plan.idx.size());
-            for (int fi : plan.idx) sampled.push_back(p.video.frames[(size_t)fi]);
+            for (int fi : plan.idx)
+                sampled.push_back(p.video().frames[(size_t)fi]);
             LHM_INFO("qwen35_vl: video {} frames (fps={:.2f}) -> sample {} "
                      "-> resize {}x{} ({} tokens)",
-                     p.video.frames.size(), p.video.fps, plan.idx.size(),
+                     p.video().frames.size(), p.video().fps, plan.idx.size(),
                      plan.W, plan.H, plan.tokens);
             if (!encode_frames(sampled, out[i], vcfg_.v_min_pixels,
                                vcfg_.v_max_pixels, plan.W, plan.H))

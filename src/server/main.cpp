@@ -241,11 +241,9 @@ bool parse_content(const json& content,
                    std::vector<lhm::media::ContentPart>& parts,
                    std::string& err) {
     using K = lhm::media::ContentPart::Kind;
+    using P = lhm::media::ContentPart;
     if (content.is_string()) {   // 纯文本：与数组 text 形态及 cli 输入保持一致，不追加换行
-        lhm::media::ContentPart p;
-        p.kind = K::Text;
-        p.text = content.get<std::string>();
-        parts.push_back(std::move(p));
+        parts.push_back(P::make_text(content.get<std::string>()));
         return true;
     }
     if (!content.is_array()) {
@@ -255,14 +253,12 @@ bool parse_content(const json& content,
     int n_media = 0;
     for (const auto& it : content) {
         const std::string type = it.value("type", std::string());
-        lhm::media::ContentPart p;
         std::string src;   // url / data / 路径
         if (type == "text") {
-            p.kind = K::Text;
-            p.text = it.value("text", std::string());
-            parts.push_back(std::move(p));
+            parts.push_back(P::make_text(it.value("text", std::string())));
             continue;
         }
+        P p;
         if (type == "image_url") {
             if (!it.contains("image_url") ||
                 !it["image_url"].contains("url")) {
@@ -270,7 +266,7 @@ bool parse_content(const json& content,
                 return false;
             }
             src = it["image_url"]["url"].get<std::string>();
-            p.kind = K::Image;
+            p = P::make_image({});
         } else if (type == "input_audio") {
             if (!it.contains("input_audio") ||
                 !it["input_audio"].contains("data")) {
@@ -278,7 +274,7 @@ bool parse_content(const json& content,
                 return false;
             }
             src = it["input_audio"]["data"].get<std::string>();
-            p.kind = K::Audio;
+            p = P::make_audio({});
         } else if (type == "video_url") {
             if (!it.contains("video_url") ||
                 !it["video_url"].contains("url")) {
@@ -286,7 +282,7 @@ bool parse_content(const json& content,
                 return false;
             }
             src = it["video_url"]["url"].get<std::string>();
-            p.kind = K::Video;
+            p = P::make_video({});
         } else {
             err = "unsupported content type: " + type;
             return false;
@@ -313,13 +309,13 @@ bool parse_content(const json& content,
             bool ok = false;
             if (p.kind == K::Image)
                 ok = lhm::media::decode_image(bin.data(), bin.size(),
-                                              p.image, &derr);
+                                              p.image(), &derr);
             else if (p.kind == K::Audio)
                 ok = lhm::media::decode_audio(bin.data(), bin.size(), 16000,
-                                              p.audio, &derr);
+                                              p.audio(), &derr);
             else
                 ok = lhm::media::decode_video(bin.data(), bin.size(), 128,
-                                              p.video, &derr);
+                                              p.video(), &derr);
             if (!ok) {
                 err = "media decode failed: " + derr;
                 return false;
@@ -330,12 +326,12 @@ bool parse_content(const json& content,
             std::string derr;
             bool ok = false;
             if (p.kind == K::Image)
-                ok = lhm::media::load_image_file(path, p.image, &derr);
+                ok = lhm::media::load_image_file(path, p.image(), &derr);
             else if (p.kind == K::Audio)
-                ok = lhm::media::load_audio_file(path, 16000, p.audio,
+                ok = lhm::media::load_audio_file(path, 16000, p.audio(),
                                                  &derr);
             else
-                ok = lhm::media::load_video(path, 128, p.video, &derr);
+                ok = lhm::media::load_video(path, 128, p.video(), &derr);
             if (!ok) {
                 err = "media load failed: " + derr;
                 return false;
@@ -360,7 +356,7 @@ bool flatten_messages(const json& body, std::string& prompt,
         std::string msg_text;
         for (auto& p : chunk) {
             if (p.kind == lhm::media::ContentPart::Kind::Text && !has_media)
-                msg_text += p.text;
+                msg_text += p.text();
             else {
                 has_media = true;
                 parts.push_back(std::move(p));
@@ -374,11 +370,9 @@ bool flatten_messages(const json& body, std::string& prompt,
     }
     // has_media 时把此前的纯文本前移为首个 text part
     if (has_media && !prompt.empty()) {
-        lhm::media::ContentPart p;
-        p.kind = lhm::media::ContentPart::Kind::Text;
-        p.text = prompt;
+        parts.insert(parts.begin(),
+                     lhm::media::ContentPart::make_text(prompt));
         prompt.clear();
-        parts.insert(parts.begin(), std::move(p));
     }
     return true;
 }

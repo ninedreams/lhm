@@ -149,15 +149,18 @@ int main(int argc, char** argv) {
             return false;
         }
         lhm::media::ContentPart p;
-        p.kind = kind;
         std::string err;
         bool ok = false;
-        if (kind == lhm::media::ContentPart::Kind::Image)
-            ok = lhm::media::load_image_file(arg, p.image, &err);
-        else if (kind == lhm::media::ContentPart::Kind::Audio)
-            ok = lhm::media::load_audio_file(arg, 16000, p.audio, &err);
-        else
-            ok = lhm::media::load_video(arg, 128, p.video, &err);
+        if (kind == lhm::media::ContentPart::Kind::Image) {
+            p = lhm::media::ContentPart::make_image({});
+            ok = lhm::media::load_image_file(arg, p.image(), &err);
+        } else if (kind == lhm::media::ContentPart::Kind::Audio) {
+            p = lhm::media::ContentPart::make_audio({});
+            ok = lhm::media::load_audio_file(arg, 16000, p.audio(), &err);
+        } else {
+            p = lhm::media::ContentPart::make_video({});
+            ok = lhm::media::load_video(arg, 128, p.video(), &err);
+        }
         if (!ok) {
             std::fprintf(stderr, "\x1b[31m加载失败: %s\x1b[0m\n",
                          err.c_str());
@@ -213,10 +216,10 @@ int main(int argc, char** argv) {
         }
         if (line.rfind("/file ", 0) == 0) {
             lhm::media::ContentPart p;
-            p.kind = lhm::media::ContentPart::Kind::Text;
+            p = lhm::media::ContentPart::make_text({});
             std::string err;
             if (!lhm::media::load_text_file(
-                    line.substr(7), p.text, &err)) {
+                    line.substr(7), p.text(), &err)) {
                 std::fprintf(stderr, "\x1b[31m读取失败: %s\x1b[0m\n",
                              err.c_str());
                 continue;
@@ -224,17 +227,14 @@ int main(int argc, char** argv) {
             pending.push_back(std::move(p));
             std::fprintf(stderr,
                          "\x1b[33m[文本已入队，%zu 字节]\x1b[0m\n",
-                         pending.back().text.size());
+                         pending.back().text().size());
             continue;
         }
         if (line.empty()) continue;
 
         if (!pending.empty()) {
             // 多模态：媒体段 + 文本段一起发
-            lhm::media::ContentPart tp;
-            tp.kind = lhm::media::ContentPart::Kind::Text;
-            tp.text = line;
-            pending.push_back(std::move(tp));
+            pending.push_back(lhm::media::ContentPart::make_text(line));
             engine.chat(pending, FLAGS_max_new_tokens,
                         [](const std::string& piece) {
                             std::fputs(piece.c_str(), stdout);

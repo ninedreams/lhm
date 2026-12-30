@@ -84,6 +84,10 @@ private:
         float  v_fps        = 2.0f;
         int    v_min_frames = 4;
         int    v_max_frames = 768;
+        // 本地计算预算（可配置：lmf KV vision.video_max_tokens /
+        // vision.video_max_frames；默认 1024 token / 32 帧）
+        int    v_tok_max    = 1024;
+        int    v_frames_max = 32;
         float  mean[3]     = {0.5f, 0.5f, 0.5f};
         float  stdv[3]     = {0.5f, 0.5f, 0.5f};
     };
@@ -93,7 +97,8 @@ private:
     //   1) 按 fps 均匀抽帧（对齐 HF sample_frames：linspace 取整）
     //   2) smart_resize 按「总像素预算」缩放每帧（对齐 HF
     //      Qwen3VLVideoProcessor.smart_resize）
-    //   3) 本地 token 上限裁剪（见 qwen35_vl.cpp kVideoMaxTokens）
+    //   3) 本地 token 上限裁剪（见 VisionCfg::v_tok_max / v_frames_max，
+    //      默认 1024 token / 32 帧，可经 lmf KV 覆盖）
     struct VideoPlan {
         std::vector<int> idx;   // 采样帧在 part.video.frames 中的下标
         int W = 0, H = 0;       // 每帧 resize 尺寸（factor 对齐）
@@ -124,8 +129,27 @@ private:
     std::vector<float>  m_fc1_b_, m_fc2_b_;
     std::vector<float>  m_norm_w_, m_norm_b_;
 
+    // 帧预处理 + patchify：resize/normalize/补齐 temporal/patchify/
+    // Conv3d+bias/加性位置编码，产出 (n_patch, hidden) patch 特征。
+    // 失败（尺寸非法 / pos_embed 表非方形）返回 false。
+    bool patchify_frames(const std::vector<media::Image>& frames,
+                         int W, int H, int& ph, int& pw, int& nt,
+                         std::vector<float>& x) const;
+    // pos_embed 方形表 bilinear（align_corners=True）插值到 (ph, pw)
+    // 网格，产出 (ph*pw, hidden)。
+    bool build_pos_grid(int ph, int pw, std::vector<float>& grid) const;
+    // ViT blocks（LayerNorm + 轴向 2D RoPE + per-frame 全注意力 +
+    // gelu_tanh MLP + 残差），原地更新 x。
+    void run_vision_blocks(std::vector<float>& x, int ph, int pw,
+                           int nt) const;
+    // merger：LayerNorm + 空间合并 + fc1 + gelu_erf + fc2 ->
+    // (tokens, out_hidden) 行主序。
+    void run_merger(const std::vector<float>& x, int ph, int pw, int nt,
+                    std::vector<float>& out) const;
+
     // 预处理 + patchify + 视觉塔 + merger：输入已解码帧序列（尺寸
-    // 一致），输出 (tokens, out_hidden) 行主序。失败返回 false。
+    // 一致），输出 (tokens, out_hidden) 行主序。失败返回 false；输出
+    // 含非有限值（NaN/Inf）视为失败（防 NaN 入前缀 KV）。
     // min_px/max_px：像素预算（图像用 min_pixels/max_pixels，视频用
     // v_min_pixels/v_max_pixels，0 时回退图像值）。
     // fixed_w/fixed_h > 0 时直接使用给定尺寸（视频路径由 plan_video
