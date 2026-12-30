@@ -49,13 +49,15 @@ bash tests/run_tests.sh              # 端到端（CLI + server API）
 
 ## 模型完整流程（docs/walkthrough/）
 
-各模型「下载 → `lhm-safetensors2lmf` 转换 → `lhm-quantize` 量化 → `lhm-cli` / `lhm-server` 运行」的逐步走读：
+各模型「下载 → `lhm-safetensors2lmf` 转换 → `lhm-quantize` 量化 → `lhm-cli` / `lhm-server` 运行」的逐步走读；
+每篇均给出一条 `lhm-safetensors-quantize` 一步直达量化 lmf 的快捷路径（免中间 f16）：
 
 | 文档 | 模型 | 说明 |
 | --- | --- | --- |
 | [Qwen3.5-4B 完整流程](docs/walkthrough/qwen35_4b_walkthrough.md) | Qwen/Qwen3.5-4B | 从零跑通第一个真实模型 |
 | [Gemma4 完整流程](docs/walkthrough/gemma4_walkthrough.md) | google/gemma-4-E2B-it | 含架构要点、chat 模板 |
 | [Qwen3.5-VL 完整流程](docs/walkthrough/qwen35_vl_walkthrough.md) | Qwen3.5-VL | 多模态管线 + 视觉塔端到端走读 |
+| [Muse Glimmer 1.5 完整流程](docs/walkthrough/muse_glimmer15_walkthrough.md) | Muse Glimmer 1.5 | sliding/full 混合 + NoPE + gated attention、ATEM 协议 |
 
 其他模型不再示例。
 

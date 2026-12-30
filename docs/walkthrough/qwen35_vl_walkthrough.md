@@ -39,8 +39,8 @@ huggingface-cli download Qwen/Qwen3.5-4B --local-dir models/Qwen3.5-4B
 
 ```sh
 ./build/bin/lhm-safetensors2lmf \
-  -i models/Qwen3.5-4B \
-  -o models/qwen35_vl_f16.lmf
+  models/Qwen3.5-4B \
+  models/qwen35_vl_f16.lmf -dtype f16
 ```
 
 转换器已支持：`vision_config` 展平为 lmf KV `vision.*`；文本子模型
@@ -51,8 +51,17 @@ huggingface-cli download Qwen/Qwen3.5-4B --local-dir models/Qwen3.5-4B
 ## 3. 量化（可选）
 
 ```sh
-./build/bin/lhm-quantize -i models/qwen35_vl_f16.lmf -o models/qwen35_vl_q4_k_m.lmf -t q4_k_m
+./build/bin/lhm-quantize models/qwen35_vl_f16.lmf models/qwen35_vl_q4_k_m.lmf -q q4_k_m
 ```
+
+一步到位（免中间 f16，直接从 safetensors 量化；视觉塔权重不参与量化）：
+
+```sh
+./build/bin/lhm-safetensors-quantize models/Qwen3.5-4B models/qwen35_vl_q4_k_m.lmf \
+    -q q4_k_m -min_elems 4096
+```
+
+参数说明见 [docs/walkthrough/qwen35_4b_walkthrough.md §2.1](qwen35_4b_walkthrough.md)。
 
 ## 4. 运行
 

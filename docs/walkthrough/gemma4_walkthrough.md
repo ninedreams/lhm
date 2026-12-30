@@ -6,6 +6,7 @@ Q4_K_M 混合量化，最后用 `lhm-cli` / `lhm-server` 本地推理。
 ```
 ModelScope/HF 下载      lhm-safetensors2lmf        lhm-quantize
 Gemma4-E2B-it 权重 ───►  f16 lmf（内嵌 tokenizer） ───►  Q4_K_M lmf  ───►  lhm-cli / lhm-server
+      └────────────── lhm-safetensors-quantize（一步直达量化 lmf，免中间 f16） ──────────────┘
 ```
 
 构建步骤与产物列表见 `docs/walkthrough/qwen35_4b_walkthrough.md` 第 0 节，
@@ -86,9 +87,20 @@ gemma-4-E2B-it/
 ./build/bin/lhm-lmf-inspect models/gemma4-e2b-it-f16.lmf
 ```
 
+### 3.1 一步到位：直接从 safetensors 量化（免中间 f16）
+
+```bash
+./build/bin/lhm-safetensors-quantize $MODEL_DIR models/gemma4-e2b-it-q4_k_m.lmf \
+    -q q4_k_m -min_elems 4096
+```
+
+产物与「先 `lhm-safetensors2lmf` 再 `lhm-quantize`」等价，可直接跳到第 5 节运行；
+`-max_mem_mb` / `-keep` / `-dtype` 等参数见
+[docs/walkthrough/qwen35_4b_walkthrough.md §2.1](qwen35_4b_walkthrough.md)。
+
 ---
 
-## 4. 量化为 Q4_K_M
+## 4. 量化为 Q4_K_M（经 f16 中间产物）
 
 ```bash
 ./build/bin/lhm-quantize models/gemma4-e2b-it-f16.lmf \
