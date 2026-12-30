@@ -4,7 +4,11 @@
 
 ## 依赖
 
-第三方库以 git 子模块形式位于 `thirdparty/`（spdlog、fmt、nlohmann/json、googletest）。
+第三方库以 git 子模块形式位于 `thirdparty/`（spdlog、fmt、nlohmann/json、googletest、gflags、openh264）。
+
+其中 `thirdparty/openh264` 只编译解码器（common + decoder，纯 C++ 无汇编），
+用于 MP4/MOV 视频输入的 H.264 解码（`media/video_mp4.cpp`）；缺少该子模块时
+MP4 解码会显式报错，其余媒体格式不受影响。
 
 ```sh
 git clone --recurse-submodules <repo>   # 新克隆时一并拉取子模块

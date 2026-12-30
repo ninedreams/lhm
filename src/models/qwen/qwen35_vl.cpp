@@ -10,6 +10,7 @@
 //      golden/CI 逐位不变。
 // 计算全部走 ModelBase::wgemm（patches × cols 批量）+ parallel_for。
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -152,35 +153,45 @@ bool Qwen35VL::load_weights(const LmfReader& lmf) {
                  "default CLIP mean/std (BLIND-PORT)");
     }
 
-    // ---- video_preprocessor_config.json：视频帧像素预算 ---------------
-    // 视频帧的 min/max 像素预算独立于图像（Qwen3.5-4B 实测：
-    // shortest_edge=4096, longest_edge=25165824）。轻量提取 size 对象
-    // 中的 shortest_edge / longest_edge 整数值。
+    // ---- video_preprocessor_config.json：视频像素预算 + 抽帧参数 -------
+    // 语义对齐 HF Qwen3VLVideoProcessor：size.shortest_edge/longest_edge
+    // 是「全部帧合计」的像素预算（t_bar*h_bar*w_bar），fps/min_frames/
+    // max_frames 是抽帧参数（Qwen3.5-4B 实测只有 size：shortest_edge=
+    // 4096, longest_edge=25165824，fps/帧数走类默认 2/4/768）。
     std::string vppc;
     if (lmf.read_asset("video_preprocessor_config.json", vppc)) {
-        auto grab_int = [&vppc](const char* key) -> int64_t {
+        auto grab_num = [&vppc](const char* key) -> double {
             const std::string pat = std::string("\"") + key + "\"";
             size_t p = vppc.find(pat);
             if (p == std::string::npos) return 0;
             p = vppc.find(':', p);
             if (p == std::string::npos) return 0;
             char* end = nullptr;
-            long long v = std::strtoll(vppc.c_str() + p + 1, &end, 10);
-            return (end == vppc.c_str() + p + 1) ? 0 : (int64_t)v;
+            const double v = std::strtod(vppc.c_str() + p + 1, &end);
+            return (end == vppc.c_str() + p + 1) ? 0 : v;
         };
-        int64_t se = grab_int("shortest_edge");
-        int64_t le = grab_int("longest_edge");
+        const double se = grab_num("shortest_edge");
+        const double le = grab_num("longest_edge");
         if (se > 0) vcfg_.v_min_pixels = (int)se;
         if (le > 0) vcfg_.v_max_pixels = (int)le;
-        // clamp：视频帧 patch 网格同样不得超 pos_embed 表
-        const int pos_cap = vcfg_.max_pos * vcfg_.patch * vcfg_.patch;
-        if (vcfg_.v_max_pixels > pos_cap) vcfg_.v_max_pixels = pos_cap;
-        LHM_INFO("qwen35_vl: video preprocessor pixels [{}..{}]",
-                 vcfg_.v_min_pixels, vcfg_.v_max_pixels);
+        const double fps = grab_num("fps");
+        if (fps > 0) vcfg_.v_fps = (float)fps;
+        const double minf = grab_num("min_frames");
+        if (minf > 0) vcfg_.v_min_frames = (int)minf;
+        const double maxf = grab_num("max_frames");
+        if (maxf > 0) vcfg_.v_max_frames = (int)maxf;
+        LHM_INFO("qwen35_vl: video preprocessor pixels [{}..{}] "
+                 "fps={} frames [{}..{}]",
+                 vcfg_.v_min_pixels, vcfg_.v_max_pixels,
+                 (double)vcfg_.v_fps, vcfg_.v_min_frames,
+                 vcfg_.v_max_frames);
     } else {
         LHM_INFO("qwen35_vl: no video_preprocessor_config.json asset, "
-                 "video uses image pixel budget");
+                 "video uses image pixel budget + default fps/frames");
     }
+    // 未配置视频像素预算：回退图像预算（作为「总」预算，保守）
+    if (vcfg_.v_max_pixels <= 0) vcfg_.v_max_pixels = vcfg_.max_pixels;
+    if (vcfg_.v_min_pixels <= 0) vcfg_.v_min_pixels = vcfg_.min_pixels;
 
     // 视觉权重（safetensors2lmf 已把 "model.visual.*" 重命名为
     // "visual.*"；全部权重名/形状对齐 Qwen3.5-4B 实测 safetensors）。
@@ -282,6 +293,97 @@ bool Qwen35VL::load_weights(const LmfReader& lmf) {
 // ---------------------------------------------------------------------------
 // 多模态能力接口（L2 通用接口的 L3 实现）
 // ---------------------------------------------------------------------------
+// 视频 smart_resize（对齐 HF Qwen3VLVideoProcessor.smart_resize）：
+// 像素预算按「补齐 temporal 后的全部帧合计」计算：
+//   t_bar * h_bar * w_bar 超上限等比缩小、不足下限等比放大。
+static void video_smart_resize(int num_frames, int& w, int& h,
+                               int temporal_factor, int factor,
+                               int min_pixels, int max_pixels) {
+    if (factor < 1) factor = 1;
+    if (temporal_factor < 1) temporal_factor = 1;
+    const int64_t t_bar =
+        (int64_t)((num_frames + temporal_factor - 1) / temporal_factor) *
+        temporal_factor;
+    int64_t h_bar = (int64_t)std::llround((double)h / factor) * factor;
+    int64_t w_bar = (int64_t)std::llround((double)w / factor) * factor;
+    h_bar = std::max<int64_t>(h_bar, factor);
+    w_bar = std::max<int64_t>(w_bar, factor);
+    const double orig = (double)num_frames * (double)h * (double)w;
+    if (orig <= 0.0) return;
+    const double total = (double)t_bar * (double)h_bar * (double)w_bar;
+    if (total > (double)max_pixels) {
+        const double beta = std::sqrt(orig / (double)max_pixels);
+        const int64_t hb =
+            (int64_t)std::floor((double)h / beta / factor) * factor;
+        const int64_t wb =
+            (int64_t)std::floor((double)w / beta / factor) * factor;
+        h_bar = std::max<int64_t>(factor, hb);
+        w_bar = std::max<int64_t>(factor, wb);
+    } else if (total < (double)min_pixels) {
+        const double beta = std::sqrt((double)min_pixels / orig);
+        const int64_t hb =
+            (int64_t)std::ceil((double)h * beta / factor) * factor;
+        const int64_t wb =
+            (int64_t)std::ceil((double)w * beta / factor) * factor;
+        h_bar = std::max<int64_t>(factor, hb);
+        w_bar = std::max<int64_t>(factor, wb);
+    }
+    h = (int)h_bar;
+    w = (int)w_bar;
+}
+
+// 视频 token 上限（本地计算预算保护，非模型约束）：
+// 官方视频预算是「全片 24M 像素 ≈ 24k token」（GPU 场景）；本地视觉塔
+// 是 f32 CPU 批量 gemm，按官方预算跑 1080p/10 帧要数十分钟。这里把
+// 全片 token 夹到 1024（约 1.8 张图的信息量），主体/变化趋势足够，
+// 耗时可控（1080p/10 帧片段 → 950 token，约 2 分钟）。
+constexpr int kVideoMaxTokens = 1024;
+// 视频帧数上限（同上，本地预算）：帧数越多每帧分辨率越低（总 token
+// 有上限），32 帧在 1024 token 下每帧仍有 ~200×320 的可读分辨率。
+constexpr int kVideoMaxFrames = 32;
+
+bool Qwen35VL::plan_video(const media::Video& video,
+                          VideoPlan& plan) const {
+    plan = VideoPlan{};
+    const int total = (int)video.frames.size();
+    if (total <= 0) return false;
+    int w = video.frames[0].w, h = video.frames[0].h;
+    if (w <= 0 || h <= 0) return false;
+    const int f = vcfg_.patch * vcfg_.merge;
+    // 1) 抽帧（对齐 HF Qwen3VLVideoProcessor.sample_frames）：
+    //    n = clamp(int(total / fps * target_fps), min_frames, max_frames)
+    //    n = min(n, total)；下标 = round(linspace(0, total-1, n))
+    const double src_fps = video.fps > 0 ? video.fps : 24.0;
+    int n = (int)((double)total / src_fps * (double)vcfg_.v_fps);
+    n = std::max(n, vcfg_.v_min_frames);
+    n = std::min(n, vcfg_.v_max_frames);
+    n = std::min(n, total);
+    n = std::min(n, kVideoMaxFrames);
+    if (n <= 0) return false;
+    plan.idx.resize((size_t)n);
+    for (int i = 0; i < n; ++i)
+        plan.idx[(size_t)i] =
+            (n == 1) ? 0
+                     : (int)std::lround((double)i * (double)(total - 1) /
+                                        (double)(n - 1));
+    // 2) 像素预算：官方总预算与本地 token 上限取小后做 smart_resize
+    const int     temporal = vcfg_.temporal > 0 ? vcfg_.temporal : 1;
+    const int64_t tok_cap_px =
+        (int64_t)kVideoMaxTokens * temporal * f * f;
+    int64_t max_px = vcfg_.v_max_pixels;
+    if (max_px <= 0 || max_px > tok_cap_px) max_px = tok_cap_px;
+    if (max_px > (1ll << 30)) max_px = 1ll << 30;
+    video_smart_resize(n, w, h, temporal, f, vcfg_.v_min_pixels,
+                       (int)max_px);
+    if (w <= 0 || h <= 0) return false;
+    const int t_pad = ((n + temporal - 1) / temporal) * temporal;
+    plan.W = w;
+    plan.H = h;
+    plan.nt = t_pad / temporal;
+    plan.tokens = plan.nt * (h / f) * (w / f);
+    return plan.tokens > 0;
+}
+
 int Qwen35VL::media_token_count(const media::ContentPart& part) const {
     using K = media::ContentPart::Kind;
     // 视觉塔未加载（-multimodal=false）：显式不支持，Engine 据此报错
@@ -296,18 +398,9 @@ int Qwen35VL::media_token_count(const media::ContentPart& part) const {
         return (h / f) * (w / f);
     }
     if (part.kind == K::Video) {
-        if (part.video.frames.empty()) return -1;
-        int w = part.video.frames[0].w, h = part.video.frames[0].h;
-        if (w <= 0 || h <= 0) return -1;
-        const int vmin = vcfg_.v_min_pixels > 0 ? vcfg_.v_min_pixels
-                                                : vcfg_.min_pixels;
-        const int vmax = vcfg_.v_max_pixels > 0 ? vcfg_.v_max_pixels
-                                                : vcfg_.max_pixels;
-        media::smart_resize(w, h, f, vmin, vmax);
-        const int n_slot =
-            ((int)part.video.frames.size() + vcfg_.temporal - 1) /
-            vcfg_.temporal;
-        return n_slot * (h / f) * (w / f);
+        VideoPlan plan;
+        if (!plan_video(part.video, plan)) return -1;
+        return plan.tokens;
     }
     return -1;   // audio：Qwen3.5-VL 盲写只覆盖视觉塔，显式不支持
 }
@@ -363,12 +456,20 @@ static void layer_norm(const float* x, const float* w, const float* b,
 
 bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
                              std::vector<float>& out,
-                             int min_px, int max_px) {
+                             int min_px, int max_px,
+                             int fixed_w, int fixed_h) {
     if (frames.empty()) return false;
+    const auto t0  = std::chrono::steady_clock::now();
     const int f    = vcfg_.patch * vcfg_.merge;
     int       W    = frames[0].w, H = frames[0].h;
     if (W <= 0 || H <= 0) return false;
-    media::smart_resize(W, H, f, min_px, max_px);
+    // 视频路径：尺寸由 plan_video 按「全部帧合计」预算算好，直接采用
+    if (fixed_w > 0 && fixed_h > 0) {
+        W = fixed_w;
+        H = fixed_h;
+    } else {
+        media::smart_resize(W, H, f, min_px, max_px);
+    }
 
     // ---- 帧预处理：resize + normalize + 补齐 temporal 倍数 --------------
     std::vector<std::vector<float>> chw;   // 每帧 (3*W*H)
@@ -670,6 +771,12 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
             }
         }
     }
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    LHM_INFO("qwen35_vl: vision encode {} frames {}x{} -> {} patches, "
+             "{} tokens, {:.0f} ms",
+             frames.size(), W, H, n_patch, n_tok, ms);
     return true;
 }
 
@@ -692,11 +799,24 @@ bool Qwen35VL::encode_media(const std::vector<media::ContentPart>& parts,
             continue;
         }
         if (p.kind == media::ContentPart::Kind::Video) {
-            const int vmin = vcfg_.v_min_pixels > 0 ? vcfg_.v_min_pixels
-                                                    : vcfg_.min_pixels;
-            const int vmax = vcfg_.v_max_pixels > 0 ? vcfg_.v_max_pixels
-                                                    : vcfg_.max_pixels;
-            if (!encode_frames(p.video.frames, out[i], vmin, vmax))
+            // 抽帧 + 全片总像素预算（与 media_token_count 同一份规划）
+            VideoPlan plan;
+            if (!plan_video(p.video, plan)) {
+                LHM_ERROR("qwen35_vl: encode_media: video plan failed "
+                          "({} frames, {}x{})",
+                          p.video.frames.size(), p.video.frames[0].w,
+                          p.video.frames[0].h);
+                return false;
+            }
+            std::vector<media::Image> sampled;
+            sampled.reserve(plan.idx.size());
+            for (int fi : plan.idx) sampled.push_back(p.video.frames[(size_t)fi]);
+            LHM_INFO("qwen35_vl: video {} frames (fps={:.2f}) -> sample {} "
+                     "-> resize {}x{} ({} tokens)",
+                     p.video.frames.size(), p.video.fps, plan.idx.size(),
+                     plan.W, plan.H, plan.tokens);
+            if (!encode_frames(sampled, out[i], vcfg_.v_min_pixels,
+                               vcfg_.v_max_pixels, plan.W, plan.H))
                 return false;
             continue;
         }

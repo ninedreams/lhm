@@ -114,12 +114,16 @@ L3 的只读观测口是 `Model::dump_compute_graph()`：它返回 decode 图的
   字节→结构，失败写 `*err`）；文件入口 `load_image_file / load_audio_file /
   load_video / load_text_file`；`base64_decode / base64_encode` 供 server 的
   data URL 使用。各格式实现分布在 `image_png.cpp / image_jpeg.cpp /
-  image_misc.cpp / audio.cpp / video.cpp / inflate.cpp`。
+  image_misc.cpp / audio.cpp / audio_mp3.cpp / video.cpp / video_mp4.cpp /
+  inflate.cpp`。
 - **格式矩阵与限制**：PNG（8-bit 灰度/RGB/调色板/alpha 丢弃，不支持
   16-bit/interlace）、JPEG（baseline SOF0 / progressive SOF2，灰度/RGB、
   4:2:0/4:4:4、restart marker）、BMP（24/32-bit 非压缩）、PPM（P5/P6）、WAV
-  （PCM 8/16/24/32-bit、float、任意声道→mono、重采样）、GIF（多帧按视频
-  处理、LZW、89a）、AVI/MJPEG（`00dc` 帧序列）、帧目录（按文件名排序）。
+  （PCM 8/16/24/32-bit、float、任意声道→mono、重采样）、MP3（MPEG-1/2/2.5
+  Layer III，自研）、GIF（多帧按视频处理、LZW、89a）、AVI/MJPEG（`00dc`
+  帧序列）、MP4/MOV（ISO BMFF 自研解复用 + H.264 解码走
+  `thirdparty/openh264`，仅 avc1/avc3 视频轨，不支持分片 MP4 / HEVC）、
+  帧目录（按文件名排序）。
 - **预处理**（同在 M1，`media/media.h`）：`smart_resize`（Qwen-VL 语义：
   factor 对齐 + 像素预算夹紧）、`resize_bilinear`（RGB）、`normalize_chw`
   （mean/std 归一化到 CHW 行主序 float）。

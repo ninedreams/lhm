@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -295,6 +296,61 @@ TEST(MediaVideo, GifThreeFrames) {
     EXPECT_LT(v.frames[0].rgb[(wy + 16) * 3], 150);   // (8,16) 底色
     EXPECT_EQ(v.frames[2].rgb[(wy + 15) * 3], 255);   // (8,15) 白（已移动）
     EXPECT_LT(v.frames[2].rgb[(wy + 7) * 3], 150);    // 原位置恢复底色
+}
+
+// ---- MP4 / H.264（ISO BMFF 解复用 + OpenH264 解码）---------------------------
+
+TEST(MediaVideo, Mp4H264ThreeFrames) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("tiny_avc.mp4", raw));
+    Video       v;
+    std::string err;
+    ASSERT_TRUE(decode_video(raw.data(), raw.size(), 16, v, &err)) << err;
+    ASSERT_EQ(v.frames.size(), 3u);
+    EXPECT_EQ(v.frames[0].w, 32);
+    EXPECT_EQ(v.frames[0].h, 32);
+    EXPECT_NEAR(v.fps, 10.0, 1e-6);   // mdhd timescale 10000 / stts delta 1000
+    // fixture 是三帧纯色画面（H.264 有损重建，容差 ±4）
+    const int expect[3][3] = {{199, 50, 59}, {40, 180, 90}, {30, 71, 200}};
+    for (int f = 0; f < 3; ++f) {
+        ASSERT_EQ(v.frames[f].rgb.size(), (size_t)32 * 32 * 3);
+        for (int c = 0; c < 3; ++c)
+            EXPECT_NEAR(v.frames[f].rgb[c], expect[f][c], 4)
+                << "frame " << f << " ch " << c;
+    }
+}
+
+TEST(MediaVideo, Mp4RespectsMaxFrames) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("tiny_avc.mp4", raw));
+    Video       v;
+    std::string err;
+    ASSERT_TRUE(decode_video(raw.data(), raw.size(), 1, v, &err)) << err;
+    EXPECT_EQ(v.frames.size(), 1u);
+}
+
+TEST(MediaVideo, Mp4UniformDecimationAcrossDuration) {
+    // 3 帧视频取 max_frames=2：应保留首尾两帧（均匀抽样覆盖全片），
+    // fps 折算为 10 * 2/3
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("tiny_avc.mp4", raw));
+    Video       v;
+    std::string err;
+    ASSERT_TRUE(decode_video(raw.data(), raw.size(), 2, v, &err)) << err;
+    ASSERT_EQ(v.frames.size(), 2u);
+    EXPECT_NEAR(v.fps, 10.0 * 2.0 / 3.0, 1e-3);
+    // 帧 0 ≈ (199,50,59)，原第 3 帧 ≈ (30,71,200)
+    EXPECT_NEAR(v.frames[0].rgb[0], 199, 4);
+    EXPECT_NEAR(v.frames[1].rgb[0], 30, 4);
+    EXPECT_NEAR(v.frames[1].rgb[2], 200, 4);
+}
+
+TEST(MediaVideo, Mp4LoadByPath) {
+    Video       v;
+    std::string err;
+    ASSERT_TRUE(load_video(std::string(LHM_TEST_FIXTURE_DIR) + "/tiny_avc.mp4",
+                           16, v, &err)) << err;
+    EXPECT_EQ(v.frames.size(), 3u);
 }
 
 // ---- base64 / 预处理 ----------------------------------------------------------
@@ -586,4 +642,110 @@ TEST(MediaRobust, JpegProgressiveTruncatedRejected) {
     std::string err;
     EXPECT_FALSE(decode_image(raw.data(), raw.size() - 20, img, &err));
     EXPECT_FALSE(err.empty());
+}
+
+// ---- MP4 畸形输入回归 --------------------------------------------------------
+
+namespace {
+
+// 在字节流中定位 fourcc 标记，返回其首字节偏移（找不到返回 npos）。
+size_t find_tag(const std::vector<uint8_t>& raw, const char* tag) {
+    if (raw.size() < 4) return std::string::npos;
+    for (size_t i = 0; i + 4 <= raw.size(); ++i)
+        if (std::memcmp(raw.data() + i, tag, 4) == 0) return i;
+    return std::string::npos;
+}
+
+void put_be32(std::vector<uint8_t>& raw, size_t at, uint32_t v) {
+    raw[at]     = (uint8_t)(v >> 24);
+    raw[at + 1] = (uint8_t)(v >> 16);
+    raw[at + 2] = (uint8_t)(v >> 8);
+    raw[at + 3] = (uint8_t)v;
+}
+
+} // namespace
+
+TEST(MediaRobust, Mp4MissingMoovRejected) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("tiny_avc.mp4", raw));
+    const size_t moov = find_tag(raw, "moov");
+    ASSERT_NE(moov, std::string::npos);
+    ASSERT_GT(moov, 4u);
+    raw.resize(moov - 4);   // 截掉 moov（fixture 的 moov 在 mdat 之后）
+    Video       v;
+    std::string err;
+    EXPECT_FALSE(decode_video(raw.data(), raw.size(), 16, v, &err));
+    EXPECT_NE(err.find("moov"), std::string::npos) << err;
+    EXPECT_TRUE(v.frames.empty());
+}
+
+TEST(MediaRobust, Mp4UnsupportedCodecRejected) {
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(load_fixture("tiny_avc.mp4", raw));
+    const size_t stsd = find_tag(raw, "stsd");
+    ASSERT_NE(stsd, std::string::npos);
+    size_t fmt = std::string::npos;
+    for (size_t i = stsd + 4; i + 4 <= raw.size(); ++i)
+        if (std::memcmp(raw.data() + i, "avc1", 4) == 0) {
+            fmt = i;
+            break;
+        }
+    ASSERT_NE(fmt, std::string::npos);
+    std::memcpy(raw.data() + fmt, "hvc1", 4);   // 改成 HEVC
+    Video       v;
+    std::string err;
+    EXPECT_FALSE(decode_video(raw.data(), raw.size(), 16, v, &err));
+    EXPECT_NE(err.find("avc1"), std::string::npos) << err;
+    EXPECT_TRUE(v.frames.empty());
+}
+
+TEST(MediaRobust, Mp4MalformedSampleTablesRejected) {
+    std::vector<uint8_t> base;
+    ASSERT_TRUE(load_fixture("tiny_avc.mp4", base));
+
+    auto expect_rejected =
+        [&](const char* what,
+            const std::function<void(std::vector<uint8_t>&)>& mutate,
+            const char* needle) {
+            std::vector<uint8_t> raw = base;
+            mutate(raw);
+            Video       v;
+            std::string err;
+            EXPECT_FALSE(decode_video(raw.data(), raw.size(), 16, v, &err))
+                << what;
+            EXPECT_NE(err.find(needle), std::string::npos)
+                << what << ": " << err;
+            EXPECT_TRUE(v.frames.empty()) << what;
+        };
+
+    // (a) stsz uniform 分支声明 4G 样本：必须在 assign 前拒绝
+    expect_rejected(
+        "stsz bomb",
+        [&](std::vector<uint8_t>& raw) {
+            const size_t stsz = find_tag(raw, "stsz");
+            ASSERT_NE(stsz, std::string::npos);
+            put_be32(raw, stsz + 8, 1552);            // sample_size（uniform）
+            put_be32(raw, stsz + 12, 0xFFFFFFFFu);    // sample_count
+        },
+        "sample count");
+
+    // (b) stco 样本偏移越出文件
+    expect_rejected(
+        "stco out of bounds",
+        [&](std::vector<uint8_t>& raw) {
+            const size_t stco = find_tag(raw, "stco");
+            ASSERT_NE(stco, std::string::npos);
+            put_be32(raw, stco + 12, 0x10000000u);    // entry[0]
+        },
+        "out of file bounds");
+
+    // (c) stsc first_chunk 超出 chunk 总数
+    expect_rejected(
+        "stsc first_chunk out of range",
+        [&](std::vector<uint8_t>& raw) {
+            const size_t stsc = find_tag(raw, "stsc");
+            ASSERT_NE(stsc, std::string::npos);
+            put_be32(raw, stsc + 12, 5);              // entry[0].first_chunk
+        },
+        "first_chunk out of range");
 }

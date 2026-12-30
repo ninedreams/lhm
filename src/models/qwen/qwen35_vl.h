@@ -74,13 +74,33 @@ private:
         int    max_pos     = 2304;   // vision.num_position_embeddings
         int    min_pixels  = 65536;  // preprocessor size.shortest_edge
         int    max_pixels  = 589824; // clamp: max_pos * patch^2
-        // 视频帧像素预算（video_preprocessor_config.json size.*）；
-        // 0 = 未配置，回退到图像 min/max_pixels
+        // 视频像素预算（video_preprocessor_config.json size.*）：
+        // 语义对齐 HF Qwen3VLVideoProcessor —— min/max 是「全部帧合计」
+        // 的像素预算（t_bar*h_bar*w_bar），不是单帧。0 = 未配置。
         int    v_min_pixels = 0;
         int    v_max_pixels = 0;
+        // 视频抽帧（video_preprocessor_config.json fps/min_frames/
+        // max_frames；Qwen3VLVideoProcessor 默认 fps=2 / 4 / 768）
+        float  v_fps        = 2.0f;
+        int    v_min_frames = 4;
+        int    v_max_frames = 768;
         float  mean[3]     = {0.5f, 0.5f, 0.5f};
         float  stdv[3]     = {0.5f, 0.5f, 0.5f};
     };
+
+    // 视频预处理规划（media_token_count 与 encode_media 共用，保证
+    // 占位符 token 数与编码输出严格一致）：
+    //   1) 按 fps 均匀抽帧（对齐 HF sample_frames：linspace 取整）
+    //   2) smart_resize 按「总像素预算」缩放每帧（对齐 HF
+    //      Qwen3VLVideoProcessor.smart_resize）
+    //   3) 本地 token 上限裁剪（见 qwen35_vl.cpp kVideoMaxTokens）
+    struct VideoPlan {
+        std::vector<int> idx;   // 采样帧在 part.video.frames 中的下标
+        int W = 0, H = 0;       // 每帧 resize 尺寸（factor 对齐）
+        int nt = 0;             // 时间槽数（补齐 temporal 后的 T/temporal）
+        int tokens = 0;         // nt*(H/f)*(W/f)
+    };
+    bool plan_video(const media::Video& video, VideoPlan& plan) const;
     struct VBlock {
         WMat               qkv;   // (3*hidden, hidden) + bias
         WMat               proj;  // (hidden, hidden) + bias
@@ -108,9 +128,12 @@ private:
     // 一致），输出 (tokens, out_hidden) 行主序。失败返回 false。
     // min_px/max_px：像素预算（图像用 min_pixels/max_pixels，视频用
     // v_min_pixels/v_max_pixels，0 时回退图像值）。
+    // fixed_w/fixed_h > 0 时直接使用给定尺寸（视频路径由 plan_video
+    // 算好，按总像素预算缩放），跳过单帧 smart_resize。
     bool encode_frames(const std::vector<media::Image>& frames,
                        std::vector<float>& out,
-                       int min_px, int max_px);
+                       int min_px, int max_px,
+                       int fixed_w = 0, int fixed_h = 0);
 };
 
 } // namespace lhm

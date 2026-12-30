@@ -13,3 +13,6 @@
 [submodule "thirdparty/gflags"]
 	path = thirdparty/gflags
 	url = https://github.com/gflags/gflags.git
+[submodule "thirdparty/openh264"]
+	path = thirdparty/openh264
+	url = https://github.com/cisco/openh264.git

@@ -58,6 +58,7 @@ lhm_require_thirdparty(json       NJSON)
 lhm_require_thirdparty(spdlog     SPDLOG)
 lhm_require_thirdparty(fmt        FMT)
 lhm_require_thirdparty(gflags     GFLAGS)
+lhm_require_thirdparty(openh264  OPENH264)
 
 if(LHM_BUILD_TESTS AND LHM_HAS_GTEST)
     enable_testing()
@@ -73,6 +74,70 @@ if(LHM_HAS_GFLAGS)
     set(BUILD_SHARED_LIBS OFF CACHE INTERNAL "")
     set(GFLAGS_BUILD_TESTING OFF CACHE INTERNAL "")
     add_subdirectory(${LHM_THIRDPARTY_DIR}/gflags thirdparty_build/gflags EXCLUDE_FROM_ALL)
+endif()
+
+if(LHM_HAS_OPENH264)
+    find_package(Threads REQUIRED)
+    set(OH264_ROOT ${LHM_THIRDPARTY_DIR}/openh264)
+    # 版本头由上游构建脚本生成（子模块 .gitignore 已忽略），配置期补齐
+    set(OH264_VERSION_GEN ${OH264_ROOT}/codec/common/inc/version_gen.h)
+    if(NOT EXISTS ${OH264_VERSION_GEN})
+        file(WRITE ${OH264_VERSION_GEN}
+"#ifndef VERSION_GEN_H\n#define VERSION_GEN_H\n\n#define VERSION_NUMBER \"2.7.0\"\n\n#endif // VERSION_GEN_H\n")
+    endif()
+    # 只构建解码器（common + decoder），不启用汇编（纯 C++ 回退路径），
+    # 保证各平台同一份源码即可编译（mp4/h264 视频输入用）。
+    add_library(lhm_openh264 STATIC
+        ${OH264_ROOT}/codec/common/src/common_tables.cpp
+        ${OH264_ROOT}/codec/common/src/copy_mb.cpp
+        ${OH264_ROOT}/codec/common/src/cpu.cpp
+        ${OH264_ROOT}/codec/common/src/crt_util_safe_x.cpp
+        ${OH264_ROOT}/codec/common/src/deblocking_common.cpp
+        ${OH264_ROOT}/codec/common/src/expand_pic.cpp
+        ${OH264_ROOT}/codec/common/src/intra_pred_common.cpp
+        ${OH264_ROOT}/codec/common/src/mc.cpp
+        ${OH264_ROOT}/codec/common/src/memory_align.cpp
+        ${OH264_ROOT}/codec/common/src/sad_common.cpp
+        ${OH264_ROOT}/codec/common/src/utils.cpp
+        ${OH264_ROOT}/codec/common/src/welsCodecTrace.cpp
+        ${OH264_ROOT}/codec/common/src/WelsTaskThread.cpp
+        ${OH264_ROOT}/codec/common/src/WelsThread.cpp
+        ${OH264_ROOT}/codec/common/src/WelsThreadLib.cpp
+        ${OH264_ROOT}/codec/common/src/WelsThreadPool.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/au_parser.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/bit_stream.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/cabac_decoder.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/deblocking.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/decode_mb_aux.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/decode_slice.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/decoder.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/decoder_core.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/decoder_data_tables.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/error_concealment.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/fmo.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/get_intra_predictor.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/manage_dec_ref.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/memmgr_nal_unit.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/mv_pred.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/parse_mb_syn_cabac.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/parse_mb_syn_cavlc.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/pic_queue.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/rec_mb.cpp
+        ${OH264_ROOT}/codec/decoder/core/src/wels_decoder_thread.cpp
+        ${OH264_ROOT}/codec/decoder/plus/src/welsDecoderExt.cpp)
+    target_include_directories(lhm_openh264 PUBLIC
+        ${OH264_ROOT}/codec/api/wels
+        ${OH264_ROOT}/codec/common/inc)
+    target_include_directories(lhm_openh264 PRIVATE
+        ${OH264_ROOT}/codec/decoder/core/inc
+        ${OH264_ROOT}/codec/decoder/plus/inc)
+    target_link_libraries(lhm_openh264 PUBLIC Threads::Threads)
+    if(MSVC)
+        target_compile_options(lhm_openh264 PRIVATE /w)
+    else()
+        target_compile_options(lhm_openh264 PRIVATE -w)
+    endif()
+    message(STATUS "lhm: OpenH264 decoder enabled (thirdparty/openh264)")
 endif()
 # duma ---------------------------------------------------------------------
 add_subdirectory(duma)
@@ -97,6 +162,10 @@ target_include_directories(lhm_common INTERFACE ${PROJECT_SOURCE_DIR})
 if(LHM_HAS_SPDLOG)
     target_link_libraries(lhm_common INTERFACE spdlog::spdlog)
 endif()
+if(LHM_HAS_OPENH264)
+    # mp4/h264 视频解码（media/video_mp4.cpp 引用其 API）
+    target_link_libraries(lhm_common INTERFACE lhm_openh264)
+endif()
 
 # tokenizer ----------------------------------------------------------------
 add_library(lhm_tokenizer OBJECT src/tokenizer/tokenizer.cpp)
@@ -117,10 +186,16 @@ add_library(lhm_media OBJECT
     media/image_misc.cpp
     media/audio.cpp
     media/audio_mp3.cpp
-    media/video.cpp)
+    media/video.cpp
+    media/video_mp4.cpp)
 target_include_directories(lhm_media PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(lhm_media PUBLIC lhm_common)
 target_compile_options(lhm_media PRIVATE -Wall -Wextra)
+if(LHM_HAS_OPENH264)
+    target_include_directories(lhm_media PRIVATE
+        ${LHM_THIRDPARTY_DIR}/openh264/codec/api/wels)
+    target_compile_definitions(lhm_media PRIVATE LHM_HAVE_OPENH264=1)
+endif()
 
 # sampler ------------------------------------------------------------------
 add_library(lhm_sampler OBJECT src/sampling/sampler.cpp)
