@@ -13,9 +13,12 @@
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│ M1 媒体解码（media/，全自研，零外部依赖）                │
+│ M1 媒体解码（media/；除 MP4 视频的 H.264 解码外全自研）  │
 │   PNG(inflate) JPEG(baseline) BMP PPM GIF(LZW)          │
-│   WAV(重采样) AVI/MJPEG 帧目录  base64  文本文件         │
+│   WAV(重采样) MP3 AVI/MJPEG                            │
+│   MP4/MOV(自研 ISO BMFF 解复用 + H.264 解码走            │
+│     thirdparty/openh264，仅 avc1/avc3 视频轨)           │
+│   帧目录  base64  文本文件                               │
 ├─────────────────────────────────────────────────────────┤
 │ M2 通用多模态管线（与模型无关）                          │
 │   media::ContentPart ──► Engine::chat(parts)            │
@@ -45,7 +48,7 @@
 ```
 > /image photo.png        # 图片入队（下次提问一并发送）
 > /audio voice.wav        # 音频入队（wav / mp3）
-> /video clip.gif         # 视频（GIF / AVI-MJPEG / 帧目录）
+> /video clip.mp4         # 视频（GIF / AVI-MJPEG / MP4-MOV(H.264) / 帧目录）
 > /file note.md           # 文本文件入队
 > 这张图里有什么？        # 队列 + 文本一起发
 > /reset                  # 清空对话与队列
@@ -115,15 +118,27 @@ video/*，≤4），预览条显示缩略图/大小/移除，发送时组装 con
 | WAV | PCM 8/16/24/32-bit、float、任意声道→mono、重采样 | |
 | GIF | 单帧/多帧（多帧按视频处理）、LZW、89a | 透明/优化 disposal 不处理 |
 | AVI/MJPEG | `00dc` 帧序列（每帧完整 JPEG） | 仅 MJPEG |
+| MP4/MOV | ISO BMFF（moov 内完整 stbl）+ avc1/avc3 视频轨，H.264 解码走 `thirdparty/openh264` | 不支持分片 MP4（moof）、HEVC 等非 H.264 编码；无音轨 |
 | 帧目录 | 目录内 PPM/PNG/JPEG/BMP 按文件名排序 | |
 
 预处理器：`smart_resize`（Qwen-VL 语义：factor 对齐 + 像素预算
 夹紧）、`resize_bilinear`（RGB）、`normalize_chw`（mean/std 归一化
 到 CHW 行主序 float）。
 
+视频预处理（`qwen35_vl` 的 `plan_video`，对齐 HF `Qwen3VLVideoProcessor`）：
+- **抽帧**：按视频 fps 以 `fps=2` 均匀抽帧，夹在
+  `[min_frames=4, max_frames=768]`（`video_preprocessor_config.json`
+  可覆盖），本地再夹到 32 帧；
+- **缩放**：像素预算按「全部帧合计」（`t_bar*h_bar*w_bar`）计算；
+  本地总 token 上限 1024（视觉塔为 f32 CPU 批量计算，保护耗时：
+  1080p/10 帧片段 → 608×320×10 帧 ≈ 950 token，约 2 分钟）；
+- **解码**：MP4 帧数超过 `max_frames`（CLI/server 默认 128）时按全片
+  均匀抽帧并把 fps 折算为有效显示帧率，长视频同样覆盖整段时长。
+
 ## 7. 测试
 
-- `ctest`：`media`（14 用例：各格式解码 vs Python 生成 fixture、
-  inflate、base64、预处理）、`qwen35_vl`（4 用例：能力接口、
-  token 数、encode_media + 注入 prefill、缺权重显式失败）。
+- `ctest`：`media`（35 用例：各格式解码 vs Python 生成 fixture
+  （含 MP4/H.264）、畸形输入回归、inflate、base64、预处理）、
+  `qwen35_vl`（4 用例：能力接口、token 数、encode_media + 注入
+  prefill、缺权重显式失败）。
 - 端到端（真实权重）：见 `docs/walkthrough/qwen35_vl_walkthrough.md`。

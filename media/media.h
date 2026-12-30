@@ -14,9 +14,10 @@
 //             线性插值重采样
 //       视频：GIF（87a/89a，自研 LZW，含 interlace 行重排）、
 //             AVI/MJPEG（RIFF movi 最小解析 + JPEG 帧）、
+//             MP4/MOV（自研 ISO BMFF 解复用 + H.264 解码走
+//             thirdparty/openh264，仅 avc1/avc3 视频轨）、
 //             帧图片目录（按文件名序逐帧解码）
-//     MP4/H.264/HEVC 明确不支持（自研熵解码+帧间预测不现实），
-//     显式报错并指引转 GIF / MJPEG / 帧目录。
+//     HEVC / 分片 MP4 等明确不支持，显式报错并指引转封装。
 //   - 所有解码失败显式返回 false + 错误串，绝不静默产出坏数据。
 #pragma once
 
@@ -73,7 +74,7 @@ bool load_image_file(const std::string& path, Image& out,
                      std::string* err = nullptr);
 bool load_audio_file(const std::string& path, int target_rate, Audio& out,
                      std::string* err = nullptr);
-// path：.gif / .avi(.mjpeg) 文件，或「帧图片目录」。
+// path：.gif / .avi(.mjpeg) / .mp4(.mov, avc1/avc3) 文件，或「帧图片目录」。
 bool load_video(const std::string& path, int max_frames, Video& out,
                 std::string* err = nullptr);
 // 文本文件整读（CLI /file、server 便捷用）。
@@ -100,6 +101,9 @@ bool decode_gif(const uint8_t* data, size_t n, int max_frames, Video& out,
                 std::string* err);
 bool decode_avi_mjpeg(const uint8_t* data, size_t n, int max_frames,
                       Video& out, std::string* err);
+// MP4/MOV（ISO BMFF）解复用 + H.264 解码（thirdparty/openh264）。
+bool decode_mp4_h264(const uint8_t* data, size_t n, int max_frames, Video& out,
+                     std::string* err);
 
 // ---- 图像预处理（Qwen-VL 系语义）-----------------------------------------
 

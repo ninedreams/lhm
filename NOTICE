@@ -10,6 +10,8 @@ Third-party components and references
 - thirdparty/spdlog: MIT License
 - thirdparty/gflags: BSD 3-Clause License
 - thirdparty/googletest: BSD 3-Clause License
+- thirdparty/openh264: BSD 2-Clause License (decoder only, used for
+  H.264 decoding of MP4/MOV video input)
 
 Model implementation notes in src/models/ (e.g. Qwen, Gemma4) were written
 with reference to the llama.cpp project (MIT License, Copyright (c) 2023-2024

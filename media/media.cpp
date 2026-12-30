@@ -115,13 +115,12 @@ bool decode_video(const uint8_t* data, size_t n, int max_frames, Video& out,
         if (n >= 12 && std::memcmp(data, "RIFF", 4) == 0 &&
             std::memcmp(data + 8, "AVI ", 4) == 0)
             return decode_avi_mjpeg(data, n, max_frames, out, err);
+        // MP4/MOV（ISO BMFF，avc1/avc3 视频轨）
+        if ((n >= 8 && std::memcmp(data + 4, "ftyp", 4) == 0) ||
+            (n >= 8 && (std::memcmp(data + 4, "moov", 4) == 0 ||
+                        std::memcmp(data + 4, "wide", 4) == 0)))
+            return decode_mp4_h264(data, n, max_frames, out, err);
         // 常见但不支持的封装：显式报错 + 指引
-        if (n >= 8 && std::memcmp(data + 4, "ftyp", 4) == 0) {
-            if (err)
-                *err = "mp4/mov container not supported "
-                       "(convert to GIF / MJPEG-AVI or a frame directory)";
-            return false;
-        }
         if (n >= 4 && std::memcmp(data, "\x1A\x45\xDF\xA3", 4) == 0) {
             if (err)
                 *err = "mkv/webm container not supported "
@@ -130,7 +129,7 @@ bool decode_video(const uint8_t* data, size_t n, int max_frames, Video& out,
         }
         if (err)
             *err = "unknown video format "
-                   "(supported: gif / avi-mjpeg / frame directory)";
+                   "(supported: gif / avi-mjpeg / mp4-h264 / frame directory)";
         return false;
     });
 }
