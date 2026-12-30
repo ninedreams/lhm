@@ -152,6 +152,11 @@ bool deltanet_step(const DeltaNetArgs& args);
 // q_norm_w/k_norm_w 为常量权重（可未注册，内部暂存）；rope_cos/sin 每步刷新，
 // 内部每次调用重新拷贝到镜像缓冲。返回 false 表示不可用（指针未注册、
 // 维度超限等），调用方回退 CPU 路径。
+//
+// KV cache 精度：设备端以 fp16 读写，`k_cache`/`v_cache` 仍为 float* 指针但
+// 底层缓冲按 (max_ctx, NK*HD) 个 half 布局解释（f32 缓冲容量为其 2 倍，
+// 仅用前一半），读写两侧一致，降低长上下文 KV 读带宽约一半。宿主 CPU 回退
+// 路径仍按 float 解释同一缓冲，故不支持设备回退与 fp16 混用。
 struct AttnArgs {
     const float* qbuf;      // (NH, HD*(q_gate?2:1))，q_gate 时每头 [q|gate]
     const float* out_gate = nullptr;  // 非空：独立输出门 (NH, HD)（Muse Glimmer）

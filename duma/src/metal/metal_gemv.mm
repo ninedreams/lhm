@@ -991,11 +991,13 @@ kernel void gpu_attn_qprep(const device float* qbuf [[buffer(0)]],
 }
 
 // K1k：K 的 RMSNorm + RoPE，写入 k_cache 当前行第 j 个 kv 头。
+// KV cache 以 fp16 存于原 f32 缓冲（4B/元素容量足够，仅用前一半），
+// 读写两侧都按 half 解释，字节布局自洽；降低长上下文 KV 读带宽约一半。
 kernel void gpu_attn_kwrite(const device float* kbuf [[buffer(0)]],
                             const device float* k_norm_w [[buffer(1)]],
                             const device float* rope_cos [[buffer(2)]],
                             const device float* rope_sin [[buffer(3)]],
-                            device float* k_cache [[buffer(4)]],
+                            device half* k_cache [[buffer(4)]],
                             constant AttnConst& p [[buffer(5)]],
                             uint j [[threadgroup_position_in_grid]],
                             uint tid [[thread_position_in_threadgroup]],
@@ -1003,8 +1005,8 @@ kernel void gpu_attn_kwrite(const device float* kbuf [[buffer(0)]],
     if (j >= p.NK) return;
     const uint HD = p.HD;
     const device float* kin = kbuf + (size_t)j * HD;
-    device float* krow = k_cache + (size_t)p.ctx_pos * p.kvstride
-                         + (size_t)j * HD;
+    device half* krow = k_cache + (size_t)p.ctx_pos * p.kvstride
+                        + (size_t)j * HD;
     threadgroup float sh[512];
     threadgroup float red[4];
     float ss = 0.0f;
@@ -1027,15 +1029,16 @@ kernel void gpu_attn_kwrite(const device float* kbuf [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint d = tid; d < p.rot_half; d += tgs) {
         const float x1 = sh[d], x2 = sh[d + p.rot_half];
-        krow[d]          = x1 * rope_cos[d] - x2 * rope_sin[d];
-        krow[d + p.rot_half] = x2 * rope_cos[d] + x1 * rope_sin[d];
+        krow[d]          = (half)(x1 * rope_cos[d] - x2 * rope_sin[d]);
+        krow[d + p.rot_half] = (half)(x2 * rope_cos[d] + x1 * rope_sin[d]);
     }
-    for (uint d = 2 * p.rot_half + tid; d < HD; d += tgs) krow[d] = sh[d];
+    for (uint d = 2 * p.rot_half + tid; d < HD; d += tgs)
+        krow[d] = (half)sh[d];
 }
 
 // K1v：V 写入 v_cache 当前行第 j 个 kv 头（v_norm 时过无权 RMSNorm）。
 kernel void gpu_attn_vwrite(const device float* vbuf [[buffer(0)]],
-                            device float* v_cache [[buffer(1)]],
+                            device half* v_cache [[buffer(1)]],
                             constant AttnConst& p [[buffer(2)]],
                             uint j [[threadgroup_position_in_grid]],
                             uint tid [[thread_position_in_threadgroup]],
@@ -1043,10 +1046,10 @@ kernel void gpu_attn_vwrite(const device float* vbuf [[buffer(0)]],
     if (j >= p.NK) return;
     const uint HD = p.HD;
     const device float* vin = vbuf + (size_t)j * HD;
-    device float* vrow = v_cache + (size_t)p.ctx_pos * p.kvstride
-                         + (size_t)j * HD;
+    device half* vrow = v_cache + (size_t)p.ctx_pos * p.kvstride
+                        + (size_t)j * HD;
     if (!p.v_norm) {
-        for (uint d = tid; d < HD; d += tgs) vrow[d] = vin[d];
+        for (uint d = tid; d < HD; d += tgs) vrow[d] = (half)vin[d];
         return;
     }
     threadgroup float shv[512];
@@ -1064,14 +1067,14 @@ kernel void gpu_attn_vwrite(const device float* vbuf [[buffer(0)]],
     float tot = 0.0f;
     for (uint g = 0; g < ng; ++g) tot += red[g];
     const float inv = 1.0f / sqrt(tot / (float)HD + p.eps);
-    for (uint d = tid; d < HD; d += tgs) vrow[d] = shv[d] * inv;
+    for (uint d = tid; d < HD; d += tgs) vrow[d] = (half)(shv[d] * inv);
 }
 
 // K2：打分 + 在线 softmax（每线程组一个 simdgroup，处理一个 (head, split)）。
 // 线程组内 32 线程各持有 HD/32 个分量；dot 用 simd_sum 归约。
 kernel void gpu_attn_score(const device float* qh [[buffer(0)]],
-                           const device float* k_cache [[buffer(1)]],
-                           const device float* v_cache [[buffer(2)]],
+                           const device half* k_cache [[buffer(1)]],
+                           const device half* v_cache [[buffer(2)]],
                            device float* pm [[buffer(3)]],
                            device float* pl [[buffer(4)]],
                            device float* po [[buffer(5)]],
@@ -1103,11 +1106,11 @@ kernel void gpu_attn_score(const device float* qh [[buffer(0)]],
     float o[16];
     for (uint u = 0; u < nd; ++u) o[u] = 0.0f;
     for (uint t = t0; t < t1; ++t) {
-        const device float* krow = k_cache + (size_t)t * p.kvstride + base_k;
+        const device half* krow = k_cache + (size_t)t * p.kvstride + base_k;
         float dotp = 0.0f;
         for (uint u = 0; u < nd; ++u) {
             const uint d = tid + u * 32;
-            dotp += qrow[d] * krow[d];
+            dotp += qrow[d] * (float)krow[d];
         }
         dotp = simd_sum(dotp);
         float sc = dotp * p.scale;
@@ -1120,10 +1123,10 @@ kernel void gpu_attn_score(const device float* qh [[buffer(0)]],
         const float w = exp(sc - new_m);
         l = l * alpha + w;
         m = new_m;
-        const device float* vrow = v_cache + (size_t)t * p.kvstride + base_k;
+        const device half* vrow = v_cache + (size_t)t * p.kvstride + base_k;
         for (uint u = 0; u < nd; ++u) {
             const uint d = tid + u * 32;
-            o[u] = o[u] * alpha + w * vrow[d];
+            o[u] = o[u] * alpha + w * (float)vrow[d];
         }
     }
     if (tid == 0) {
@@ -2077,9 +2080,20 @@ bool attention_decode(const AttnArgs& a) {
     uint32_t lo = 0u;
     if (a.window > 0 && (int)T > a.window) lo = (uint32_t)((int)T - a.window);
     const uint32_t len = T - lo;
+    // 沿 T 切分的 split 数 S：目标每个 split ~64 个 token，使长上下文并行度
+    // 随长度增长（旧实现硬上限 64，len >4096 后单 split 串行 token 数增长、
+    // 并行度不再提升）。上限由 po scratch 字节预算（32 MiB）约束，避免长
+    // ctx 下 po（NH*S*HD*f32）无界膨胀；再叠一个硬上限约束 combine 的
+    // O(S) 循环长度。
+    const uint64_t po_per_split =
+        (uint64_t)a.NH * (uint64_t)a.HD * sizeof(float);
+    const uint64_t po_budget = 32ull * 1024ull * 1024ull;
+    uint32_t maxS = (uint32_t)std::max<uint64_t>(
+        1ull, po_budget / std::max<uint64_t>(1ull, po_per_split));
+    if (maxS > 4096u) maxS = 4096u;
     uint32_t S = (len + 63u) / 64u;
     if (S < 1u) S = 1u;
-    if (S > 64u) S = 64u;
+    if (S > maxS) S = maxS;
     const uint32_t chunk = (len + S - 1u) / S;
 
     id<MTLComputePipelineState> p_q = pipe("gpu_attn_qprep");
@@ -2202,8 +2216,7 @@ bool attention_decode(const AttnArgs& a) {
     {
         BoundBuf bb[6] = {{qh_b, 0}, {kcb, kco}, {vcb, vco},
                           {pm_b, 0}, {pl_b, 0}, {po_b, 0}};
-        encode_locked(c, p_s, bb, 6, &ac, sizeof(ac),
-                      (uint32_t)a.NH * S, 32);
+        encode_locked(c, p_s, bb, 6, &ac, sizeof(ac), (uint32_t)a.NH * S, 32);
     }
     // K3：合并 + gate（buffer(5) 为独立输出门；无门时绑定占位缓冲）
     {
