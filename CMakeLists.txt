@@ -250,7 +250,8 @@ add_library(lhm_models OBJECT
 target_include_directories(lhm_models PUBLIC
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}
-    ${PROJECT_SOURCE_DIR}/duma/include)
+    ${PROJECT_SOURCE_DIR}/duma/include
+    ${LHM_THIRDPARTY_DIR}/json/include)
 target_link_libraries(lhm_models PUBLIC lhm_common lhm_media)
 target_compile_options(lhm_models PRIVATE -Wall -Wextra)
 

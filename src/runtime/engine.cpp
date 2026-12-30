@@ -360,6 +360,15 @@ std::vector<int> Engine::generate(
     LHM_DEBUG("generate: prompt={} tokens max_new={} pos={}",
               prompt.size(), max_new, pos_);
     const bool has_media = !media_emb.empty();
+    // 注入自检：模型必须有 input embedding 注入实现，否则编码结果会被
+    // 静默丢弃（生成出与媒体无关的回答）。宁可显式失败。
+    if (has_media && !model_->supports_embedding_injection()) {
+        last_error_ = "arch '" + cfg_.arch +
+                      "' has no input embedding injection (media cannot "
+                      "be injected into prefill)";
+        LHM_ERROR("generate: {}", last_error_);
+        return out;
+    }
     if (has_media) model_->set_input_embeddings(std::move(media_emb));
     const auto prompt_t0 = std::chrono::steady_clock::now();
     std::vector<float> logits = model_->forward(prompt, pos_);
@@ -601,7 +610,7 @@ bool Engine::build_parts_prompt(const std::vector<media::ContentPart>& parts,
     for (size_t i = 0; i < parts.size(); ++i) {
         const auto& p = parts[i];
         if (p.kind == media::ContentPart::Kind::Text) {
-            user_text += p.text;
+            user_text += p.text();
             continue;
         }
         const int n = model_->media_token_count(p);
@@ -646,6 +655,16 @@ bool Engine::precheck(const std::string& user_text, std::string& err) {
                         err);
 }
 
+int Engine::placeholder_token_id(const std::string& ph) const {
+    if (ph.empty()) return -1;
+    const auto it = ph_token_cache_.find(ph);
+    if (it != ph_token_cache_.end()) return it->second;
+    const auto one = tok_.encode(ph);
+    const int  id  = one.size() == 1 ? one[0] : -1;
+    ph_token_cache_.emplace(ph, id);
+    return id;
+}
+
 bool Engine::precheck(const std::vector<media::ContentPart>& parts,
                       std::string& err) {
     if (!model_) {
@@ -660,7 +679,7 @@ bool Engine::precheck(const std::vector<media::ContentPart>& parts,
     }
     if (spans.empty()) {   // 纯文本：与 chat(string) 路径一致
         std::string joined;
-        for (const auto& p : parts) joined += p.text;
+        for (const auto& p : parts) joined += p.text();
         return precheck(joined, err);
     }
     return fits_context(tok_.encode(model_->build_chat_prompt(user_text)).size(),
@@ -685,8 +704,18 @@ std::string Engine::chat(const std::vector<media::ContentPart>& parts,
     // 纯文本：与 chat(string) 路径一致
     if (media_spans.empty()) {
         std::string joined;
-        for (const auto& p : parts) joined += p.text;
+        for (const auto& p : parts) joined += p.text();
         return chat(joined, max_new, on_text);
+    }
+
+    // 注入能力自检：模型实现了 encode_media 但未实现 embedding 注入时
+    // 显式失败，避免编码结果被静默丢弃（回答与媒体无关）。
+    if (!model_->supports_embedding_injection()) {
+        last_error_ = "arch '" + cfg_.arch +
+                      "' has no input embedding injection (media cannot "
+                      "be injected into prefill)";
+        LHM_ERROR("chat: {}", last_error_);
+        return text;
     }
 
     // ---- 2) encode 整个 prompt（模板 + 占位展开后的 user 文本）------
@@ -698,14 +727,14 @@ std::string Engine::chat(const std::vector<media::ContentPart>& parts,
     std::vector<PrecomputedEmb> spans;
     size_t                   cursor = 0;
     for (size_t m = 0; m < media_spans.size(); ++m) {
-        const auto one = tok_.encode(media_spans[m].placeholder);
-        if (one.size() != 1) {
+        const int one = placeholder_token_id(media_spans[m].placeholder);
+        if (one < 0) {
             last_error_ = "placeholder '" + media_spans[m].placeholder +
                           "' is not a single token";
             LHM_ERROR("chat: {}", last_error_);
             return text;
         }
-        ph_id[m] = one[0];
+        ph_id[m] = one;
         const int n = media_spans[m].n_tok;
         int start = -1;
         for (size_t i = cursor; i + (size_t)n <= ids.size(); ++i) {

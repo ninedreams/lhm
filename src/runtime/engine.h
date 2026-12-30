@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "duma/duma.h"
@@ -214,6 +215,12 @@ private:
                             std::vector<MediaSpan>& spans);
     // token 数是否放得下（留 1 个槽给首步解码）；放不下时写 err。
     bool fits_context(size_t n_tok, std::string& err) const;
+
+    // 占位符 -> 单 token id（非单 token 记 -1）。结果缓存，避免每个
+    // 请求重复 tokenize 同一占位符（缓存仅在 Engine 单线程调用约定下
+    // 使用）。
+    int placeholder_token_id(const std::string& ph) const;
+    mutable std::unordered_map<std::string, int> ph_token_cache_;
 
     // think 开关下发到模型（load 后 / set_think_enabled 时调用）：
     // 不支持的模型忽略并告警

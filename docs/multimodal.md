@@ -137,10 +137,12 @@ HF `transformers` 端跑同图同 prompt 对拍视觉塔输出 embedding（1e-3 
 视频预处理（`qwen35_vl` 的 `plan_video`，对齐 HF `Qwen3VLVideoProcessor`）：
 - **抽帧**：按视频 fps 以 `fps=2` 均匀抽帧，夹在
   `[min_frames=4, max_frames=768]`（`video_preprocessor_config.json`
-  可覆盖），本地再夹到 32 帧；
+  可覆盖），本地再夹到 32 帧（默认，lmf KV `vision.video_max_frames`
+  可覆盖）；
 - **缩放**：像素预算按「全部帧合计」（`t_bar*h_bar*w_bar`）计算；
-  本地总 token 上限 1024（视觉塔为 f32 CPU 批量计算，保护耗时：
-  1080p/10 帧片段 → 608×320×10 帧 ≈ 950 token，约 2 分钟）；
+  本地总 token 上限 1024（默认，lmf KV `vision.video_max_tokens` 可覆盖；
+  视觉塔为 f32 CPU 批量计算，保护耗时：1080p/10 帧片段 →
+  608×320×10 帧 ≈ 950 token，约 2 分钟）；
 - **解码**：MP4 帧数超过 `max_frames`（CLI/server 默认 128）时按全片
   均匀抽帧并把 fps 折算为有效显示帧率，长视频同样覆盖整段时长。
 
