@@ -253,7 +253,7 @@ python3 ci/ci.py full --dry-run                    # 先看矩阵与题数，不
 [ok  ] ops        cpu/gemv_4096x2560_mflops     2419.110 >= 1690.000 (best/3)
 [ok  ] ops        cpu/transpose_2d_1024_mb_s   20498.400 >= 13910.000 (best/3)
 [ok  ] ops        metal/matmul_512_gflops        315.260 >= 153.800 (best/3)
-汇总: PASS=12 FAIL=0 SKIP=0 WARN=0  报告 .../ci/out/report.md
+汇总: PASS=12 FAIL=0 SKIP=0 WARN=0 INFO=0  报告 .../ci/out/report.md
 ```
 
 两类情况记 **WARN** 不算通过：采到数值但基线未定义；基线已定义却本次没采到（后端不可用或 benchmark 跳过）。原始输出在 `ci/out/logs/bench_*.txt`，逐项结果与 metrics 在 `ci/out/report.json`。

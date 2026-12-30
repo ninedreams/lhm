@@ -10,7 +10,7 @@
     python3 ci/ci.py full           # + 九种量化 × 设备 cuda,metal,cpu × 题集全量(30 题) + 完整参数组合
 
 每档 profile 的 devices 是设备类型列表（cuda / metal / cpu），运行时按
-lhm-duma-smoke 探测到的可用后端过滤，未探测到的类型跳过并告警；
+lhm-duma-smoke 探测到的可用后端过滤，未探测到的类型跳过并记 INFO；
 auto / all 仍可用，--devices 可覆盖 profile 设置。
 
     python3 ci/ci.py model --tier mid --quant q4_k_m --clients server
@@ -47,7 +47,7 @@ OUT = CI / "out"
 CONFIG = CI / "config.json"
 BASELINES = CI / "baselines.json"
 
-PASS, FAIL, SKIP, WARN = "PASS", "FAIL", "SKIP", "WARN"
+PASS, FAIL, SKIP, WARN, INFO = "PASS", "FAIL", "SKIP", "WARN", "INFO"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 STAT_RE = re.compile(
     r"\[prompt (\d+) tok, ([\d.]+) token/s \| decode (\d+) tok, ([\d.]+) token/s\]")
@@ -67,13 +67,14 @@ class Report:
         item = {"group": group, "name": name, "status": status,
                 "detail": detail, "metrics": metrics or {}}
         self.items.append(item)
-        mark = {PASS: "ok  ", FAIL: "FAIL", SKIP: "skip", WARN: "warn"}[status]
+        mark = {PASS: "ok  ", FAIL: "FAIL", SKIP: "skip", WARN: "warn",
+                INFO: "info"}[status]
         print("[%s] %-10s %-46s %s" % (mark, group, name, detail), flush=True)
         return item
 
     def save(self, backends):
         counts = {s: sum(1 for i in self.items if i["status"] == s)
-                  for s in (PASS, FAIL, SKIP, WARN)}
+                  for s in (PASS, FAIL, SKIP, WARN, INFO)}
         payload = {"generated_at": datetime.now(timezone.utc).isoformat(),
                    "profile": self.profile, "arch": self.arch,
                    "platform": platform.platform(), "backends": backends,
@@ -84,8 +85,9 @@ class Report:
         lines = ["# lhm CI 报告", "",
                  "profile=%s  arch=%s  backends=%s  " %
                  (self.profile, self.arch, ",".join(backends)) +
-                 "PASS=%d FAIL=%d SKIP=%d WARN=%d" %
-                 (counts[PASS], counts[FAIL], counts[SKIP], counts[WARN]), "",
+                 "PASS=%d FAIL=%d SKIP=%d WARN=%d INFO=%d" %
+                 (counts[PASS], counts[FAIL], counts[SKIP], counts[WARN],
+                  counts[INFO]), "",
                  "| 阶段 | 项目 | 结果 | 说明 |", "|---|---|---|---|"]
         for i in self.items:
             lines.append("| %s | %s | %s | %s |" %
@@ -270,7 +272,7 @@ STAGES = ["build", "ops", "model", "params"]
 # 复合入口：按顺序展开为多个阶段，配置取 config.json:profiles 中的同名 profile
 COMPOSITE_STEPS = {"benchmark": ["build", "ops"]}
 SERVER_FLAGS = {"temp", "top_k", "top_p", "spec", "spec_draft_len", "seed",
-                 "repeat_penalty", "repeat_last_n"}
+                 "repeat_penalty", "repeat_last_n", "multimodal"}
 CLI_FLAGS = SERVER_FLAGS
 
 
@@ -391,7 +393,7 @@ def resolve_devices(cfg, backends, rep=None):
     """解析设备矩阵：auto | all | 列表（cuda / metal / cpu）。
 
     列表保持配置顺序并按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的
-    设备跳过并告警；过滤后为空时回退 auto。backends 尚未探测时不作过滤。
+    设备跳过并记 INFO；过滤后为空时回退 auto。backends 尚未探测时不作过滤。
     """
     d = cfg.get("devices", "auto")
     if d == "all":
@@ -412,7 +414,7 @@ def resolve_devices(cfg, backends, rep=None):
         if skipped and rep is not None and not any(
                 it.get("group") == "setup" and it.get("name") == "devices"
                 for it in rep.items):
-            rep.add("setup", "devices", WARN,
+            rep.add("setup", "devices", INFO,
                     "本机未探测到后端 %s，跳过（可用: %s）" %
                     (",".join(skipped), ",".join(avail)))
         return kept or ["auto"]
@@ -1306,8 +1308,9 @@ def main():
     if backends is None:
         backends = detect_backends(rep)
     counts = rep.save(backends)
-    print("\n汇总: PASS=%d FAIL=%d SKIP=%d WARN=%d  报告 %s" %
-          (counts[PASS], counts[FAIL], counts[SKIP], counts[WARN], OUT / "report.md"))
+    print("\n汇总: PASS=%d FAIL=%d SKIP=%d WARN=%d INFO=%d  报告 %s" %
+          (counts[PASS], counts[FAIL], counts[SKIP], counts[WARN],
+           counts[INFO], OUT / "report.md"))
     return 1 if counts[FAIL] else 0
 
 

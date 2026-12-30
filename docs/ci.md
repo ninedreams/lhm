@@ -66,15 +66,15 @@ python3 ci/ci.py fetch --quant q6_k_m
 
 ## 4. 五档矩阵
 
-配置见 `ci/config.json:profiles`。各档 `devices` 是待跑设备类型列表（支持 `cuda` / `metal` / `cpu`），运行时按 `lhm-duma-smoke` 探测到的可用后端过滤，未探测到的类型跳过并告警，过滤后为空回退 `auto`；`auto` 仍可选（引擎自动选最适配后端），`all` 表示探测到的全部后端。`--devices` 可覆盖 profile 设置。
+配置见 `ci/config.json:profiles`。各档 `devices` 是待跑设备类型列表（支持 `cuda` / `metal` / `cpu`），运行时按 `lhm-duma-smoke` 探测到的可用后端过滤，未探测到的类型跳过并记 INFO，过滤后为空回退 `auto`；`auto` 仍可选（引擎自动选最适配后端），`all` 表示探测到的全部后端。`--devices` 可覆盖 profile 设置。
 
 | 档 | stages | clients | quants | devices | questions | param_cases | ops |
 |---|---|---|---|---|---|---|---|
 | `base` | build, model | cli | q4_k_m | auto | 2 | 无 | 否 |
-| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal | 5 | 2 个 | 否 |
-| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal | 10（7 中 3 英） | 4 个 | 是 |
-| `high` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m, q8_0, q4_0 | cuda, metal, cpu | 20（13 中 7 英） | 6 个 | 是 |
-| `full` | build, ops, model, params | cli, server | 9 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 9 个 | 是 |
+| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal | 5 | 3 个 | 否 |
+| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal | 10（7 中 3 英） | 5 个 | 是 |
+| `high` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m, q8_0, q4_0 | cuda, metal, cpu | 20（13 中 7 英） | 7 个 | 是 |
+| `full` | build, ops, model, params | cli, server | 9 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 10 个 | 是 |
 
 full 的 9 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s, q8_k`。
 
@@ -83,10 +83,10 @@ full 的 9 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6
 | 档 | model cases | params cases | 说明 |
 |---|---|---|---|
 | base | 1 | 0 | 2 题（`devices=auto`） |
-| fast | 8 | 4 | 5 题（cuda、metal 两种设备；params 跑 greedy_base、spec_once） |
-| mid | 24 | 8 | 每题 10 个问题（cuda、metal 两种设备；params 跑 4 个 case） |
-| high | 60 | 12 | 每题 20 个问题（cuda、metal、cpu 三种设备；params 跑 6 个 case） |
-| full | 108 | 18 | 每题 30 个问题（cuda、metal、cpu 三种设备） |
+| fast | 8 | 6 | 5 题（cuda、metal 两种设备；params 跑 3 个 case） |
+| mid | 24 | 10 | 每题 10 个问题（cuda、metal 两种设备；params 跑 5 个 case） |
+| high | 60 | 14 | 每题 20 个问题（cuda、metal、cpu 三种设备；params 跑 7 个 case） |
+| full | 108 | 20 | 每题 30 个问题（cuda、metal、cpu 三种设备） |
 
 `--dry-run` 输出示例（mid）：
 
@@ -95,8 +95,8 @@ tier=mid  stages=build,ops,model,params
 models=qwen3.5-4b[hf=Qwen/Qwen3.5-4B ... quants=q4_k_m,q6_k_m], gemma4-e2b-it[hf=google/gemma-4-E2B-it ... quants=q4_k_m,q6_k_m]
 quants=q4_k_m,q5_k_m,q6_k_m  clients=cli,server  devices=cuda,metal
 questions=10 (题集 30, 中/英 20/10; 取题 中/英 7/3; request=10, balanced=True)  models_dir=~/.lhm/models
-param_cases=greedy_base,spec_once,sampling_low,sampling_mid  params_clients=cli,server  params_devices=auto
-model cases=24  params cases=8  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
+param_cases=greedy_base,spec_once,sampling_low,sampling_mid,multimodal  params_clients=cli,server  params_devices=auto
+model cases=24  params cases=10  hf=Qwen/Qwen3.5-4B ms=Qwen/Qwen3.5-4B probe=3s
 ```
 
 ## 5. 子命令与执行范围
@@ -234,7 +234,7 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 
 ### 6.4 params — 参数组合
 
-验证 `temp / top_k / top_p / spec / spec_draft_len` 的组合。这些是**启动期 flags**，所以每个 case 都要独立起进程：
+验证 `temp / top_k / top_p / spec / spec_draft_len / multimodal` 的组合。这些是**启动期 flags**，所以每个 case 都要独立起进程：
 
 - fixture 固定为 `tests/tiny_e2e/tiny.lmf`（随机权重微型模型），提示词 `hello world`，`max_tokens=24`。
 - 每个 case 在**同一 flags 下重启两次**，断言两次输出逐字一致（seed 在 `Engine::load` 时初始化）。
@@ -242,7 +242,7 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 - `same_as`：输出必须与参照 case 逐字一致（例如 `spec_once` / `topk1_argmax` 参照 `greedy_base`）。
 - 只校验输出可解码（乱码、非字符串、生成 0 token）；截断/复读判据留给真实模型的 model 阶段。
 
-内置 9 个 case（见 `config.json:param_cases`）：`greedy_base`、`spec_once`、`greedy_spec_draft8`、`spec_stochastic`、`sampling_low/mid/high`（三档采样）、`nucleus_tight`、`topk1_argmax`。mid 跑 `greedy_base, spec_once, sampling_low, sampling_mid`（4 个），high 跑前 6 个（mid 的 4 个加 `greedy_spec_draft8, spec_stochastic`），full 跑全部。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）。
+内置 10 个 case（见 `config.json:param_cases`）：`greedy_base`、`spec_once`、`multimodal`（`-multimodal=true`，输出须与 `greedy_base` 等价）、`greedy_spec_draft8`、`spec_stochastic`、`sampling_low/mid/high`（三档采样）、`nucleus_tight`、`topk1_argmax`。mid 跑 `greedy_base, spec_once, sampling_low, sampling_mid, multimodal`（5 个），high 跑 7 个（mid 的 5 个加 `greedy_spec_draft8, spec_stochastic`），full 跑全部 10 个。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）。
 
 server 与 cli 均支持 `-repeat_penalty` / `-repeat_last_n` 并下发
 `SampleParams`；`Engine::generate` 在 `rep_on` 为真时关闭 `spec_on`
@@ -254,7 +254,7 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 
 ### 6.5 后端发现
 
-`detect_backends()` 运行 `build/bin/lhm-duma-smoke`，从 `(backends: cpu metal)` 解析名字；解析不到则 WARN 并回退 `cpu`。`--backends cpu,metal` 可覆盖探测结果；模型矩阵按 profile 的 `devices` 列表（`cuda` / `metal` / `cpu`）展开，列表会与探测结果取交集，未探测到的类型跳过并告警；`auto` 不展开后端维度，`all` / `--all-backends` 展开为探测到的全部后端。参数组合默认只跑 `params_devices=["auto"]`。ops 阶段在探测到 `cuda` 时额外跑 `lhm-bench-cuda`。
+`detect_backends()` 运行 `build/bin/lhm-duma-smoke`，从 `(backends: cpu metal)` 解析名字；解析不到则 WARN 并回退 `cpu`。`--backends cpu,metal` 可覆盖探测结果；模型矩阵按 profile 的 `devices` 列表（`cuda` / `metal` / `cpu`）展开，列表会与探测结果取交集，未探测到的类型跳过并记 INFO；`auto` 不展开后端维度，`all` / `--all-backends` 展开为探测到的全部后端。参数组合默认只跑 `params_devices=["auto"]`。ops 阶段在探测到 `cuda` 时额外跑 `lhm-bench-cuda`。
 
 ## 7. 配置详解
 
@@ -414,7 +414,7 @@ python3 ci/ci.py fetch --tier full --allow-quantize
 - `ci/out/report.json`：`generated_at`、`profile`（`<profile>/<tier>`）、`backends`、`summary`、逐项 `items`（`group / name / status / detail / metrics`）。
 - `ci/out/report.md`：Markdown 表格；若设置 `GITHUB_STEP_SUMMARY`，同一内容追加写入 Step Summary。
 - `ci/out/logs/`：benchmark 原始输出、下载/量化日志、每个 model/params case 的进程日志（文件名由 case 标签清洗而来）。
-- 状态语义：`PASS` 通过；`FAIL` 判据不通过或启动/请求失败；`SKIP` 缺少模型等原因跳过；`WARN` 基线缺失、指标未采集、HF 不可达、题数不足等需注意但不算失败。
+- 状态语义：`PASS` 通过；`FAIL` 判据不通过或启动/请求失败；`SKIP` 缺少模型等原因跳过；`WARN` 基线缺失、指标未采集、HF 不可达、题数不足等需注意但不算失败；`INFO` 提示性信息（如本机未探测到 `cuda`/`metal` 后端而跳过对应设备），不计入告警。
 - **退出码**：存在任意 `FAIL` 返回 1，否则 0（WARN / SKIP 不影响）；`--dry-run`、`config`、`backends` 恒为 0。
 
 ## 12. GitHub Actions 集成
