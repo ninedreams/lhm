@@ -6,8 +6,8 @@
     python3 ci/ci.py base           # + cli(q4_k_m, 2 题, 设备 auto)
     python3 ci/ci.py fast           # + server(q4_k_m, 5 题, 设备 cuda,metal) + 两种 param_cases(greedy_base, spec_once)
     python3 ci/ci.py mid            # + ops 基准 + 三种量化 × 设备 cuda,metal × 10 题 + 两种参数组合
-    python3 ci/ci.py high           # + 四种量化(q4_k_m..q8_0) × 设备 cuda,metal,cpu × 20 题 + 六种参数组合
-    python3 ci/ci.py full           # + 八种量化 × 设备 cuda,metal,cpu × 题集全量(30 题) + 完整参数组合
+    python3 ci/ci.py high           # + 五种量化(q4_k_m..q8_0, q4_0) × 设备 cuda,metal,cpu × 20 题 + 六种参数组合
+    python3 ci/ci.py full           # + 九种量化 × 设备 cuda,metal,cpu × 题集全量(30 题) + 完整参数组合
 
 每档 profile 的 devices 是设备类型列表（cuda / metal / cpu），运行时按
 lhm-duma-smoke 探测到的可用后端过滤，未探测到的类型跳过并告警；
