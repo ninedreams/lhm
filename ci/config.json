@@ -57,7 +57,7 @@
       "quants": ["q4_k_m"],
       "devices": ["cuda", "metal"],
       "questions": 5,
-      "param_cases": ["greedy_base", "spec_once"],
+      "param_cases": ["greedy_base", "spec_once", "multimodal"],
       "params_clients": ["cli", "server"],
       "ops": false
     },
@@ -68,7 +68,7 @@
       "devices": ["cuda", "metal"],
       "questions": 10,
       "balanced_languages": true,
-      "param_cases": ["greedy_base", "spec_once", "sampling_low", "sampling_mid"],
+      "param_cases": ["greedy_base", "spec_once", "sampling_low", "sampling_mid", "multimodal"],
       "params_clients": ["cli", "server"],
       "ops": true
     },
@@ -79,7 +79,7 @@
       "devices": ["cuda", "metal", "cpu"],
       "questions": 20,
       "balanced_languages": true,
-      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "spec_stochastic", "sampling_low", "sampling_mid"],
+      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "spec_stochastic", "sampling_low", "sampling_mid", "multimodal"],
       "params_clients": ["cli", "server"],
       "ops": true
     },
@@ -90,7 +90,7 @@
       "devices": ["cuda", "metal", "cpu"],
       "questions": "all",
       "balanced_languages": true,
-      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "spec_stochastic", "sampling_low", "sampling_mid", "sampling_high", "nucleus_tight", "topk1_argmax"],
+      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "spec_stochastic", "sampling_low", "sampling_mid", "sampling_high", "nucleus_tight", "topk1_argmax", "multimodal"],
       "params_clients": ["cli", "server"],
       "ops": true
     }
@@ -102,6 +102,10 @@
     },
     "spec_once": {
       "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": true, "spec_draft_len": 5, "seed": 42, "repeat_penalty": 1.0},
+      "same_as": "greedy_base"
+    },
+    "multimodal": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": false, "seed": 42, "repeat_penalty": 1.0, "multimodal": true},
       "same_as": "greedy_base"
     },
     "greedy_spec_draft8": {
