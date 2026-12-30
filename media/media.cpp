@@ -334,6 +334,116 @@ void resize_bilinear(const uint8_t* src, int sw, int sh, int dw, int dh,
     }
 }
 
+namespace {
+// bicubic 核（PyTorch/TV 约定 a = -0.75）
+inline float cubic_kernel(float x) {
+    constexpr float a = -0.75f;
+    x = std::fabs(x);
+    if (x < 1.f) return ((a + 2.f) * x - (a + 3.f)) * x * x + 1.f;
+    if (x < 2.f)
+        return (((a * x - 5.f * a) * x + 8.f * a) * x - 4.f * a);
+    return 0.f;
+}
+
+// 为一维缩放生成 (w_left, w_count, weights[]) 的 antialias cubic 权重表。
+struct AxisWeights {
+    std::vector<int>   left;
+    std::vector<int>   count;
+    std::vector<float> w;   // 每输出位置最多 4*filter_scale 个权重，顺序存储
+    std::vector<int>   off;
+};
+
+AxisWeights build_axis_weights(int in, int out) {
+    AxisWeights aw;
+    const double scale = (double)in / (double)out;
+    const double filter_scale = std::max(1.0, scale);
+    const double support = 2.0 * filter_scale;
+    aw.left.resize((size_t)out);
+    aw.count.resize((size_t)out);
+    aw.off.resize((size_t)out + 1, 0);
+    for (int i = 0; i < out; ++i) {
+        const double center = scale * ((double)i + 0.5) - 0.5;
+        const int l = (int)std::ceil(center - support);
+        const int r = (int)std::floor(center + support);
+        const int n = r - l + 1;
+        aw.left[(size_t)i] = l;
+        aw.count[(size_t)i] = n;
+        aw.off[(size_t)i + 1] = aw.off[(size_t)i] + n;
+    }
+    aw.w.resize((size_t)aw.off.back());
+    for (int i = 0; i < out; ++i) {
+        const double center = scale * ((double)i + 0.5) - 0.5;
+        const int l = aw.left[(size_t)i];
+        const int n = aw.count[(size_t)i];
+        double sum = 0.0;
+        float* w = aw.w.data() + aw.off[(size_t)i];
+        for (int k = 0; k < n; ++k) {
+            const double d = ((double)(l + k) - center) / filter_scale;
+            w[k] = cubic_kernel((float)d);
+            sum += w[k];
+        }
+        if (sum != 0.0)
+            for (int k = 0; k < n; ++k) w[k] = (float)(w[k] / sum);
+    }
+    return aw;
+}
+} // namespace
+
+void resize_bicubic_antialias(const float* src, int sw, int sh, int C,
+                              int dw, int dh, std::vector<float>& out) {
+    out.assign((size_t)C * (size_t)dw * (size_t)dh, 0.f);
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || C <= 0) return;
+    if (sw == dw && sh == dh) {
+        std::memcpy(out.data(), src, out.size() * sizeof(float));
+        return;
+    }
+    const AxisWeights wx = build_axis_weights(sw, dw);
+    const AxisWeights wy = build_axis_weights(sh, dh);
+    // 先水平缩放：(C, sh, sw) -> tmp (C, sh, dw)
+    std::vector<float> tmp((size_t)C * (size_t)sh * (size_t)dw, 0.f);
+    for (int c = 0; c < C; ++c) {
+        for (int y = 0; y < sh; ++y) {
+            const float* srow =
+                src + ((size_t)c * (size_t)sh + (size_t)y) * (size_t)sw;
+            float* trow =
+                tmp.data() +
+                ((size_t)c * (size_t)sh + (size_t)y) * (size_t)dw;
+            for (int x = 0; x < dw; ++x) {
+                const int l = wx.left[(size_t)x];
+                const int n = wx.count[(size_t)x];
+                const float* w = wx.w.data() + wx.off[(size_t)x];
+                double acc = 0.0;
+                for (int k = 0; k < n; ++k) {
+                    const int sx = std::min(sw - 1, std::max(0, l + k));
+                    acc += (double)w[k] * (double)srow[sx];
+                }
+                trow[x] = (float)acc;
+            }
+        }
+    }
+    // 再垂直缩放：tmp (C, sh, dw) -> out (C, dh, dw)
+    for (int c = 0; c < C; ++c) {
+        for (int y = 0; y < dh; ++y) {
+            const int l = wy.left[(size_t)y];
+            const int n = wy.count[(size_t)y];
+            const float* w = wy.w.data() + wy.off[(size_t)y];
+            float* orow =
+                out.data() + ((size_t)c * (size_t)dh + (size_t)y) * (size_t)dw;
+            for (int x = 0; x < dw; ++x) {
+                double acc = 0.0;
+                for (int k = 0; k < n; ++k) {
+                    const int sy = std::min(sh - 1, std::max(0, l + k));
+                    acc += (double)w[k] *
+                           (double)tmp[((size_t)c * (size_t)sh + (size_t)sy) *
+                                           (size_t)dw +
+                                       (size_t)x];
+                }
+                orow[x] = (float)acc;
+            }
+        }
+    }
+}
+
 void normalize_chw(const uint8_t* rgb, int w, int h, const float mean[3],
                    const float stdv[3], std::vector<float>& out) {
     const size_t plane = (size_t)w * h;

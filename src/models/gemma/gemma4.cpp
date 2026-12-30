@@ -57,8 +57,11 @@
 #include "models/ops/ext_ops.h"
 #include "models/ops/ops.h"
 #include "src/models/gemma/gemma4.h"
+#include "src/models/gemma/gemma4_mm.h"
 
 namespace lhm {
+
+Gemma4::Gemma4() = default;
 
 namespace {
 // L0 StateManager 只按名提供设备视图；命名与布局约定由本模型持有。
@@ -127,6 +130,10 @@ ModelConfig Gemma4::parse_config(const LmfReader& lmf) const {
         layer_types_ = kv.as;
         break;
     }
+    // 多模态配置（vision.* / audio.* / image.* / video.* / audio_fe.*）
+    // 复用既有 MM 实例：parse_config 可能被重复调用，重建会清空已加载权重。
+    if (!mm_) mm_ = std::make_unique<MM>();
+    mm_->parse_config(lmf, c.hidden_size);
     return c;
 }
 
@@ -280,6 +287,9 @@ bool Gemma4::init(const ModelConfig& cfg, const std::string& backend) {
     rope_f_.configure(hd_f_ / 2, hd_f_, (float)cfg_.rope_theta,
                       (float)cfg_.partial_rotary_factor);
     rope_s_.configure(hd_s_ / 2, hd_s_, (float)cfg_.rope_local_theta);
+    // 多模态能力开关：-multimodal 且 lmf 带视觉/音频塔时启用
+    mm_enabled_ = cfg_.multimodal && mm_ &&
+                  (mm_->has_vision || mm_->has_audio);
     return true;
 }
 
@@ -560,6 +570,17 @@ bool Gemma4::load_weights(const LmfReader& lmf) {
             LHM_WARN("gemma4: 模型含 MoE / 异构 KV heads / k_eq_v，"
                      "CUDA 设备图暂不支持，回落 host 执行器");
         }
+    }
+    // ---- 多模态塔（-multimodal 且 lmf 带视/音频塔时加载）--------------
+    mm_enabled_ = cfg_.multimodal && mm_ &&
+                  (mm_->has_vision || mm_->has_audio);
+    if (mm_enabled_) {
+        if (!mm_->load_weights(lmf, *this)) {
+            LHM_ERROR("gemma4: 多模态权重加载失败");
+            return false;
+        }
+        LHM_INFO("gemma4: 多模态已启用 (vision={} audio={})",
+                 mm_->has_vision, mm_->has_audio);
     }
     // 权重与持久状态就位后构建计算图（唯一执行路径）；finalize / 计划
     // 冻结失败即加载失败，绝不退化成手写 step。
@@ -1068,7 +1089,7 @@ void Gemma4::build_compute_graph() {
 // logits 非空时走 decode 图（含 LMHead）；否则走 body 图，final-norm 行
 // 由调用方从 fnorm_out 取走（forward_all 攒批）。
 bool Gemma4::graph_forward(int token, int pos, float* logits,
-                           float* fnorm_out) {
+                           float* fnorm_out, const float* emb_override) {
     const ModelConfig& c = cfg_;
     if (!graph_ready_ || !decode_exec_ || !body_exec_) return false;
     if (token < 0 || token >= c.vocab_size || pos < 0 || pos >= c.max_ctx)
@@ -1080,9 +1101,22 @@ bool Gemma4::graph_forward(int token, int pos, float* logits,
     if (x_slot < 0) return false;
 
     // 输入槽：embedding 行（缩放由首节点 Scale 完成，图内唯一实现）
-    dequant_row(embed_, token, g.pool().ptr(x_slot));
+    if (emb_override) {
+        // 多模态注入：HF 语义为未缩放的文本空间向量直接替换
+        // inputs_embeds，而图的 Scale 节点仍乘 sqrt(hidden)，因此注入
+        // 前预除 embed_scale_，过 Scale 后即等于注入向量。
+        float* xp = g.pool().ptr(x_slot);
+        const float inv = 1.f / embed_scale_;
+        for (int d = 0; d < c.hidden_size; ++d) xp[d] = emb_override[d] * inv;
+    } else {
+        dequant_row(embed_, token, g.pool().ptr(x_slot));
+    }
     if (ple_dim_ > 0 && pe_slot >= 0) {
-        const int pe_tok = token < c.vocab_size_per_layer_input ? token : 0;
+        // 媒体占位 token 的 PLE 词表行按 pad token（0）取（HF 对齐：
+        // 媒体位 llm_input_ids 替换为 pad_token_id）
+        const int pe_tok =
+            emb_override ? 0
+                         : (token < c.vocab_size_per_layer_input ? token : 0);
         dequant_row(ple_embed_, pe_tok, g.pool().ptr(pe_slot));
     }
     // RoPE 表按位置刷新（表内容变化，指针不变；节点已绑定固定指针）
@@ -1115,7 +1149,7 @@ bool Gemma4::graph_forward(int token, int pos, float* logits,
 //   launch）→ logits / final-norm 回拷。KV cache 与 norm 权重驻显存，
 //   主机副本不参与计算。
 bool Gemma4::graph_forward_cuda(int token, int pos, float* logits,
-                                float* fnorm_out) {
+                                float* fnorm_out, const float* emb_override) {
     const ModelConfig& c = cfg_;
     if (!cuda_decode_active() || !body_cuda_exec_) return false;
     if (token < 0 || token >= c.vocab_size || pos < 0 || pos >= c.max_ctx)
@@ -1129,9 +1163,17 @@ bool Gemma4::graph_forward_cuda(int token, int pos, float* logits,
     if (x_slot < 0) return false;
 
     // 输入槽：embedding 行 / PLE embedding 行（host 槽位，prepare 内上传）
-    dequant_row(embed_, token, g.pool().ptr(x_slot));
+    if (emb_override) {
+        float* xp = g.pool().ptr(x_slot);
+        const float inv = 1.f / embed_scale_;
+        for (int d = 0; d < c.hidden_size; ++d) xp[d] = emb_override[d] * inv;
+    } else {
+        dequant_row(embed_, token, g.pool().ptr(x_slot));
+    }
     if (ple_dim_ > 0 && pe_slot >= 0) {
-        const int pe_tok = token < c.vocab_size_per_layer_input ? token : 0;
+        const int pe_tok =
+            emb_override ? 0
+                         : (token < c.vocab_size_per_layer_input ? token : 0);
         dequant_row(ple_embed_, pe_tok, g.pool().ptr(pe_slot));
     }
     ensure_rope(pos);
@@ -1196,13 +1238,137 @@ std::vector<float> Gemma4::forward(const std::vector<int>& tokens, int pos) {
     // 唯一执行路径：按计算图逐 token 递推（prefill 与 decode 同构）。
     // 前缀 token 走 body 图（只推进 KV cache），最后一个 token 走
     // decode 图算 logits——与 Qwen3.5 的图执行路径同构。
-    return forward_tokens(tokens, pos, "gemma4",
-                          [&](int tok, int p, float* out) {
-                              return use_cuda
-                                         ? graph_forward_cuda(tok, p, out,
-                                                              nullptr)
-                                         : graph_forward(tok, p, out, nullptr);
-                          });
+    // 多模态注入：span 相对本次 tokens 下标，逐个 token 查预计算向量。
+    emb_cursor_ = 0;
+    const bool has_emb = !pending_emb_.empty();
+    auto logits = forward_tokens(tokens, pos, "gemma4",
+                                 [&](int tok, int p, float* out) {
+                                     const int ti = p - pos;
+                                     const float* ov =
+                                         has_emb ? emb_row_for(ti) : nullptr;
+                                     return use_cuda
+                                                ? graph_forward_cuda(tok, p, out,
+                                                                     nullptr,
+                                                                     ov)
+                                                : graph_forward(tok, p, out,
+                                                                nullptr, ov);
+                                 });
+    if (logits.empty()) return logits;
+    if (has_emb && emb_cursor_ < (int)pending_emb_.size()) {
+        LHM_ERROR("gemma4: 多模态注入 span 未被完整消费（cursor={}, "
+                  "共 {} 段），prompt 与 span 不符",
+                  emb_cursor_, pending_emb_.size());
+        return {};
+    }
+    return logits;
+}
+
+// ---- 多模态 prefill 注入 ------------------------------------------------
+void Gemma4::set_input_embeddings(std::vector<PrecomputedEmb> embs) {
+    pending_emb_ = std::move(embs);
+    emb_cursor_  = 0;
+}
+
+void Gemma4::clear_input_embeddings() {
+    pending_emb_.clear();
+    emb_cursor_ = 0;
+}
+
+const float* Gemma4::emb_row_for(int ti) {
+    const int hidden = cfg_.hidden_size;
+    while (emb_cursor_ < (int)pending_emb_.size()) {
+        const PrecomputedEmb& pe = pending_emb_[(size_t)emb_cursor_];
+        const int n = pe.n_tokens(hidden);
+        if (n <= 0) { ++emb_cursor_; continue; }
+        if (ti < pe.token_start + n) break;
+        ++emb_cursor_;
+    }
+    if (emb_cursor_ >= (int)pending_emb_.size()) return nullptr;
+    const PrecomputedEmb& pe = pending_emb_[(size_t)emb_cursor_];
+    const int n = pe.n_tokens(hidden);
+    if (ti < pe.token_start || ti >= pe.token_start + n) return nullptr;
+    const float* row =
+        pe.embeddings.data() + (size_t)(ti - pe.token_start) * (size_t)hidden;
+    // 命中 span 末行即标记该段已消费，供 forward 尾部校验（span 覆盖到
+    // 最后一个 token 时 cursor 不会在循环内越界推进，须在此自增）。
+    if (ti == pe.token_start + n - 1) ++emb_cursor_;
+    return row;
+}
+
+// ---- 多模态能力与编码（L3 多模态实现委托给 MM）-------------------------
+bool Gemma4::supports_media(media::ContentPart::Kind kind) const {
+    if (!mm_enabled_ || !mm_) return false;
+    using K = media::ContentPart::Kind;
+    if (kind == K::Image || kind == K::Video) return mm_->has_vision;
+    if (kind == K::Audio) return mm_->has_audio;
+    return false;
+}
+
+int Gemma4::media_token_count(const media::ContentPart& part) const {
+    if (!mm_enabled_ || !mm_) return -1;
+    using K = media::ContentPart::Kind;
+    if (part.kind == K::Image)
+        return mm_->image_token_count(part.image());
+    if (part.kind == K::Video)
+        return mm_->video_token_count(part.video());
+    if (part.kind == K::Audio)
+        return mm_->audio_token_count(part.audio());
+    return -1;
+}
+
+std::string Gemma4::media_placeholder(media::ContentPart::Kind kind) const {
+    using K = media::ContentPart::Kind;
+    if (!mm_enabled_) return {};
+    if (kind == K::Image) return "<|image|>";
+    if (kind == K::Video) return "<|video|>";
+    if (kind == K::Audio) return "<|audio|>";
+    return {};
+}
+
+std::string Gemma4::media_span_prefix(media::ContentPart::Kind kind) const {
+    using K = media::ContentPart::Kind;
+    if (!mm_enabled_) return {};
+    if (kind == K::Image || kind == K::Video) return "<|image>";
+    if (kind == K::Audio) return "<|audio>";
+    return {};
+}
+
+std::string Gemma4::media_span_suffix(media::ContentPart::Kind kind) const {
+    using K = media::ContentPart::Kind;
+    if (!mm_enabled_) return {};
+    if (kind == K::Image || kind == K::Video) return "<image|>";
+    if (kind == K::Audio) return "<audio|>";
+    return {};
+}
+
+bool Gemma4::encode_media(const std::vector<media::ContentPart>& parts,
+                          std::vector<std::vector<float>>& out) {
+    if (!mm_enabled_ || !mm_) return false;
+    out.assign(parts.size(), {});
+    using K = media::ContentPart::Kind;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto& p = parts[i];
+        bool ok = false;
+        if (p.kind == K::Image)
+            ok = mm_->encode_image(p.image(), out[i], *this);
+        else if (p.kind == K::Video)
+            ok = mm_->encode_video(p.video(), out[i], *this);
+        else if (p.kind == K::Audio)
+            ok = mm_->encode_audio(p.audio(), out[i], *this);
+        if (!ok) {
+            LHM_ERROR("gemma4: encode_media: 媒体段 {} 编码失败", i);
+            return false;
+        }
+        const int want = media_token_count(p);
+        if (want <= 0 ||
+            (int)out[i].size() != want * cfg_.hidden_size) {
+            LHM_ERROR("gemma4: encode_media: 段 {} 输出 {} floats，"
+                      "期望 {}x{}",
+                      i, out[i].size(), want, cfg_.hidden_size);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool Gemma4::supports_speculative() const {

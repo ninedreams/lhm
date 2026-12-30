@@ -159,6 +159,13 @@ void smart_resize(int& w, int& h, int factor, int min_pixels,
 void resize_bilinear(const uint8_t* src, int sw, int sh, int dw, int dh,
                      std::vector<uint8_t>& out);
 
+// 双三次（bicubic, a=-0.75）+ antialias 缩放（Gemma4 / TV Resize 语义）：
+// 输入 src 为 CHW 行主序 f32（C 通道、sh×sw），输出 out 为 CHW dh×dw。
+// 可分离实现：每输出像素按 filter_scale 放大的支撑域取 cubic 权重并
+// 归一化，权重越界按边界夹紧（与 torchvision resize antialias 一致）。
+void resize_bicubic_antialias(const float* src, int sw, int sh, int C,
+                              int dw, int dh, std::vector<float>& out);
+
 // RGB -> CHW float32，按通道 mean/std 归一化（out 尺寸 3*dw*dh）。
 void normalize_chw(const uint8_t* rgb, int w, int h, const float mean[3],
                    const float stdv[3], std::vector<float>& out);

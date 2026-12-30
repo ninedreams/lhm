@@ -17,6 +17,7 @@
 
 #include "duma/cuda_gemv.h"
 #include "lmf/lmf.h"
+#include "media/media.h"
 #include "models/model.h"
 #include "models/model_registry.h"
 
@@ -25,6 +26,7 @@ using namespace lhm;
 namespace {
 
 const char* kFixture = LHM_TEST_FIXTURE_DIR "/tiny_gemma4.lmf";
+const char* kMmFixture = LHM_TEST_FIXTURE_DIR "/tiny_gemma4_mm.lmf";
 
 // 每例独立实例：图/状态互不影响
 struct Loaded {
@@ -32,13 +34,14 @@ struct Loaded {
     std::unique_ptr<Model> model;
     bool ok = false;
 
-    explicit Loaded(const char* path = kFixture) {
+    explicit Loaded(const char* path = kFixture, bool multimodal = true) {
         lmf.open(path);
         const std::string arch = parse_arch(lmf);
         if (arch.empty()) return;
         model = ModelRegistry::instance().create(arch);
         if (!model) return;
-        const ModelConfig cfg = model->parse_config(lmf);
+        ModelConfig cfg = model->parse_config(lmf);
+        cfg.multimodal = multimodal;
         if (!model->init(cfg, "cpu")) return;
         ok = model->load_weights(lmf);
     }
@@ -234,4 +237,128 @@ TEST(Gemma4Moe, ForwardProducesFiniteLogitsAndMatchesStep) {
         max_rel = std::max(max_rel, d / s);
     }
     EXPECT_LT(max_rel, 2e-5) << "MoE 路径 prefill 与逐 token 不一致";
+}
+
+// ===========================================================================
+// 多模态（视觉塔 + 音频塔 + prefill embedding 注入）
+// tiny_gemma4_mm.lmf 由 tests/make_tiny_gemma4.py 生成：同文本栈 + tiny
+// 视觉塔（hidden 8、1 层、patch 2、pooling 2）与音频塔（hidden 16、1 层、
+// chunk 2、conv 5）。只验证形状/有限性/注入链路，语义正确性由真实
+// gemma4-e2b-it-multimodal 权重走读验证。
+// ===========================================================================
+namespace {
+
+media::ContentPart make_mm_image_part() {
+    media::ContentPart p = media::ContentPart::make_image({});
+    p.image().w = 8;
+    p.image().h = 8;
+    p.image().rgb.assign(8 * 8 * 3, 128);
+    return p;
+}
+
+media::ContentPart make_mm_audio_part() {
+    media::ContentPart p = media::ContentPart::make_audio({});
+    p.audio().sample_rate = 16000;
+    p.audio().pcm_mono.assign(1000, 0.1f);   // T=6 -> H1=2 tokens
+    return p;
+}
+
+media::ContentPart make_mm_video_part() {
+    media::ContentPart p = media::ContentPart::make_video({});
+    for (int i = 0; i < 2; ++i) {
+        media::Image f;
+        f.w = 8;
+        f.h = 8;
+        f.rgb.assign(8 * 8 * 3, 120);
+        p.video().frames.push_back(std::move(f));
+    }
+    return p;
+}
+
+} // namespace
+
+TEST(Gemma4Mm, DisabledWhenMultimodalFalse) {
+    Loaded L(kMmFixture, /*multimodal=*/false);
+    ASSERT_TRUE(L.ok) << "tiny_gemma4_mm.lmf 文本栈加载失败";
+    EXPECT_FALSE(L.model->supports_multimodal());
+    EXPECT_FALSE(L.model->supports_media(media::ContentPart::Kind::Image));
+    EXPECT_EQ(L.model->media_token_count(make_mm_image_part()), -1);
+    std::vector<std::vector<float>> vecs;
+    EXPECT_FALSE(L.model->encode_media({make_mm_image_part()}, vecs));
+    // 文本栈仍可正常前向
+    L.model->reset_state();
+    auto lg = L.model->forward({1, 2, 3, 4}, 0);
+    ASSERT_EQ((int)lg.size(), L.model->vocab_size());
+}
+
+TEST(Gemma4Mm, CapabilityAndTokenCount) {
+    Loaded L(kMmFixture);
+    ASSERT_TRUE(L.ok);
+    EXPECT_TRUE(L.model->supports_multimodal());
+    EXPECT_TRUE(L.model->supports_media(media::ContentPart::Kind::Image));
+    EXPECT_TRUE(L.model->supports_media(media::ContentPart::Kind::Audio));
+    EXPECT_TRUE(L.model->supports_media(media::ContentPart::Kind::Video));
+    EXPECT_EQ(L.model->media_placeholder(media::ContentPart::Kind::Image),
+              "<|image|>");
+    EXPECT_EQ(L.model->media_placeholder(media::ContentPart::Kind::Audio),
+              "<|audio|>");
+    EXPECT_EQ(L.model->media_placeholder(media::ContentPart::Kind::Video),
+              "<|video|>");
+    // 8x8 图：patch 2 × pooling 2 -> 4 tokens
+    EXPECT_EQ(L.model->media_token_count(make_mm_image_part()), 4);
+    // 1000 样本音频 -> 2 tokens
+    EXPECT_EQ(L.model->media_token_count(make_mm_audio_part()), 2);
+    // 2 帧视频 × 4 token/帧
+    EXPECT_EQ(L.model->media_token_count(make_mm_video_part()), 8);
+}
+
+TEST(Gemma4Mm, EncodeMediaShapesFinite) {
+    Loaded L(kMmFixture);
+    ASSERT_TRUE(L.ok);
+    const ModelConfig cfg = L.model->parse_config(L.lmf);
+    const int H = cfg.hidden_size;
+
+    // 图像：4 token × hidden
+    std::vector<std::vector<float>> vecs;
+    ASSERT_TRUE(L.model->encode_media({make_mm_image_part()}, vecs));
+    ASSERT_EQ(vecs.size(), 1u);
+    EXPECT_EQ((int)vecs[0].size(), 4 * H);
+    for (float v : vecs[0]) EXPECT_TRUE(std::isfinite(v));
+
+    // 音频：2 token × hidden
+    ASSERT_TRUE(L.model->encode_media({make_mm_audio_part()}, vecs));
+    ASSERT_EQ(vecs.size(), 1u);
+    EXPECT_EQ((int)vecs[0].size(), 2 * H);
+    for (float v : vecs[0]) EXPECT_TRUE(std::isfinite(v));
+
+    // 视频：8 token × hidden
+    ASSERT_TRUE(L.model->encode_media({make_mm_video_part()}, vecs));
+    ASSERT_EQ(vecs.size(), 1u);
+    EXPECT_EQ((int)vecs[0].size(), 8 * H);
+    for (float v : vecs[0]) EXPECT_TRUE(std::isfinite(v));
+}
+
+TEST(Gemma4Mm, InjectionPrefillFiniteLogits) {
+    Loaded L(kMmFixture);
+    ASSERT_TRUE(L.ok);
+    const int V = L.model->vocab_size();
+    std::vector<std::vector<float>> vecs;
+    ASSERT_TRUE(L.model->encode_media({make_mm_image_part()}, vecs));
+    ASSERT_EQ((int)vecs.size(), 1u);
+
+    // 4 个 image token（span = [0,4)）走注入路径
+    PrecomputedEmb pe;
+    pe.token_start = 0;
+    pe.embeddings = vecs[0];
+    L.model->set_input_embeddings({pe});
+    L.model->reset_state();
+    auto lg = L.model->forward({1, 2, 3, 4}, 0);
+    for (float x : lg) EXPECT_TRUE(std::isfinite(x));
+    EXPECT_EQ((int)lg.size(), V);
+    L.model->clear_input_embeddings();
+
+    // 注入后：再次同样前向（无注入）应仍出有限 logits（注入已被清空）
+    L.model->reset_state();
+    auto lg2 = L.model->forward({1, 2, 3, 4}, 0);
+    for (float x : lg2) EXPECT_TRUE(std::isfinite(x));
 }

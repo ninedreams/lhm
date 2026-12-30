@@ -235,6 +235,7 @@ add_library(lhm_models OBJECT
     src/models/ops/ops.cpp
     src/models/ops/ext_ops.cpp
     src/models/gemma/gemma4.cpp
+    src/models/gemma/gemma4_mm.cpp
     src/models/muse-glimmer/muse_glimmer15.cpp
     src/models/qwen/qwen35.cpp
     src/models/qwen/qwen35_vl.cpp

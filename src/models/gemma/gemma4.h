@@ -42,8 +42,8 @@ namespace lhm {
 
 class Gemma4 final : public ModelBase {
 public:
-    Gemma4() = default;
-    // 析构在 .cpp 中定义：执行器成员为不完整类型。
+    // 构造/析构在 .cpp 中定义：执行器与 MM 成员为不完整类型。
+    Gemma4();
     ~Gemma4() override;
 
     // Gemma4 特有超参：layer_types（ARRAY_STRING，暂存到成员供 init
@@ -86,6 +86,28 @@ public:
     int64_t runtime_memory() const override;
     // 每 token KV cache 字节数：非共享 KV 层按各自 head_dim 累加 K/V × f32
     int64_t ctx_kv_bytes_per_token(const ModelConfig& c) const override;
+
+    // ---- 多模态能力（Gemma4 E2B/E4B：视觉塔 + 音频塔）-------------------
+    // 视觉/音频塔权重在 lmf 中以 vision_tower./audio_tower./embed_vision./
+    // embed_audio. 命名空间保存；-multimodal（cfg.multimodal）为真时加载，
+    // 否则整体关闭（文本栈不受影响）。
+    bool supports_multimodal() const override { return mm_enabled_; }
+    bool supports_media(media::ContentPart::Kind kind) const override;
+    int media_token_count(const media::ContentPart& part) const override;
+    std::string media_placeholder(
+        media::ContentPart::Kind kind) const override;
+    std::string media_span_prefix(
+        media::ContentPart::Kind kind) const override;
+    std::string media_span_suffix(
+        media::ContentPart::Kind kind) const override;
+    bool encode_media(const std::vector<media::ContentPart>& parts,
+                      std::vector<std::vector<float>>& out) override;
+    bool supports_embedding_injection() const override { return true; }
+    void set_input_embeddings(std::vector<PrecomputedEmb> embs) override;
+    void clear_input_embeddings() override;
+
+    // 多模态实现（视觉/音频塔 + 预处理），定义在 gemma4_mm.h/.cpp
+    struct MM;
 
 private:
     struct Layer {
@@ -150,10 +172,19 @@ private:
     bool cuda_decode_active() const {
         return graph_cuda_ready_ && decode_cuda_exec_ != nullptr;
     }
-    // 按图执行一次单 token 前向；logits 为空指针时只写到 fnorm 槽
-    bool graph_forward(int token, int pos, float* logits, float* fnorm_out);
+    // 按图执行一次单 token 前向；logits 为空指针时只写到 fnorm 槽。
+    // emb_override 非空时（多模态 prefill 注入）用它替换 embedding 行，
+    // 且 PLE 词表行按 pad token（0）取（对齐 HF：媒体位 llm_input_ids=pad）。
+    bool graph_forward(int token, int pos, float* logits, float* fnorm_out,
+                       const float* emb_override = nullptr);
     // 设备驻留路径：embedding/PLE H2D → RoPE/pos 上传 → 设备图执行 → 回拷。
-    bool graph_forward_cuda(int token, int pos, float* logits, float* fnorm_out);
+    bool graph_forward_cuda(int token, int pos, float* logits,
+                            float* fnorm_out,
+                            const float* emb_override = nullptr);
+
+    // 多模态 prefill 注入：返回本次 forward 的 tokens 下标 ti 对应的
+    // 预计算 embedding 行（无注入或不在 span 内返回 nullptr）。
+    const float* emb_row_for(int ti);
 
     // 按位置缓存两套 RoPE cos/sin 表（full / sliding）
     void ensure_rope(int pos);
@@ -194,6 +225,13 @@ private:
     int   hd_f_             = 0;    // full 层 head_dim（global_head_dim）
     int   hd_s_             = 0;    // sliding 层 head_dim
     int   I_max_            = 0;    // 逐层 inter 最大值（缓冲分配用）
+
+    // ---- 多模态（视觉/音频塔）------------------------------------------
+    // mm_ 在 parse_config（const）里构建，故为 mutable
+    mutable std::unique_ptr<MM> mm_;          // 权重与配置（mm_enabled_ 时）
+    bool                        mm_enabled_ = false;
+    std::vector<PrecomputedEmb> pending_emb_;  // prefill 注入占位 span
+    int                         emb_cursor_ = 0;
 };
 
 } // namespace lhm
