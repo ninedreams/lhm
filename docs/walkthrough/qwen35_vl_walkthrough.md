@@ -2,7 +2,7 @@
 
 Qwen3.5-4B 本身就是多模态模型：safetensors 权重内嵌 `vision_config`
 （约 0.4B 视觉参数，`model.visual.*`），无需额外下载视觉权重。视觉塔
-按真实权重结构实现（结构见下 §0）。核对清单见
+按真实权重结构实现并经真实权重端到端验证（结构见下 §0）。结构要点见
 [docs/multimodal.md §5](../multimodal.md)。
 
 ## 0. 视觉塔结构（src/models/qwen/qwen35_vl.cpp）
@@ -89,10 +89,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -d '{
 ctest --test-dir build -R qwen35_vl
 ```
 
-## 6. 权重到位后的核对顺序
+## 6. 真实权重验证要点（Qwen3.5-4B 已跑通，接其它 VL 权重时复验）
 
 1. `lhm-lmf-inspect models/qwen35_vl_f16.lmf`：对照权重名 / KV / asset
-   （multimodal.md §5 表 #1 #2 #6）。
+   （结构对照见 multimodal.md §5）。
 2. 首次跑 CLI 文本问答（纯文本路径必须与文本模型完全一致——
    视觉塔只经注入路径进 prefill）。
 3. `/image` 一轮：看视觉塔日志（hidden/depth/heads/patch/

@@ -150,7 +150,7 @@ bool Qwen35VL::load_weights(const LmfReader& lmf) {
         }
     } else {
         LHM_WARN("qwen35_vl: no preprocessor_config.json asset, use "
-                 "default CLIP mean/std (BLIND-PORT)");
+                 "default CLIP mean/std");
     }
 
     // ---- video_preprocessor_config.json：视频像素预算 + 抽帧参数 -------
@@ -402,7 +402,7 @@ int Qwen35VL::media_token_count(const media::ContentPart& part) const {
         if (!plan_video(part.video, plan)) return -1;
         return plan.tokens;
     }
-    return -1;   // audio：Qwen3.5-VL 盲写只覆盖视觉塔，显式不支持
+    return -1;   // audio：Qwen3.5-VL 只覆盖视觉塔，显式不支持
 }
 
 std::string Qwen35VL::media_placeholder(
@@ -491,7 +491,7 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
     const int nt = (int)chw.size() / vcfg_.temporal;
     const int n_patch = nt * ph * pw;
     const int in_dim  = 3 * vcfg_.temporal * pt * pt;
-    // BLIND-PORT: 输入布局按 (C, T, H, W) 惯例展平
+    // 输入布局按 (C, T, H, W) 展平（已按真实权重验证）
     std::vector<float> X((size_t)n_patch * (size_t)in_dim);
     for (int s = 0; s < nt; ++s) {
         for (int py = 0; py < ph; ++py) {

@@ -101,7 +101,7 @@ target_include_directories(test_lowering PRIVATE
 target_link_libraries(test_lowering PRIVATE duma ${LHM_CUDA_LINK} gtest_main)
 add_test(NAME lowering COMMAND test_lowering)
 
-# Qwen3.5-VL 视觉塔（BLIND-PORT）端到端
+# Qwen3.5-VL 视觉塔端到端
 add_executable(test_qwen35_vl test_qwen35_vl.cpp
     $<TARGET_OBJECTS:lhm_models>
     $<TARGET_OBJECTS:lhm_media>

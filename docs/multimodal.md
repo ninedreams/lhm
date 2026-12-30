@@ -1,9 +1,9 @@
 # lhm 多模态推理（图片 / 音频 / 视频）
 
-> 状态：**管线已落地，媒体塔（M3）为 BLIND-PORT（盲写）**——本机无
-> Qwen3.5-VL 权重，结构与数值语义按 Qwen2.5-VL / Qwen3-VL（HF
-> transformers）盲写重建，**未经真实权重数值对齐**。拿到权重后必须按
-> §5 清单逐段核对。
+> 状态：**管线与视觉塔均已落地，并经 Qwen3.5-4B 真实权重端到端验证**
+> （权重结构、视觉塔数值语义、注入文本栈的 prefill 链路，见
+> `docs/walkthrough/qwen35_vl_walkthrough.md`）。§5 保留视觉塔舍入与
+> 结构要点对照表，供后续接入其它 VL 权重时参考。
 
 ## 1. 设计分层
 
@@ -29,10 +29,11 @@
 │     4) generate 注入：prefill 前下发、后清空，           │
 │        decode / 投机路径与现状逐位一致                   │
 ├─────────────────────────────────────────────────────────┤
-│ M3 模型媒体塔（arch 特有，BLIND-PORT）                   │
+│ M3 模型媒体塔（arch 特有，已真实权重验证）               │
 │   Qwen35VL（arch "qwen35_vl"）视觉塔：                  │
-│     Conv3d patchify → ViT blocks（M-RoPE 三段）          │
-│     → merger（ln_q → 2x2 拼接 → MLP）                   │
+│     Conv3d patchify + 加性 pos_embed → ViT blocks       │
+│     （轴向 2D RoPE + 全注意力）→ merger（norm → 2x2     │
+│     拼接 → MLP）                                        │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -86,26 +87,34 @@
 video/*，≤4），预览条显示缩略图/大小/移除，发送时组装 content
 数组。历史记录只存文本，附件不重复上传。
 
-## 5. BLIND-PORT 核对清单（拿到 Qwen3.5-VL 权重后）
+## 5. 视觉塔结构要点（已按 Qwen3.5-4B 真实权重验证）
 
-全部盲写点位集中在 `src/models/qwen/qwen35_vl.{h,cpp}`，以
-`// BLIND-PORT:` 注释标注。核对顺序：
+结构与数值语义已对齐 Qwen3.5-4B 实测权重（`vision_config` 展平为 lmf KV
+`vision.*`，`model.visual.*` 经 converter 重命名为 `visual.*`），端到端
+跑通见 `docs/walkthrough/qwen35_vl_walkthrough.md`。当前结构：
 
-| # | 盲写假设 | 核对方法 | 置信度 |
-|---|---|---|---|
-| 1 | 权重命名 `visual.patch_embed.proj.*`、`visual.blocks.N.{norm1,attn.qkv,attn.proj,norm2,mlp.fc1,mlp.fc2}.*`、`visual.merger.{ln_q,mlp.0,mlp.2}.*` | `lhm-lmf-inspect` 对照真实权重名 | 中 |
-| 2 | lmf KV `vision.*` 键名（hidden_size/depth/num_heads/intermediate_size/patch_size/temporal_patch_size/merge_size） | 转换后检查 KV dump | 中 |
-| 3 | M-RoPE 三段均分 rotary 维 | 对照 HF `mrope_section`（Qwen2.5-VL 是 16/24/24 不均匀） | 低 |
-| 4 | 全注意力（无 window attention） | 对照 HF `window_size` 配置，若非 None 需按窗口实现 | 低 |
-| 5 | MLP 激活 QuickGELU（fc1/fc2 无 gate） | 对照 HF `hidden_act` | 中 |
-| 6 | qkv 无 bias、proj 无 bias | `lhm-lmf-inspect` 查有无 bias 张量 | 中 |
-| 7 | 预处理 CLIP mean/std + smart_resize（factor=patch×merge，像素预算 4×28×28 ~ 16384×28×28） | 对照 `preprocessor_config.json` asset | 高 |
-| 8 | patch 序 (t, h, w) 行主序、merger 2x2 (dy,dx) 行主序 | 与 HF 输出逐 token 对拍 | 中 |
-| 9 | conv3d 输入布局 (C, T, H, W) 展平 | 同上 | 中 |
-| 10 | `visual.*`（converter 已把 `model.visual.*` 重命名）转换链 | 转换真实权重跑通 | 高 |
+- **权重命名**：`visual.patch_embed.proj.{weight,bias}`、
+  `visual.pos_embed.weight`、`visual.blocks.N.{norm1,norm2}.{weight,bias}`、
+  `visual.blocks.N.attn.qkv.{weight,bias}`、`visual.blocks.N.attn.proj.{weight,bias}`、
+  `visual.blocks.N.mlp.linear_fc{1,2}.{weight,bias}`、
+  `visual.merger.{norm,linear_fc1,linear_fc2}.{weight,bias}`（均有 bias）。
+- **位置编码**：`visual.pos_embed` 为 `[num_position_embeddings, hidden]`
+  加性表（方形网格，按 bilinear + align_corners 插值到实际 patch 网格），
+  **无 M-RoPE**；视觉塔注意力另有轴向 2D RoPE（每 head 全维旋转，频率组
+  长 `hd/4`，按 `[row*inv, col*inv]` 拼接）。
+- **注意力**：`num_heads` 全注意力（无 window attention），按时间槽切分
+  （视频多帧不跨帧互相注意）。
+- **MLP 激活**：block 内 `mlp.linear_fc*` 用 `gelu_pytorch_tanh`；merger 内
+  用精确 `gelu(erf)`。
+- **预处理**：`preprocessor_config.json` 的 `image_mean/image_std` +
+  `smart_resize`（factor = patch×merge，像素预算夹紧到
+  `max_pos × patch²`）。
+- **patch 序**：(t, h, w) 行主序；merger 2×2 (dy, dx) 行主序；conv3d 输入
+  布局 (C, T, H, W) 展平。
 
-数值对拍方法：HF `transformers` 端跑同图同 prompt，对拍视觉塔
-输出 embedding（允许 1e-3 相对误差）与首 token logits。
+接入其它 VL 权重时的复验方法：`lhm-lmf-inspect` 对照权重名 / KV / asset，
+HF `transformers` 端跑同图同 prompt 对拍视觉塔输出 embedding（1e-3 相对
+误差）与首 token logits。
 
 ## 6. 媒体解码库细节（M1）
 

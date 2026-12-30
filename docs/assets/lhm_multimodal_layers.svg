@@ -75,7 +75,7 @@
 <!-- M3 -->
 <g class="s3">
   <rect x="40" y="336" width="600" height="82" rx="10" stroke-width="0.5"/>
-  <text class="th" x="60" y="358" dominant-baseline="central">M3 · 模型媒体塔（arch 特有，Qwen3.5-VL 为 BLIND-PORT）</text>
+  <text class="th" x="60" y="358" dominant-baseline="central">M3 · 模型媒体塔（arch 特有，Qwen3.5-VL 已真实权重验证）</text>
   <text class="ts" x="60" y="381" dominant-baseline="central">Conv3d patchify → ViT blocks → merger(ln_q → 2×2 拼接 → MLP) → (n×hidden) embedding</text>
   <text class="tt" x="60" y="402" dominant-baseline="central">qwen35_vl 支持 image/video；audio 返回 -1 显式拒绝 · -multimodal=false 整塔不加载</text>
 </g>
