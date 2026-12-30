@@ -845,6 +845,7 @@ const float* Qwen35::emb_row_for(int ti) {
     while (emb_cursor_ < (int)pending_emb_.size()) {
         const PrecomputedEmb& pe = pending_emb_[(size_t)emb_cursor_];
         const int n = pe.n_tokens(hidden);
+        if (n <= 0) { ++emb_cursor_; continue; }
         if (ti < pe.token_start + n) break;
         ++emb_cursor_;
     }
@@ -853,8 +854,12 @@ const float* Qwen35::emb_row_for(int ti) {
     const int n = pe.n_tokens(hidden);
     if (ti < pe.token_start) return nullptr;   // 尚未到 span
     if (ti >= pe.token_start + n) return nullptr;
-    return pe.embeddings.data() +
-           (size_t)(ti - pe.token_start) * (size_t)hidden;
+    const float* row =
+        pe.embeddings.data() + (size_t)(ti - pe.token_start) * (size_t)hidden;
+    // 命中 span 末行即标记该段已消费，供 forward 尾部校验（span 覆盖到
+    // 最后一个 token 时 cursor 不会在循环内越界推进，须在此自增）。
+    if (ti == pe.token_start + n - 1) ++emb_cursor_;
+    return row;
 }
 
 bool Qwen35::graph_forward(int token, int pos, float* logits,

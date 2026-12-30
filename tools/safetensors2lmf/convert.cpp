@@ -414,9 +414,21 @@ std::string normalize_tensor_name(const std::string& raw) {
     const std::string lm_prefix = "model.language_model.";
     if (name.rfind(lm_prefix, 0) == 0)
         name = "model." + name.substr(lm_prefix.size());
+    // Qwen3.5-VL 视觉塔：model.visual.* -> visual.*
     const std::string vis_prefix = "model.visual.";
     if (name.rfind(vis_prefix, 0) == 0)
         name = "visual." + name.substr(vis_prefix.size());
+    // Gemma4 多模态：视觉塔 / 音频塔 / 投影层统一去掉 model. 前缀，
+    // 与文本栈 model.* 分离（后续模型侧按 vision_tower./audio_tower./
+    // embed_vision./embed_audio. 读取）
+    const auto strip = [&](const std::string& pfx, const std::string& dst) {
+        if (name.rfind(pfx, 0) == 0)
+            name = dst + name.substr(pfx.size());
+    };
+    strip("model.vision_tower.", "vision_tower.");
+    strip("model.audio_tower.", "audio_tower.");
+    strip("model.embed_vision.", "embed_vision.");
+    strip("model.embed_audio.", "embed_audio.");
     return name;
 }
 
@@ -717,6 +729,8 @@ void write_kv_metadata(lhm::LmfWriter& w, const json& config,
              {model_dir + "/preprocessor_config.json"}},
             {"video_preprocessor_config.json",
              {model_dir + "/video_preprocessor_config.json"}},
+            {"processor_config.json",
+             {model_dir + "/processor_config.json"}},
             // 官方 chat 模板：Qwen3.8 模板带 reasoning_effort 变量，
             // Qwen35 据此在 thinking 开启时追加 reasoning effort 系统段
             {"chat_template.jinja",
@@ -729,22 +743,81 @@ void write_kv_metadata(lhm::LmfWriter& w, const json& config,
         const std::string content = read_file(path);
         w.add_asset(key, content.data(), content.size());
     }
-    // 多模态：vision_config 展平为 vision.*，components 声明组件
-    const bool multimodal =
+    // 多模态：vision_config 展平为 vision.*，audio_config 展平为 audio.*，
+    // components 声明组件（Gemma4 同时带视觉塔与音频塔）。
+    const bool has_vision =
         config.contains("vision_config") &&
         config["vision_config"].is_object();
-    if (multimodal) {
-        components.push_back("vision");
-        for (auto it = config["vision_config"].begin();
-             it != config["vision_config"].end(); ++it) {
+    const bool has_audio =
+        config.contains("audio_config") &&
+        config["audio_config"].is_object();
+    const bool multimodal = has_vision || has_audio;
+    auto flatten_subconfig = [&](const json& sub, const std::string& pfx) {
+        for (auto it = sub.begin(); it != sub.end(); ++it) {
             if (it->is_boolean()) {
-                add_int("vision." + it.key(), it->get<bool>() ? 1 : 0);
+                add_int(pfx + it.key(), it->get<bool>() ? 1 : 0);
             } else if (it->is_number_float()) {
-                add_float("vision." + it.key(), it->get<double>());
+                add_float(pfx + it.key(), it->get<double>());
             } else if (it->is_number_integer()) {
-                add_int("vision." + it.key(), it->get<int64_t>());
+                add_int(pfx + it.key(), it->get<int64_t>());
             } else if (it->is_string()) {
-                add_str("vision." + it.key(), it->get<std::string>());
+                add_str(pfx + it.key(), it->get<std::string>());
+            } else if (it->is_object()) {
+                // 一级嵌套（如 vision 的 rope_parameters）展平到同前缀：
+                // vision.rope_parameters.rope_theta -> vision.rope_theta
+                for (auto jt = it->begin(); jt != it->end(); ++jt) {
+                    if (jt->is_boolean())
+                        add_int(pfx + jt.key(), jt->get<bool>() ? 1 : 0);
+                    else if (jt->is_number_float())
+                        add_float(pfx + jt.key(), jt->get<double>());
+                    else if (jt->is_number_integer())
+                        add_int(pfx + jt.key(), jt->get<int64_t>());
+                    else if (jt->is_string())
+                        add_str(pfx + jt.key(), jt->get<std::string>());
+                }
+            }
+        }
+    };
+    if (has_vision) {
+        components.push_back("vision");
+        flatten_subconfig(config["vision_config"], "vision.");
+    }
+    if (has_audio) {
+        components.push_back("audio");
+        flatten_subconfig(config["audio_config"], "audio.");
+    }
+    // Gemma4 预处理超参来自 processor_config.json（无 preprocessor_config），
+    // 抽成 KV 供模型层读取：image.* / video.* / audio_fe.* 等。
+    {
+        namespace fs = std::filesystem;
+        std::string ppath = model_dir + "/processor_config.json";
+        std::error_code ec;
+        if (fs::exists(ppath, ec) && !ec) {
+            try {
+                const json proc = json::parse(read_file(ppath));
+                if (proc.contains("image_seq_length"))
+                    add_int("image.max_soft_tokens",
+                            proc["image_seq_length"].get<int64_t>());
+                if (proc.contains("audio_seq_length"))
+                    add_int("audio.seq_length",
+                            proc["audio_seq_length"].get<int64_t>());
+                if (proc.contains("audio_ms_per_token"))
+                    add_int("audio.ms_per_token",
+                            proc["audio_ms_per_token"].get<int64_t>());
+                if (proc.contains("image_processor") &&
+                    proc["image_processor"].is_object()) {
+                    flatten_subconfig(proc["image_processor"], "image.");
+                }
+                if (proc.contains("video_processor") &&
+                    proc["video_processor"].is_object()) {
+                    flatten_subconfig(proc["video_processor"], "video.");
+                }
+                if (proc.contains("feature_extractor") &&
+                    proc["feature_extractor"].is_object()) {
+                    flatten_subconfig(proc["feature_extractor"], "audio_fe.");
+                }
+            } catch (const std::exception&) {
+                // 预处理超参解析失败不阻断转换（模型侧有默认值）
             }
         }
     }
@@ -877,12 +950,17 @@ size_t convert_tensors(lhm::LmfWriter& w,
             if (!seen.insert(e.name).second)
                 die("duplicate tensor name across shards: " + e.name);
 
-            if (e.name.rfind("model.vision_tower.", 0) == 0 ||
-                e.name.rfind("model.audio_tower.", 0) == 0 ||
-                e.name.rfind("model.embed_vision.", 0) == 0 ||
-                e.name.rfind("model.embed_audio.", 0) == 0 ||
-                e.name.rfind("model.vision_adapter.", 0) == 0 ||
+            // Gemma4 多模态（视觉塔/音频塔/投影层）保留并归一化落盘；
+            // 其余既有模型仍跳过这些非文本作用域权重（各自模型侧未支持）。
+            const bool gemma4_mm = (arch == "gemma4");
+            if (e.name.rfind("model.vision_adapter.", 0) == 0 ||
                 e.name.rfind("model.vision_projection.", 0) == 0)
+                continue;
+            if (!gemma4_mm &&
+                (e.name.rfind("model.vision_tower.", 0) == 0 ||
+                 e.name.rfind("model.audio_tower.", 0) == 0 ||
+                 e.name.rfind("model.embed_vision.", 0) == 0 ||
+                 e.name.rfind("model.embed_audio.", 0) == 0))
                 continue;
 
             std::string name = normalize_tensor_name(e.name);
