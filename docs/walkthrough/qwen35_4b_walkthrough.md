@@ -6,6 +6,7 @@ Q4_K_M 混合量化，最后用 `lhm-cli` / `lhm-server` 本地推理。
 ```
 ModelScope/HF 下载      lhm-safetensors2lmf         lhm-quantize
 Qwen3.5-4B 权重   ───►  f16 lmf（内嵌 tokenizer） ───►  Q4_K_M lmf   ───►  lhm-cli / lhm-server
+      └─────────── lhm-safetensors-quantize（一步直达量化 lmf，免中间 f16） ──────────┘
 ```
 
 ---
@@ -31,6 +32,7 @@ cmake --build build -j8
 | 工具/程序 | 用途 |
 |---|---|
 | `lhm-safetensors2lmf` | HuggingFace safetensors → lmf 容器（自动内嵌 tokenizer） |
+| `lhm-safetensors-quantize` | safetensors 直接量化成 lmf（一步到位，免中间 f16） |
 | `lhm-quantize` | lmf 权重量化（Q8_0 / Q4_0 / K-quant 及混合策略） |
 | `lhm-lmf-inspect` | 查看 lmf 元数据与张量表 |
 | `lhm-cli` | 交互式命令行聊天 |
@@ -98,9 +100,24 @@ tokenizer.json / tokenizer_config.json）。**转换后单文件即可推理，�
 ./build/bin/lhm-lmf-inspect models/qwen3.5-4b-f16.lmf
 ```
 
+### 2.1 一步到位：直接从 safetensors 量化（免中间 f16）
+
+不需要保留 f16 中间产物时，可用 `lhm-safetensors-quantize` 在转换阶段直接量化，
+省一轮全量读写与磁盘占用：
+
+```bash
+./build/bin/lhm-safetensors-quantize $MODEL_DIR models/qwen3.5-4b-q4_k_m.lmf \
+    -q q4_k_m -min_elems 4096
+```
+
+- 产物与「先 `lhm-safetensors2lmf` 再 `lhm-quantize`」语义等价，完成后直接跳到第 4 节运行；
+- 常见可选参数：`-max_mem_mb 1024`（小内存机器流式量化）、`-keep embed_tokens`
+  （指定张量不参与量化）、`-dtype f16`（未量化张量落盘类型，默认 `auto` 跟源类型）；
+- 参数与策略说明详见 [docs/quantize.md §5.1](../quantize.md)。
+
 ---
 
-## 3. 量化为 Q4_K_M
+## 3. 量化为 Q4_K_M（经 f16 中间产物）
 
 `lhm-quantize` 在 lmf 之上做量化。Q4_K_M 是混合策略：基础 4-bit K-quant（Q4_K），
 对精度敏感的层（`.v_proj` / `down_proj` / embedding / lm_head 等）提档到更高精度，体积与精度平衡最佳。
