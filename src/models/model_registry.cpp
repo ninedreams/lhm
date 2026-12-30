@@ -98,7 +98,7 @@ static RegisterQwen4 g_register_qwen4;
 } // namespace
 
 // register qwen3.5-vl on first use（Qwen3.5 视觉语言变体：视觉塔
-// BLIND-PORT，见 src/models/qwen/qwen35_vl.{h,cpp}）
+// 已按真实权重验证，见 src/models/qwen/qwen35_vl.{h,cpp}）
 namespace {
 struct RegisterQwen35VL {
     RegisterQwen35VL() {

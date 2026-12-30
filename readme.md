@@ -38,7 +38,7 @@ bash tests/run_tests.sh              # 端到端（CLI + server API）
 | [lmf 二进制格式规范](docs/lmf_format.md) | 文件布局、元数据 KV / 资产表、张量条目、块量化 dtype、读写实现与设计分析 | 改模型格式或量化实现 |
 | [量化标准与支持矩阵](docs/quantize.md) | 8 种量化 dtype 的块布局与数学定义、误差界、混合策略、工具参数、后端支持与已知坑 | 选量化档位、验量化产物、改量化实现 |
 | [支持的模型与推荐参数](docs/models.md) | 实测推荐的采样参数与启动示例、新增模型的登记要求 | 调 temp / top_k / top_p、接新模型 |
-| [多模态推理](docs/multimodal.md) | M1 媒体解码（自研 PNG / JPEG / GIF / BMP / WAV / MJPEG）→ M2 通用管线 → M3 模型媒体塔的三层设计、CLI `/image` 与 server content 数组、web 附件上传、BLIND-PORT 核对清单与测试 | 改动图片 / 音频 / 视频输入链路、接 VL 权重 |
+| [多模态推理](docs/multimodal.md) | M1 媒体解码（自研 PNG / JPEG / GIF / BMP / WAV / MJPEG）→ M2 通用管线 → M3 模型媒体塔的三层设计、CLI `/image` 与 server content 数组、web 附件上传、视觉塔结构要点与测试 | 改动图片 / 音频 / 视频输入链路、接 VL 权重 |
 | [CI/CD 流水线](docs/ci.md) | `ci/ci.py` 五档 `base / fast / mid / high / full`、配置与判据、模型获取与量化、完整参数表、报告与 Actions 集成 | 本地跑门禁、改 CI 判据 |
 | [Benchmark 说明](docs/benchmark.md) | 业界基准（MLPerf / llama.cpp / vLLM 等）与指标口径、lhm 基准体系与判据、如何跑与校准基线 | 性能对比、调基线 |
 | [性能基准](docs/performance.md) | 本机实测环境、算子基准、两模型各量化档位 decode tok/s 与关键观察 | 看实测成绩、选量化档位 |
@@ -55,7 +55,7 @@ bash tests/run_tests.sh              # 端到端（CLI + server API）
 | --- | --- | --- |
 | [Qwen3.5-4B 完整流程](docs/walkthrough/qwen35_4b_walkthrough.md) | Qwen/Qwen3.5-4B | 从零跑通第一个真实模型 |
 | [Gemma4 完整流程](docs/walkthrough/gemma4_walkthrough.md) | google/gemma-4-E2B-it | 含架构要点、chat 模板 |
-| [Qwen3.5-VL 完整流程](docs/walkthrough/qwen35_vl_walkthrough.md) | Qwen3.5-VL（BLIND-PORT） | 多模态管线 + 视觉塔盲写核对清单 |
+| [Qwen3.5-VL 完整流程](docs/walkthrough/qwen35_vl_walkthrough.md) | Qwen3.5-VL | 多模态管线 + 视觉塔端到端走读 |
 
 其他模型不再示例。
 

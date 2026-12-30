@@ -177,11 +177,12 @@ M2 只依赖 `Model` 的 8 个虚函数（`src/models/model.h`，均有"不支�
   norm2 → MLP） → merger（norm → 2×2 拼接 → MLP）`，输出维度必须等于文本
   `hidden_size`（不等即 init 失败）。`encode_media` 走 MM 分支产出
   `n×hidden` embedding；`audio` 返回 -1 显式拒绝（当前 VL 只覆盖视觉塔）。
-- **状态**：**BLIND-PORT**——结构与数值语义按 Qwen2.5-VL / Qwen3-VL
-  （HF transformers）盲写重建，**未经真实权重数值对齐**。所有盲写点以
-  `// BLIND-PORT:` 注释标注，拿到 Qwen3.5-VL 权重后按 `docs/multimodal.md`
-  §5 的 10 项清单逐段核对（权重命名、M-RoPE 三段、window attention、
-  QuickGELU、CLIP mean/std、patch/merger 序、preprocessor asset 等）。
+- **状态**：**已按 Qwen3.5-4B 真实权重端到端验证**——视觉配置由 lmf 的
+  `vision.*` KV 解析、权重名 `visual.*` 对照实测 safetensors，数值语义与
+  prefill 注入链路均已跑通（见
+  `docs/walkthrough/qwen35_vl_walkthrough.md`）。视觉塔结构要点（加性
+  pos_embed + 轴向 2D RoPE、全注意力、`gelu_pytorch_tanh`/merger erf gelu、
+  CLIP mean/std 预处理等）见 `docs/multimodal.md` §5。
 - **CPU 数学同源**：视觉塔是唯一保留手写逐层 forward 的部分，其标量/逐行
   数学同样只能调用 `duma::reference_ops.h`（见「约束与约定」）。
 
@@ -206,10 +207,11 @@ server 会把相对路径拼上 root 前缀，传完整相对路径会重复拼�
 - 端到端可用合成 tiny VL fixture（文本栈 + 1 层视觉塔 + 内嵌带
   `<|image_pad|>` 等 special token 的 tokenizer）覆盖 CLI/server 全链路，
   构造脚本见 `build/mm_e2e/`（验证用，非入库产物）。
-- **数值语义尚不能验**：M3 为盲写，测试只证明形状/有限性/注入链路正确，
-  不代表视觉输出语义对；需真实 Qwen3.5-VL 权重按 §5 清单与 HF 对拍。
+- **数值语义**：真实 Qwen3.5-4B 权重下视觉塔 + 注入链路已端到端验证；
+  合成 tiny fixture 的用例只证明形状/有限性/注入链路正确，语义正确性以
+  真实权重走读为准（`docs/walkthrough/qwen35_vl_walkthrough.md`）。
 
-更完整的格式矩阵、BLIND-PORT 核对清单与端到端走读见
+更完整的格式矩阵、视觉塔结构要点与端到端走读见
 [docs/multimodal.md](multimodal.md) 与
 [docs/walkthrough/qwen35_vl_walkthrough.md](walkthrough/qwen35_vl_walkthrough.md)。
 

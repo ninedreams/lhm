@@ -1,7 +1,7 @@
 // Qwen3.5-VL 端到端模型测试：合成 tiny lmf（文本栈同
 // test_qwen35 + 1 层视觉塔），验证多模态能力接口与 prefill
-// embedding 注入路径。BLIND-PORT：视觉塔无真实权重对照，测试
-// 只验证形状/有限性/注入链路，不验证语义正确性。
+// embedding 注入路径。合成权重只验证形状/有限性/注入链路；
+// 语义正确性由真实 Qwen3.5-4B 权重走读验证。
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -263,8 +263,7 @@ TEST(Qwen35VL, EncodeMediaAndInjectPrefill) {
 
 TEST(Qwen35VL, MissingVisionWeightsFails) {
     // 完整文本栈 + 视觉 KV，但缺视觉张量：load_weights 必须失败
-    // （视觉权重缺失不得静默通过——BLIND-PORT 下拿到真实权重前，
-    // 宁可显式报错也不允许半加载状态）
+    // （视觉权重缺失不得静默通过——宁可显式报错也不允许半加载状态）
     const std::string path =
         std::string(LHM_TEST_TMP_DIR) + "/tiny_qwen35_vl_bad.lmf";
     {
