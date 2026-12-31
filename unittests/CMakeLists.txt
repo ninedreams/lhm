@@ -240,3 +240,12 @@ target_compile_definitions(test_think_filter PRIVATE
     LHM_TEST_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/tiny_e2e")
 target_link_libraries(test_think_filter PRIVATE duma ${LHM_CUDA_LINK} lhm_common gtest_main)
 add_test(NAME think_filter COMMAND test_think_filter)
+
+# L2 投机解码：n-gram / MTP / DFlash / DFlash2（mock Target，无真实模型）
+add_executable(test_speculative test_speculative.cpp
+    $<TARGET_OBJECTS:lhm_speculative>)
+target_include_directories(test_speculative PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR})
+target_link_libraries(test_speculative PRIVATE lhm_common gtest_main)
+add_test(NAME speculative COMMAND test_speculative)

@@ -18,33 +18,20 @@
 #include "runtime/engine.h"
 #include "server/http_server.h"
 
+// ---- 模型与设备 ----
 DEFINE_string(m, "", "model path (lmf)");
 DEFINE_string(device, "auto",
               "inference device: auto (default, cuda > metal > cpu) | "
               "cpu | metal | cuda");
+
+// ---- 上下文 ----
 DEFINE_int32(ctx, 0,
              "max context length (KV cache size cap; 0 = model native, or "
              "auto-fit by memory when -fit_ctx)");
 DEFINE_bool(fit_ctx, true,
             "when -ctx=0, adaptively fit context length to memory budget");
-DEFINE_int32(max_new_tokens, 2048,
-             "default max new tokens per request (when max_tokens omitted)");
-DEFINE_string(log_level, "info",
-              "log level: trace,debug,info,warn,error,critical (default info)");
-DEFINE_string(log_file, "logs/lhm_server.log", "log file path (rotating, empty = console only)");
-DEFINE_int32(log_max_files, 7, "max retained daily log files (0 = unlimited)");
-DEFINE_string(host, "127.0.0.1",
-              "listen IPv4 address (e.g. 127.0.0.1 / 0.0.0.0)");
-DEFINE_int32(port, 8080, "listen port");
-DEFINE_double(temp, 0.7, "sampling temperature (0 = greedy)");
-DEFINE_int32(top_k, 20, "top-k sampling");
-DEFINE_double(top_p, 0.8, "top-p (nucleus) sampling");
-DEFINE_uint64(seed, 42, "sampling seed (0 = nondeterministic)");
-DEFINE_double(repeat_penalty, 1.1,
-              "repetition penalty over recent tokens (1.0 = disabled; "
-              ">1 disables speculative decoding)");
-DEFINE_int32(repeat_last_n, 256,
-             "apply repetition penalty to this many recent tokens");
+
+// ---- 内存与启动检查 ----
 DEFINE_int32(reserve_cpus, 4,
              "CPUs reserved for local/system; model compute uses the rest");
 DEFINE_double(mem_size_factor, 1.2,
@@ -55,18 +42,54 @@ DEFINE_uint64(vram_reserve_mb, 1024,
               "CUDA VRAM reserved for scratch/KV cache/driver (MB)");
 DEFINE_bool(force_run, false,
             "run even when memory checks fail (swap/OOM at your own risk)");
+
+// ---- 多模态 ----
 DEFINE_bool(multimodal, false,
             "load multimodal (vision) tower and weights; false = text-only "
             "(saves memory, media input disabled)");
 DEFINE_int32(max_media_parts, 4,
              "max media parts (image+audio+video) per request; effective "
              "limit = min(this, model-side limit)");
+DEFINE_string(media_root, "",
+              "local media allowlist root: image_url/audio/video file paths "
+              "must resolve inside it (empty = data: URLs only)");
+
+// ---- 思考模式 ----
 DEFINE_bool(think, false,
             "enable think mode (default: off; ignored if model does not "
             "support it)");
 
-DEFINE_bool(spec, true, "speculative decoding (greedy only, prompt-lookup draft)");
+// ---- 投机解码 ----
+DEFINE_bool(spec, true, "speculative decoding (greedy only; draft algorithm "
+                        "selected by -spec_type)");
 DEFINE_int32(spec_draft_len, 5, "speculative decoding draft length (tokens per turn)");
+DEFINE_string(spec_type, "auto",
+              "speculative draft algorithm: auto | ngram | mtp | dflash | "
+              "dflash2 (explicit type requires model hooks, else load fails)");
+
+// ---- 采样与生成 ----
+DEFINE_double(temp, 0.7, "sampling temperature (0 = greedy)");
+DEFINE_int32(top_k, 20, "top-k sampling");
+DEFINE_double(top_p, 0.8, "top-p (nucleus) sampling");
+DEFINE_double(repeat_penalty, 1.1,
+              "repetition penalty over recent tokens (1.0 = disabled; "
+              ">1 disables speculative decoding)");
+DEFINE_int32(repeat_last_n, 256,
+             "apply repetition penalty to this many recent tokens");
+DEFINE_int32(max_new_tokens, 2048,
+             "default max new tokens per request (when max_tokens omitted)");
+DEFINE_uint64(seed, 42, "sampling seed (0 = nondeterministic)");
+
+// ---- 服务 ----
+DEFINE_string(host, "127.0.0.1",
+              "listen IPv4 address (e.g. 127.0.0.1 / 0.0.0.0)");
+DEFINE_int32(port, 8080, "listen port");
+
+// ---- 日志 ----
+DEFINE_string(log_level, "info",
+              "log level: trace,debug,info,warn,error,critical (default info)");
+DEFINE_string(log_file, "logs/lhm_server.log", "log file path (rotating, empty = console only)");
+DEFINE_int32(log_max_files, 7, "max retained daily log files (0 = unlimited)");
 
 using json = nlohmann::json;
 using lhm::http::Request;
@@ -641,9 +664,6 @@ static void on_stop_signal(int) {
     g_srv_for_signal->request_stop();
 }
 
-DEFINE_string(media_root, "",
-              "local media allowlist root: image_url/audio/video file paths "
-              "must resolve inside it (empty = data: URLs only)");
 int main(int argc, char** argv) {
     gflags::SetUsageMessage("lhm-server -m model.lmf -host 127.0.0.1 -port 8080 [-device auto|cpu|metal|cuda] (see --help)");
     gflags::ParseCommandLineFlags(&argc, &argv, true);
@@ -662,6 +682,7 @@ int main(int argc, char** argv) {
         {"repeat_last_n",   FLAGS_repeat_last_n},
         {"spec",            FLAGS_spec},
         {"spec_draft_len",  FLAGS_spec_draft_len},
+        {"spec_type",       FLAGS_spec_type},
         {"think",           FLAGS_think},
         {"multimodal",      FLAGS_multimodal},
         {"max_media_parts", FLAGS_max_media_parts},
@@ -693,6 +714,7 @@ int main(int argc, char** argv) {
     params.multimodal      = FLAGS_multimodal;
     params.speculative    = FLAGS_spec;
     params.spec_draft_len = FLAGS_spec_draft_len;
+    params.spec_type      = FLAGS_spec_type;
     params.sample.temperature = FLAGS_temp;
     params.sample.top_k   = FLAGS_top_k;
     params.sample.top_p   = FLAGS_top_p;

@@ -28,6 +28,8 @@ src/       头文件与实现同目录存放（-I src 后按 lmf/lmf.h 形式引
   models/      模型注册器 + 模型基类 + 模型特有实现：model.h / model_registry.h /
                model_base.h + 各架构实现，通用算子拼装 ops/ops.h/.cpp
   runtime/     Engine：模型 + tokenizer + 采样 + 解码循环：engine.h + engine.cpp
+  speculative/ L2 投机解码：Target/Drafter 抽象 + SpeculativeDecoder 循环
+               + n-gram / MTP / DFlash / DFlash2 草稿器（与模型实现分离）
   client/      lhm-cli 交互式命令行
   server/      lhm-server：HTTP/JSON + SSE，OpenAI 兼容 /v1/chat/completions
 media/     多模态 M1 媒体解码与预处理（自研 png/jpeg/gif/wav/mp3，零外部依赖，
@@ -49,7 +51,7 @@ unittests/ ctest 套件；tests/ 端到端脚本（run_tests.sh）
 | 层 | 定位 | 职责 | 落地目录 |
 |---|---|---|---|
 | L3 | 模型层（特有） | `parse_config` · 权重命名 · emit 层布局 IR · chat 模板 · 状态声明 | `src/models/<arch>/` |
-| L2 | 执行 / 运行时层（通用） | 由 IR + 能力表生成执行计划 · 投机解码 · 采样 · 内存预算 | `src/runtime/`、`src/kernels/` |
+| L2 | 执行 / 运行时层（通用） | 由 IR + 能力表生成执行计划 · 投机解码 · 采样 · 内存预算 | `src/runtime/`、`src/speculative/`、`src/kernels/` |
 | L1 | 计算图 IR 层（通用） | 校验 · 拓扑 · liveness · lowering · decode/prefill 双图 · 零设备指针 | `src/graph/` |
 | L0 | 算子 / 后端层（通用） | `KernelTable: OpType × backend + capability` · `MemoryPlane` · capture | `duma/` |
 
@@ -331,6 +333,94 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
   数值能力（`host_gemv` / `host_gemv_perm` / `host_wmat_rows` /
   `host_gemv2` / `host_gemm`）加压入池句柄 `host_pool`，全部一行转发到
   `ModelBase`，不存在模型私有的 dispatch 分支。
+
+## 投机解码（L2 `src/speculative/`）
+
+投机解码与具体模型实现**完全分离**：起草算法、验证/接受/回退、bonus 与
+冷却全部在 `src/speculative/`（L2）；L3 模型只提供目标模型前向原语与可选
+计算钩子，Engine 只负责开关与参数透传。改造前内嵌在 `Engine::generate`
+里的 n-gram prompt-lookup 已整体抽离为 `NgramDrafter`，Engine 不再包含任何
+投机算法代码。
+
+```
+Engine::generate (runtime, L2)
+  ├── prefill: Model::forward(prompt, pos)
+  └── spec_on（greedy + 模型 supports_speculative + drafter 就绪）
+        └── spec::SpeculativeDecoder::generate(target, *drafter, args)
+              ├── drafter.begin/observe（DFlash 注入目标特征）
+              ├── drafter.draft(ctx, room)              # 起草候选
+              ├── target.forward_all(cands, pos, k)     # 批量验证（模型内快照）
+              ├── verify（greedy argmax 前缀匹配）→ acc / bonus
+              ├── target.restore_state(emitted)         # 状态回退
+              ├── drafter.observe(accepted)/accept       # 草稿器状态对齐
+              └── bonus/correction → target.forward → 下一轮
+```
+
+### 接口与职责
+
+| 文件 | 职责 |
+|---|---|
+| `types.h` | `Method{Ngram,Mtp,DFlash,DFlash2}`、`Config`、`Context` |
+| `target.h` | `Target`：目标模型的唯一抽象（`forward` / `forward_all` / `save_state` / `restore_state` / 可选特征出口） |
+| `model_hooks.h` | `ModelHooks`（L3 钩子基类）+ `MtpHead` / `DFlashBackend` / `DFlash2Backend` / `SelectorLattice` |
+| `drafter.h` | `Drafter` 生命周期接口（`init/begin/observe/draft/accept/reset`）与工厂 |
+| `decoder.h/.cpp` | `SpeculativeDecoder`：与算法无关的 draft→verify→accept/bonus 循环、统计、零接受冷却 |
+| `ngram_drafter.h/.cpp` | n-gram prompt-lookup（原 `Engine::lookup_draft` 逐位迁移） |
+| `mtp_drafter.h/.cpp` | MTP 链式起草（多级头逐级 / 单头复用） |
+| `dflash_drafter.h/.cpp` | DFlash 分块扩散起草（目标特征注入 + 噪声块 + 行 1..n-1 读取） |
+| `dflash2_drafter.h/.cpp` | DFlash2 = DFlash 块 + selector lattice 游走（含置信度截断 / 贪心回退） |
+
+- **模型侧只暴露计算原语**：`Model::spec_hooks()` 返回 `spec::ModelHooks*`
+  （默认 `nullptr`）。钩子包括 `mtp_n_heads()/mtp_head(i)`、
+  `dflash_backend()/dflash2_backend()`、`last_hidden()`（MTP 输入）与
+  `last_layer_inputs()`（DFlash 目标特征）。模型不实现任何 draft/verify
+  调度，**不实现钩子时 n-gram 仍可用**；显式 `-spec_type mtp|dflash|dflash2`
+  且钩子不可用时 Engine 加载失败（不静默降级），`auto` 按钩子优先选择
+  `dflash2 > dflash > mtp > ngram`，初始化失败回退 ngram。
+- **Target 适配器**：`Engine` 内的 `ModelTarget` 把 `Model` 接到
+  `spec::Target`；`SpeculativeDecoder` 与四种 Drafter 只依赖 `Target` /
+  `ModelHooks`，不 include `models/` 或 `runtime/`（`ci/check_layers.py`
+  新增 `spec_no_upward_includes` hard 规则守住依赖方向）。
+- **greedy 无损契约**：decoder 只在 `temperature <= 0`、无 repeat_penalty、
+  模型 `supports_speculative()` 时启用；`forward_all` 失败必须
+  `restore_state(0)` 后继续；接受候选遇停止符/`max_new`/`max_ctx` 立刻
+  收敛，不吞停止符、不越过上限。统计与 trace 日志保持既有口径
+  （`spec: active=true` / `spec: draft k=` / `spec: verify k= accepted=`），
+  `GenStats.spec_active/spec_turns/spec_accepted` 透传 `/health`。
+- **参数**：`Params::spec_type`（CLI/server `-spec_type`，默认 `auto`）+
+  既有 `-spec` / `-spec_draft_len`。
+
+### 四种草稿算法
+
+| 算法 | 适用模型 | L2 侧行为 | 模型钩子 |
+|---|---|---|---|
+| `ngram` | 所有支持 `forward_all` 的模型 | 深 n-gram prompt-lookup：从 `ngram_max` 到 `ngram_min` 匹配当前尾部 gram 的更早出现并取其历史续写；未命中零开销 | 无 |
+| `mtp` | 带 MTP 头的模型（DeepSeek-V3 风格） | 从目标 `last_hidden` 与最后 token 出发逐级调用 `MtpHead::step(pos, h, token)`，argmax 得候选并传递 `next_hidden`；多头逐级、单头复用 | `MtpHead` + `last_hidden` |
+| `dflash` | 带 DFlash 草稿模型的模型（Muse Glimmer 等） | `observe` 把目标选定层特征注入草稿 KV；`draft` 构造 `[last, MASK×(n-1)]` 噪声块做非因果块前向，读第 1..n-1 行 argmax（可按 `dflash_min_prob` 截断） | `DFlashBackend` + `last_layer_inputs` |
+| `dflash2` | DFlash2 草稿模型 | 同一个噪声块改由 `run_block` 输出 selector lattice（每位置 top-k 候选 + 转移打分）；L2 从锚点开始按转移 argmax 逐位置游走，支持置信度截断；lattice 非法时回退块 logits 贪心 | `DFlash2Backend` + `last_layer_inputs` |
+
+DFlash/DFlash2 的块覆盖绝对位置 `[pos-1, pos-1+n)`（第 0 行为已提交锚点，
+第 r 行预测 `pos-1+r`），因此候选从 `pos` 开始，与 `forward_all` 的验证
+起点对齐。草稿模型自身的层结构（含 DFlash2 的 grouped conv、selector
+头）由 `DFlashBackend` 实现承担，L2 不感知权重格式。
+
+### 测试
+
+`unittests/test_speculative.cpp` 用确定性 `MockTarget`（周期 token 序列 +
+与真实模型一致的 `forward_all`/`restore_state` 快照语义）覆盖：
+
+- n-gram 查找（最长后缀、截断、无命中、上下文下限）；
+- `SpeculativeDecoder` 无损性（对比逐 token greedy，含停止符 / `max_new` /
+  `max_ctx`）、`forward_all` 失败回退、零接受冷却；
+- MTP 多头逐级 / 单头复用、缺少钩子显式失败；
+- DFlash 目标特征按位置注入（重复/缺失/断档）、噪声块构造与候选截取、
+  置信度截断；
+- DFlash2 lattice 游走（转移优先、`top_k`/`max_draft`、置信度截断）、
+  非法 lattice 回退 DFlash 贪心；
+- 工厂/名称解析。
+
+端到端 `bash tests/run_tests.sh` 继续用 tiny 模型检查 `--spec true/false`
+逐位一致与 trace 中 `spec: active/draft/verify` 真实发生。
 
 ## 新增后端（以 CUDA 为例）
 

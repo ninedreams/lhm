@@ -78,6 +78,23 @@ echo "spec trace OK (active/draft/verify)"
 
 echo "speculative lossless OK (max_new 1..40, incl. mid-turn stop)"
 
+# L2 speculative 显式算法选择：模型无对应钩子时加载必须失败（不静默降级），
+# 显式 ngram 仍可用且与自动选择一致。
+if printf 'hello world\nexit\n' | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
+        --temp 0 --max_new_tokens 4 --spec true --spec_type mtp \
+        >/dev/null 2>&1; then
+    echo "FAIL: --spec_type mtp 在无 MTP 钩子的模型上未显式失败"
+    exit 1
+fi
+NG_OUT=$(printf 'hello world\nexit\n' | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
+    --temp 0 --max_new_tokens 6 --spec true --spec_type ngram \
+    --repeat_penalty 1.0 2>/dev/null || true)
+if [ -z "$NG_OUT" ]; then
+    echo "FAIL: --spec_type ngram 不可用"
+    exit 1
+fi
+echo "spec_type selection OK (explicit unavailable fails, ngram works)"
+
 echo "== 6/6 quantize (对齐预检 + Q8_0/K-quant + 量化模型真实推理)"
 # 量化产物写进 build/（构建目录），不覆盖 tests/tiny_e2e/ 下已入库的 fixture
 Q8="$BUILD_DIR/tiny.q8.lmf"

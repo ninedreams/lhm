@@ -11,6 +11,10 @@
 
 namespace lhm {
 
+namespace spec {
+class ModelHooks;
+}
+
 // prefill 期媒体 embedding 注入：`token_start` 是**本次 forward 调用**
 // tokens 数组的下标（不是绝对位置），span [token_start,
 // token_start + n) 内的输入向量用 `embeddings` 的对应行（行主序
@@ -235,6 +239,14 @@ public:
     // 语义完整（位置错位/状态污染会静默毁掉生成），未实现者返回
     // false，引擎将完全不进入投机路径。
     virtual bool supports_speculative() const { return false; }
+
+    // ---- L2 投机草稿器扩展钩子（MTP / DFlash / DFlash2）----------------
+    // 投机算法与调度全部在 L2 `src/speculative/`；模型只按需提供计算
+    // 原语：MTP 头（MtpHead）、DFlash 草稿后端（DFlashBackend /
+    // DFlash2Backend）以及目标特征出口（last_hidden / last_layer_inputs）。
+    // 默认 nullptr：模型无扩展钩子，仅 n-gram 投机可用；显式请求其它
+    // 算法时由 Engine 在加载期显式失败，不静默降级。
+    virtual spec::ModelHooks* spec_hooks() { return nullptr; }
 
     // 是否提供设备图执行器（权重与持久状态驻显存的路径，当前即 CUDA）。
     // 只有实现了设备执行器的架构才允许把用户引导到该后端；其余架构的
