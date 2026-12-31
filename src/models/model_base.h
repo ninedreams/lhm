@@ -12,7 +12,7 @@
 //
 // 内存策略（16GB 机器可跑 4B 模型）：
 //   - 权重零拷贝引用 lmf mmap 数据；
-//   - gemv 计算时逐行/逐块反量化（复用 src/quant/quant.h 集中标准）；
+//   - gemv 计算时逐行/逐块反量化（复用 quant/quant.h 集中标准）；
 //   - 小张量（norm/gate/A_log 等）加载时反量化为 f32。
 #pragma once
 

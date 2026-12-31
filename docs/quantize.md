@@ -1,6 +1,6 @@
 # 量化标准与支持矩阵（quant）
 
-项目里所有量化/反量化只有**一处实现**：`src/quant/quant.{h,cpp}`。
+项目里所有量化/反量化只有**一处实现**：`quant/quant.{h,cpp}`。
 `tools/quantize`（可执行文件 `lhm-quantize`）用它写权重，运行时 `ModelBase` 用它读权重，写读同源，
 不存在「量化工具和推理内核各写一遍」的漂移可能。
 
@@ -37,7 +37,7 @@ lmf 以**逐张量 dtype** 记录量化类型（见 [lmf 格式规范](lmf_forma
   **不含 f32**（dtype 0 走 CPU）。
 
 dtype 码在 `src/lmf/lmf.h` 有常量（`kLmfDtypeQ8_0 = 8` / `kLmfDtypeQ4_0 = 9`），
-其余量化码只在 `src/quant/quant.h` 的 `enum class Type` 与
+其余量化码只在 `quant/quant.h` 的 `enum class Type` 与
 `src/models/model_base.cpp` 的 `dtype_to_type` 维护。未知 dtype 码**必须报错**，
 不会静默按 f16 解读（否则表现为读错长度的垃圾数值）。
 
@@ -144,7 +144,7 @@ x̂   = (q - mid) / mid * s_j
 （如 `q8_k_m` 的敏感层仍是 Q8_K）。后缀只对 K-quant 合法：
 `q8_0_s` / `q4_0_m` 会被 `mix_valid` 拒绝，因为它们不在档位表内（`rank_of < 0`）。
 
-敏感层名单硬编码在 `src/quant/quant.cpp` 的 `is_sensitive()`：
+敏感层名单硬编码在 `quant/quant.cpp` 的 `is_sensitive()`：
 
 | 张量名子串 | 原因 |
 |---|---|
@@ -276,7 +276,7 @@ quantize: base.lmf -> base-q4km.lmf [-q q4_k_m]
 
 | 环节 | 代码位置 | 说明 |
 |---|---|---|
-| 编解码标准 | `src/quant/quant.cpp` | `quantize_f32` / `dequant_f32` / `nbytes`，全库唯一 |
+| 编解码标准 | `quant/quant.cpp` | `quantize_f32` / `dequant_f32` / `nbytes`，全库唯一 |
 | lmf 字节数 | `src/lmf/lmf.cpp` | 按 dtype 码换算，必须与 `quant::nbytes` 一致（单测绑定） |
 | 加载期校验 | `src/models/model_base.cpp` | `dtype_to_type` + `find_wmat` 对齐/尺寸检查 |
 | CPU 通用路径 | `src/models/model_base.cpp` | `dequant_row` + `dot_f32` |
@@ -345,9 +345,9 @@ CI（`ci/config.json` profiles，详见 [CI 文档](ci.md)）：
 
 ## 10. 新增一种量化 dtype 的步骤
 
-1. `src/quant/quant.h`：`enum class Type` 加码，`name()` / `parse()` 加映射，
+1. `quant/quant.h`：`enum class Type` 加码，`name()` / `parse()` 加映射，
    在头注释补块布局与误差界；若是新块大小，新增常量。
-2. `src/quant/quant.cpp`：`nbytes()` 加分支；`quantize_f32` / `dequant_f32` 加编解码；
+2. `quant/quant.cpp`：`nbytes()` 加分支；`quantize_f32` / `dequant_f32` 加编解码；
    混合策略需同步 `kRank`（只对 K-quant 档位表生效）。
 3. `src/lmf/lmf.cpp`：`lmf_tensor_nbytes` 同步字节换算（两处必须一致）。
 4. `src/models/model_base.cpp`：`dtype_to_type` 加码，否则加载期会被判非法 dtype。

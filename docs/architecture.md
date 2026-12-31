@@ -15,16 +15,17 @@ duma/      L0 张量计算后端库：Tensor / Backend 抽象 / 算子 / KernelT
   src/state_manager.cpp  设备持久状态 / 上传回拷 / capture 生命周期
   src/metal/     Metal 后端 + gemv 内核
   src/cuda/      CUDA 后端 + 设备内核（gemv / forward / attention）
+graph/     L1 通用可校验图 IR（lhm_graph OBJECT 库，-I 根后按 graph/graph_ir.h 引用）：
+           graph_ir.h/.cpp 与 L1→L0 可选 lowering：lowering.h/.cpp
+quant/     量化标准与反量化内核（Q4_K / Q6_K / Q8_0 集中实现，lhm_quant OBJECT 库）：
+           quant.h/.cpp
 src/       头文件与实现同目录存放（-I src 后按 lmf/lmf.h 形式引用）
   lmf/         lmf 容器读写（mmap）：lmf.h + lmf.cpp
   tokenizer/   BPE 分词器（tokenizer.json，双风格自动探测）：tokenizer.h + tokenizer.cpp
   sampling/    采样器：greedy / temperature / top-k / top-p：sampler.h + sampler.cpp
-  graph/       L1 通用可校验图 IR（lhm_graph OBJECT 库）：graph_ir.h/.cpp
-               与 L1→L0 可选 lowering：lowering.h/.cpp
   kernels/     L0/L2 注册式 kernel、执行现场与能力入口（kernel_*.h /
                kernels_*.cpp），执行器 graph_exec.h/.cpp（host）与
                graph_exec_cuda.h/.cpp（设备图）
-  quant/       量化标准与反量化内核（Q4_K / Q6_K / Q8_0 集中实现）
   models/      模型注册器 + 模型基类 + 模型特有实现：model.h / model_registry.h /
                model_base.h + 各架构实现，通用算子拼装 ops/ops.h/.cpp
   runtime/     Engine：模型 + tokenizer + 采样 + 解码循环：engine.h + engine.cpp
@@ -52,7 +53,7 @@ unittests/ ctest 套件；tests/ 端到端脚本（run_tests.sh）
 |---|---|---|---|
 | L3 | 模型层（特有） | `parse_config` · 权重命名 · emit 层布局 IR · chat 模板 · 状态声明 | `src/models/<arch>/` |
 | L2 | 执行 / 运行时层（通用） | 由 IR + 能力表生成执行计划 · 投机解码 · 采样 · 内存预算 | `src/runtime/`、`src/speculative/`、`src/kernels/` |
-| L1 | 计算图 IR 层（通用） | 校验 · 拓扑 · liveness · lowering · decode/prefill 双图 · 零设备指针 | `src/graph/` |
+| L1 | 计算图 IR 层（通用） | 校验 · 拓扑 · liveness · lowering · decode/prefill 双图 · 零设备指针 | `graph/` |
 | L0 | 算子 / 后端层（通用） | `KernelTable: OpType × backend + capability` · `MemoryPlane` · capture | `duma/` |
 
 三个约束决定这套边界：算子粒度由 `KernelTable` 统一收敛，新增后端只注册
@@ -232,7 +233,7 @@ server 会把相对路径拼上 root 前缀，传完整相对路径会重复拼�
 ## 计算图执行模型
 
 **所有后端共用一张 decode 计算图**（`ComputeGraph`），差异只在执行器。
-图是可校验的 L1 IR（`src/graph/`，`lhm_graph` OBJECT 库），设备专用
+图是可校验的 L1 IR（`graph/`，`lhm_graph` OBJECT 库），设备专用
 信息完全不在 IR 里：`GraphNode` 只有 `TensorDesc`、`StateRef` 与 per-op
 类型化 attrs，物理内存与设备指针分别由 L0 `duma::MemoryPlane` 和
 `kernels::DeviceView` 承担。
@@ -283,7 +284,7 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
   未定义值）。`src/models/` 不再出现任何裸设备 API。
 - **两级词汇表 / `lower()`**：`OpType` 是图节点 IR 的 fused 粒度
   （保证 CUDA 整图录制 / Metal 融合 gemv 不被拆碎），`duma::OpCode` 是
-  L0 kernel 粒度；`src/graph/lowering.h` 提供可选
+  L0 kernel 粒度；`graph/lowering.h` 提供可选
   `lower(OpType) → vector<OpCode>` 粗粒度分解，供新后端与能力推导使用。
   CPU/Metal 仍走 `kernels::Plan` 的 fused kernel，不走 lowering；
   `GraphBuilder::finalize()` 用它校验图词汇表都有 L0 投影（无投影即失败）。

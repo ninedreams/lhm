@@ -168,7 +168,7 @@ attrs/op 不符、形状、重复写、in-place 别名、未定义输入/乱序�
 缺失/重复/非单调被拒）与 5 例正向（合法图 finalize、TensorDesc/稳定
 dump、liveness 压缩、中性 capture/launch API、clear 后重建）。
 `ci/check_layers.py` 的 `graph_no_device_api` 硬规则现在覆盖
-`src/graph/**`，保证 L1 不直连设备 API。图 IR 不改槽位布局：
+`graph/**`，保证 L1 不直连设备 API。图 IR 不改槽位布局：
 `lhm-graph-dump` 六份 golden（tiny 29 行 / gemma4 122 行 / qwen4 28 行 /
 qwen38 29 行 / muse_glimmer 65 行 / qwen35-4b 412 行）逐行一致，生产用
 `finalize(false)`，liveness 压缩只由单测显式开启。

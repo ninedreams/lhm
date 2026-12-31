@@ -489,7 +489,7 @@ kernel void gemv2_q6k(const device uint8_t* w1 [[buffer(0)]],
     }
 }
 
-// ---- 其余量化 dtype 的通用 gemv（布局见 src/quant/quant.cpp）------------
+// ---- 其余量化 dtype 的通用 gemv（布局见 quant/quant.cpp）------------
 // 说明：下列 helper 只计算本线程负责的元素点积（未归约），由 kernel
 // 用 simd_sum + threadgroup 共享内存合并 4 个 simd 组的结果。
 

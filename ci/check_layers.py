@@ -30,8 +30,8 @@ RULES = [
     },
     {
         "id": "graph_no_device_api",
-        "desc": "src/graph 通用 IR 层不得依赖具体设备 API",
-        "globs": ["src/graph/**/*.cpp", "src/graph/**/*.h"],
+        "desc": "graph/ 通用 IR 层不得依赖具体设备 API",
+        "globs": ["graph/**/*.cpp", "graph/**/*.h"],
         "pattern": r'duma/(?:cuda_|metal_)|alloc_dev|register_shared',
         "mode": "hard",
     },
@@ -102,14 +102,14 @@ RULES = [
     {
         "id": "graph_header_no_duma",
         "desc": "L1 图 IR 头文件不得直连 duma 设备 API（MemoryPlane 除外）",
-        "globs": ["src/graph/graph_ir.h", "src/graph/lowering.h"],
+        "globs": ["graph/graph_ir.h", "graph/lowering.h"],
         "pattern": r'duma/(?:cuda_|metal_)|alloc_dev|register_shared|gemv_dev',
         "mode": "hard",
     },
     {
         "id": "graph_api_no_backend_name",
         "desc": "图/执行器接口不得出现具体后端名",
-        "globs": ["src/graph/graph_ir.h", "src/kernels/graph_exec.h",
+        "globs": ["graph/graph_ir.h", "src/kernels/graph_exec.h",
                   "src/kernels/graph_exec_cuda.h"],
         "pattern": r'record_cuda_graph|launch_cuda_graph|backend_name\(|"(?:cuda|metal)"',
         "mode": "hard",
