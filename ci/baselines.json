@@ -313,6 +313,21 @@
         "default": {
           "max_tokens": 1024
         }
+      },
+      "muse-glimmer-1.5-30b": {
+        "default": {
+          "max_tokens": 1024
+        },
+        "backends": {
+          "cpu": {
+            "max_question_secs": 1200
+          }
+        }
+      },
+      "gemma4-26b-a4b-it": {
+        "default": {
+          "max_tokens": 1024
+        }
       }
     }
   }
