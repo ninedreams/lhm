@@ -37,13 +37,16 @@ python3 "$ROOT/tests/test_server_api.py" "$BUILD/lhm-server" "$FIX/tiny.lmf"
 
 echo "== 5/6 speculative decoding must be lossless (greedy: spec on/off byte-identical)"
 # prompt 内自我重复 -> prompt-lookup 草稿必命中，从而真正走进 verify/accept 分支。
-# spec 默认被 repeat_penalty>1 关掉，这里显式设 1.0 强制开启。
+# spec=true 强制开启投机：采样参数（temp/top_k/top_p/seed/repeat_penalty）
+# 全部失效，按 greedy 解码；因此 A 故意带非 greedy 采样参数与重复惩罚，
+# 输出仍必须与 B（spec=false, greedy）逐字一致。
 # 投机解码依赖主机侧状态快照：CUDA 设备驻留状态下自动关闭，因此显式
 # 指定 -device cpu，保证本用例在 CUDA 主机上同样验证 CPU 计算流程。
 REP='hello hello hello hello hello hello hello hello'
 for mx in 1 2 3 5 9 40; do
     A=$(printf '%s\nexit\n' "$REP" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
-        --temp 0 --max_new_tokens "$mx" --spec true --repeat_penalty 1.0 2>/dev/null || true)
+        --temp 0.9 --top_k 50 --top_p 0.95 --seed 123 --repeat_penalty 2.0 \
+        --max_new_tokens "$mx" --spec true 2>/dev/null || true)
     B=$(printf '%s\nexit\n' "$REP" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
         --temp 0 --max_new_tokens "$mx" --spec false --repeat_penalty 1.0 2>/dev/null || true)
     if [ "$A" != "$B" ]; then
@@ -63,7 +66,7 @@ rm -f "$BUILD_DIR"/spec_trace*.log
 # REP（hello x8）在 tiny 上生成的尾 gram 无更早出现（draft 不命中）；
 # "hello world" 的贪心输出自成重复模式，draft/verify 逐轮命中。
 printf '%s\nexit\n' "hello world" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
-    --temp 0 --max_new_tokens 40 --spec true --repeat_penalty 1.0 \
+    --max_new_tokens 40 --spec true \
     --log_level trace --log_file "$BUILD_DIR/spec_trace.log" >/dev/null 2>&1 || true
 TRACE_LOG=$(ls "$BUILD_DIR"/spec_trace*.log 2>/dev/null | head -1)
 [ -n "$TRACE_LOG" ] \
@@ -76,7 +79,21 @@ grep -Eq "spec: verify k=[1-9] accepted=" "$TRACE_LOG" \
     || { echo "FAIL: trace 无 'spec: verify'（验证未发生）"; exit 1; }
 echo "spec trace OK (active/draft/verify)"
 
-echo "speculative lossless OK (max_new 1..40, incl. mid-turn stop)"
+# 默认 spec=false：不传 -spec 时不得启用投机（日志应显示 disabled，trace 无 active=true）
+rm -f "$BUILD_DIR"/spec_default*.log
+printf '%s\nexit\n' "hello world" | "$BUILD/lhm-cli" -m "$FIX/tiny.lmf" -device cpu \
+    --max_new_tokens 6 --log_level trace \
+    --log_file "$BUILD_DIR/spec_default.log" >/dev/null 2>&1 || true
+DEF_LOG=$(ls "$BUILD_DIR"/spec_default*.log 2>/dev/null | head -1)
+[ -n "$DEF_LOG" ] \
+    || { echo "FAIL: 默认 spec trace 日志未生成"; exit 1; }
+grep -q "speculative decoding disabled" "$DEF_LOG" \
+    || { echo "FAIL: 默认（不传 -spec）未关闭投机解码"; exit 1; }
+grep -q "spec: active=true" "$DEF_LOG" \
+    && { echo "FAIL: 默认（不传 -spec）仍启用了投机解码"; exit 1; }
+echo "spec default off OK"
+
+echo "speculative lossless OK (spec=true forces greedy, sampling ignored; max_new 1..40, incl. mid-turn stop)"
 
 # L2 speculative 显式算法选择：模型无对应钩子时加载必须失败（不静默降级），
 # 显式 ngram 仍可用且与自动选择一致。

@@ -288,6 +288,11 @@ bool Engine::load(const Params& p) {
 
     sampler_ = Sampler(p.sample);
     speculative_   = p.speculative;
+    if (speculative_) {
+        LHM_WARN("engine: speculative decoding forced on (-spec true); "
+                 "greedy decode, sampling params (temp/top_k/top_p/seed/"
+                 "repeat_penalty) are ignored");
+    }
     spec_draft_len_ = std::max(1, p.spec_draft_len);
     spec_type_ = p.spec_type;
     pos_ = 0;
@@ -307,6 +312,13 @@ bool Engine::init_speculative_() {
     if (!speculative_) {
         LHM_INFO("engine: speculative decoding disabled");
         return true;
+    }
+    if (!model_->supports_speculative()) {
+        LHM_ERROR("engine: speculative decoding forced on (-spec true) but "
+                  "model '{}' does not support it (forward_all / state "
+                  "snapshot unavailable)",
+                  cfg_.arch);
+        return false;
     }
 
     const std::string& req = spec_type_;
@@ -472,21 +484,22 @@ std::vector<int> Engine::generate(
     }
 
     const SampleParams& sp = sampler_.params();
+    // 普通路径的采样/重复惩罚状态（spec=true 时采样参数全部失效，强制
+    // greedy；重复惩罚也不再施加，否则会破坏 argmax 验证的无损前提）。
     const bool greedy = sp.temperature <= 0.f;
-    // 重复惩罚启用时，greedy 不再是模型原始 logits 的 argmax，投机解码
-    // 的 argmax 验证前提被破坏，故此时关闭投机，走普通逐 token 解码。
     const bool rep_on = sp.repeat_penalty > 1.0f && sp.repeat_last_n > 0;
-    // 投机解码仅 greedy 生效（argmax 验证无损），且要求模型声明支持
-    // forward_all 批量验证 + 状态快照回退；算法与循环在 L2 speculative。
-    const bool spec_on = speculative_ && greedy && spec_draft_len_ >= 1
-                         && !rep_on && model_->supports_speculative()
+    // 投机解码：spec=true 时强制开启（忽略采样参数，greedy 验证）；模型
+    // 支持性已在 load 时校验，这里只防御运行态缺失。算法与循环在 L2。
+    const bool spec_on = speculative_ && spec_draft_len_ >= 1
+                         && model_->supports_speculative()
                          && drafter_ && spec_decoder_;
     // spec 生效标记进分统计（/health 透传；CI/回归据此断言投机真实跑过）
     last_stats_.spec_active = spec_on;
-    LHM_TRACE("spec: active={} (greedy={} rep_on={} supported={} "
-              "draft_len={} type={})",
-              spec_on, greedy, rep_on, model_->supports_speculative(),
-              spec_draft_len_, drafter_ ? drafter_->name() : "none");
+    LHM_TRACE("spec: active={} (forced={} supported={} draft_len={} "
+              "type={} sampling_ignored={})",
+              spec_on, speculative_, model_->supports_speculative(),
+              spec_draft_len_, drafter_ ? drafter_->name() : "none",
+              spec_on && (!greedy || rep_on));
     auto is_stop = [&](int t) {
         return t == tok_.eot_id() || t == tok_.im_end_id();
     };

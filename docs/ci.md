@@ -36,7 +36,7 @@ e2e
 - macOS（arm64 可直接测 Metal）、CMake ≥ 3.16、AppleClang ≥ 14、Python 3（仅标准库）。
 - git 子模块已拉取（googletest 等），见 `docs/build.md`。
 - 需要自动下载模型时安装 `huggingface_hub` 与 `modelscope`（提供 `hf` / `modelscope` CLI）；本机实测 `/Users/mac/env-python312/bin` 下可用。
-- 基准模型：配置成列表并按本机内存/显存自动二选一（`ci/config.json`）：可用容量（RAM 与 GPU 显存的较小值，macOS 统一内存按 RAM）`< memory_threshold_gb`（默认 24G），**或设备探测到的后端只有 `cpu`（无加速器，不论内存多大）**，用 `models`（默认 `qwen3.5-4b` + `gemma4-e2b-it`，2B 级别名 `gemma4-2b`）；`>= 24G` 且存在加速器后端（metal/cuda）用 `models_large_memory`（`muse-glimmer-1.5-30b`、`qwen3.8-27b`、`gemma4-26b-a4b-it`）。量化文件放 `~/.lhm/models/`，若已手工备好可完全离线运行；没备好权重的模型整组记 SKIP，不影响其它模型。`--memory-gb` 可覆盖探测值，`--model` 可点名任一模型集里的模型。
+- 基准模型：配置成列表并按本机内存/显存自动二选一（`ci/config.json`）：内存与显存均 `< memory_threshold_gb`（默认 24G，按 `max(RAM, VRAM)` 判定，macOS 统一内存按 RAM）**或设备探测到的后端只有 `cpu`（无加速器，不论内存多大）**，用 `models`（默认 `qwen3.5-4b` + `gemma4-e2b-it`，2B 级别名 `gemma4-2b`）；内存或显存任一 `>= 24G` 且存在加速器后端（metal/cuda）用 `models_large_memory`（`muse-glimmer-1.5-30b`、`qwen3.8-27b`、`gemma4-26b-a4b-it`）。**大模型档强制剔除 `cpu`**：即使 profile 的 `devices` 列表或 `--devices` 里写了 `cpu`，也只跑 `metal`/`cuda`（大模型 CPU 推理太慢，无意义）。量化文件放 `~/.lhm/models/`，若已手工备好可完全离线运行；没备好权重的模型整组记 SKIP，不影响其它模型。`--memory-gb` 可覆盖探测值，`--model` 可点名任一模型集里的模型。
 
 首次运行不需要预先 `cmake`：`ci.py` 的 `build` 阶段会自行 configure。
 
@@ -78,7 +78,7 @@ python3 ci/ci.py fetch --quant q6_k_m
 
 full 的 9 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s, q8_k`。
 
-**模型集按设备与内存/显存自动选择（五档一致）**：`ci.py` 每次运行都会探测可用容量 = `min(宿主机 RAM, GPU 显存)`（macOS 统一内存取 RAM；GPU 显存取 `nvidia-smi`，无则只看 RAM）与可用后端（`lhm-duma-smoke`）。**若探测到的后端只有 `cpu`（无 metal/cuda 加速器），不论内存多大都只跑默认小模型集**（`qwen3.5-4b` + `gemma4-e2b-it`）；否则可用容量 `< memory_threshold_gb`（默认 24G）跑 `defaults.models`，`>= 24G` 跑 `defaults.models_large_memory`（`muse-glimmer-1.5-30b`、`qwen3.8-27b`、`gemma4-26b-a4b-it`，各自 `quants` 限定为 `q4_k_m`）。`--dry-run` 会打印 `memory: ram=… vram=… usable=… threshold=… model_set=default|large`（CPU-only 时显示 `default(cpu-only)`）；`--memory-gb 16` 可本地模拟低内存档位，`--backends cpu` 可模拟 CPU-only 设备；profile 显式写了 `models` 时以 profile 为准。模型条目可配 `flags`（如 muse 的 `think/temp/top_k/top_p/seed`）覆盖该模型的启动 flags。
+**模型集按设备与内存/显存自动选择（五档一致）**：`ci.py` 每次运行都会探测 RAM 与 GPU 显存（macOS 统一内存取 RAM；GPU 显存取 `nvidia-smi`，无则只看 RAM）与可用后端（`lhm-duma-smoke`）。**若探测到的后端只有 `cpu`（无 metal/cuda 加速器），不论内存多大都只跑默认小模型集**（`qwen3.5-4b` + `gemma4-e2b-it`）；否则内存或显存任一 `>= memory_threshold_gb`（默认 24G，即 `max(RAM, VRAM)`）跑 `defaults.models_large_memory`（`muse-glimmer-1.5-30b`、`qwen3.8-27b`、`gemma4-26b-a4b-it`，各自 `quants` 限定为 `q4_k_m`），两者都 `< 24G` 跑 `defaults.models`。**大模型档下设备矩阵强制剔除 `cpu`**（即使 `devices` 列表或 `--devices` 写了 `cpu` 也只跑 metal/cuda；显式点名大模型集中的模型同样进入大模型档）。`--dry-run` 会打印 `memory: ram=… vram=… usable=… select=… threshold=… model_set=default|large`（CPU-only 时显示 `default(cpu-only)`）；`--memory-gb 16` 可本地模拟低内存档位，`--backends cpu` 可模拟 CPU-only 设备；profile 显式写了 `models` 时以 profile 为准。模型条目可配 `flags`（如 muse 的 `think/temp/top_k/top_p/seed`）覆盖该模型的启动 flags。
 
 矩阵规模 = `len(quants) × len(devices) × len(clients)` 个 model case，以及 `len(param_cases) × len(params_clients) × len(params_devices)` 个 params case（`params_devices` 默认 `["auto"]`，设备维长度为 1；`devices=auto` 设备维长度为 1，`all` 与列表按本机探测到的可用后端过滤后计数）：
 
@@ -247,9 +247,9 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 内置 10 个 case（见 `config.json:param_cases`）：`greedy_base`、`spec_once`、`multimodal`（`-multimodal=true`，输出须与 `greedy_base` 等价）、`greedy_spec_draft8`、`spec_stochastic`、`sampling_low/mid/high`（三档采样）、`nucleus_tight`、`topk1_argmax`。mid 跑 `greedy_base, spec_once, sampling_low, sampling_mid, multimodal`（5 个），high 跑 7 个（mid 的 5 个加 `greedy_spec_draft8, spec_stochastic`），full 跑全部 10 个。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）。
 
 server 与 cli 均支持 `-repeat_penalty` / `-repeat_last_n` 并下发
-`SampleParams`；`Engine::generate` 在 `rep_on` 为真时关闭 `spec_on`
-（greedy argmax 验证前提被破坏），cli/server 的 spec case 均通过
-`repeat_penalty=1.0` 生效。`GenStats` 的 `spec_active / spec_turns /
+`SampleParams`；`-spec` 默认 `false`，设为 `true` 时强制开启投机解码并
+忽略采样参数（greedy 验证），因此 cli/server 的 spec case 即使带
+`repeat_penalty`/`temp` 也真实生效。`GenStats` 的 `spec_active / spec_turns /
 spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 真实跑过（`tests/run_tests.sh` §5 含 trace 断言：`spec: active=true` +
 `spec: draft/verify` 逐轮出现）。
@@ -267,8 +267,8 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `models` | `[qwen3.5-4b, gemma4-e2b-it]` | **默认模型列表**（可用内存/显存 < 阈值时使用），每项见下表；`name` 决定 `<name>-<quant>.lmf` 命名 |
-| `models_large_memory` | `[muse-glimmer-1.5-30b, qwen3.8-27b, gemma4-26b-a4b-it]` | **大内存模型列表**（可用内存/显存 >= 且存在加速器后端时使用），字段同 `models` |
-| `memory_threshold_gb` | 24 | 内存/显存阈值（GiB）：可用容量 `<` 该值，或设备只有 `cpu` 后端时用 `models`；否则用 `models_large_memory` |
+| `models_large_memory` | `[muse-glimmer-1.5-30b, qwen3.8-27b, gemma4-26b-a4b-it]` | **大内存模型列表**（内存或显存任一 >= 阈值且存在加速器后端时使用；此档不跑 cpu），字段同 `models` |
+| `memory_threshold_gb` | 24 | 内存/显存阈值（GiB）：`max(RAM, VRAM) <` 该值，或设备只有 `cpu` 后端时用 `models`；否则用 `models_large_memory`（且设备矩阵剔除 cpu） |
 | `hf_probe_secs` | 3 | HF API 探测超时（逐模型探测） |
 | `models_dir` | `~/.lhm/models` | 量化模型、f16 源、下载源目录 |
 | `questions_file` | `ci/questions_bench.json` | 题集（相对仓库根或绝对路径） |
@@ -360,7 +360,7 @@ hf_reachable(3s, 该模型 hf_repo) ── 通 ─→ hf download --local-dir ~/
 | `--only a,b` | 覆盖 profile 的阶段列表 |
 | `--dry-run` | 只打印矩阵 |
 | `--profile NAME` / `LHM_CI_PROFILE` | 报告里的 profile 标签 |
-| `--model NAME[,NAME]` | 模型名过滤（默认按设备与内存/显存自动选 `models` 或 `models_large_memory`；设备只有 cpu 时始终用 `models`）；可点名任一模型集里的 name/alias；未在列表里的名字按临时实验处理，文件为 `<name>-<quant>.lmf` |
+| `--model NAME[,NAME]` | 模型名过滤（默认按设备与内存/显存自动选 `models` 或 `models_large_memory`；设备只有 cpu 时始终用 `models`）；可点名任一模型集里的 name/alias；点名大模型集中的模型会进入大模型档（不跑 cpu）；未在列表里的名字按临时实验处理，文件为 `<name>-<quant>.lmf` |
 | `--memory-gb N` | 覆盖探测到的可用内存/显存（GiB），用于模型集选择（本地模拟档位） |
 | `--model-path PATH` | 直接指定 .lmf（只能与单个模型搭配） |
 | `--quant q4_k_m,q6_k_m` | 量化矩阵 |
@@ -448,7 +448,7 @@ self-hosted runner 需要预置 4B f16 或可联网下载；装了 CUDA 时 `lhm
 | `[warn] 本次未采集到指标` | 基线定义了该后端指标但本次没跑（如无 CUDA 的机器上 cuda 指标），属预期 |
 | `cli 只解析到 X/Y 题` | cli 输出的统计块格式变化或中途异常；看 `ci/out/logs/model_*.txt` |
 | `题集只有 N 题，少于请求的 M 题` | `--questions` 超过题集长度，按题集上限运行并 WARN |
-| spec 组合与 `greedy_base` 输出等价但怀疑未启用投机 | §6.4 的已知缺口：server 的 `repeat_penalty=1.1` 会禁用 `spec_on` |
+| spec 组合输出与 `greedy_base` 等价但怀疑未启用投机 | 检查 `-spec true` 是否透传与模型是否支持投机（不支持时加载显式失败）；`/health.last_stats.spec_active` 应为 true |
 | `q6_k_m` 明显慢于 `q4_k_m` | 本机实测 metal 约 1.70 vs 8.0 tok/s，已按实测校准门槛；根因尚未排查 |
 | `--dry-run` 显示 `params cases=N` 但没跑 | 参数组合只在 `stages` 含 `params` 时执行；用 `--only params` |
 | `freeze/layers/*` FAIL | 新增了违反分层方向的 include 或 `case OpType`；先 `python3 ci/check_layers.py` 看命中文件，确认是有意收敛再 `--update-baseline` |

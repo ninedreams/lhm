@@ -54,10 +54,11 @@ public:
         bool multimodal = false;
 
         // ---- 投机解码（speculative decoding，L2 src/speculative）----
-        // 开启时：由模型钩子与 spec_type 选择草稿算法（见 spec::Method），
-        // 验证走 forward_all 批量图 + 状态快照回退；greedy（temperature
-        // <= 0）才生效，采样路径不受影响。
-        bool speculative   = true;
+        // 默认关闭。开启时强制走投机解码：由模型钩子与 spec_type 选择草稿
+        // 算法（见 spec::Method），验证走 forward_all 批量图 + 状态快照
+        // 回退；解码强制 greedy，采样参数（temperature/top_k/top_p/seed/
+        // repeat_penalty）全部失效。模型不支持或显式算法不可用时加载失败。
+        bool speculative   = false;
         int  spec_draft_len = 5;   // 每轮 draft 候选上限
         // 草稿算法：auto（默认：按模型钩子自动选择，当前无钩子时 ngram）/
         // ngram / mtp / dflash / dflash2。显式指定但模型未提供对应钩子
@@ -148,9 +149,9 @@ public:
             return gen_ms > 0 ? gen_tokens / (gen_ms / 1000.0) : 0;
         }
         // ---- 投机解码分统计 ---------------------------------------------
-        // spec_active：本次 generate 投机路径是否真正生效（greedy 且
-        // repeat_penalty 关闭且模型声明支持）；spec_turns/accepted：
-        // verify 轮数与被接受的 draft token 总数。/health 透传。
+        // spec_active：本次 generate 投机路径是否真正生效（开启且模型
+        // 支持、drafter/decoder 就绪）；spec_turns/accepted：verify 轮数与
+        // 被接受的 draft token 总数。/health 透传。
         bool    spec_active  = false;
         int64_t spec_turns   = 0;
         int64_t spec_accepted = 0;
@@ -247,7 +248,7 @@ private:
     // spec_accepted，随 last_stats_ 暴露给 CLI/Server/CI）。算法与循环
     // 全部在 L2 `src/speculative/`，Engine 只持 config / drafter / decoder。
     GenStats last_stats_;
-    bool speculative_  = true;
+    bool speculative_  = false;
     int  spec_draft_len_ = 5;
     std::string spec_type_ = "auto";
     spec::Config                       spec_cfg_;

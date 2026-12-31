@@ -60,8 +60,10 @@ DEFINE_bool(think, false,
             "support it)");
 
 // ---- 投机解码 ----
-DEFINE_bool(spec, true, "speculative decoding (greedy only; draft algorithm "
-                        "selected by -spec_type)");
+DEFINE_bool(spec, false,
+            "speculative decoding (default false; true forces greedy decode "
+            "and ignores sampling params; draft algorithm selected by "
+            "-spec_type)");
 DEFINE_int32(spec_draft_len, 5, "speculative decoding draft length (tokens per turn)");
 DEFINE_string(spec_type, "auto",
               "speculative draft algorithm: auto | ngram | mtp | dflash | "
