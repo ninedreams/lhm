@@ -1,5 +1,5 @@
 {
-  "_comment": "lhm CI 默认配置与多档 profile。命令行参数优先于 defaults，profile 覆盖 defaults。devices: 每档的待跑设备类型列表（支持 cuda / metal / cpu，运行时按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的跳过并告警）；auto 表示由引擎自动选后端，all 表示探测到的全部后端；命令行 --devices 可覆盖。clients: cli / server。models / models_large_memory: 模型列表（可扩展），按本机可用内存/显存自动二选一：内存或显存 < memory_threshold_gb，或探测到的后端只有 cpu（无加速器，不论内存多大）用 models，否则用 models_large_memory；每项 name/hf_repo/ms_repo，可选 aliases、enabled=false、quants=[...]（覆盖全局量化矩阵）、note；模型文件按 <name>-<quant>.lmf 命名。questions: 正整数或 \"all\"（题集全量，新增题目自动纳入）。",
+  "_comment": "lhm CI 默认配置与多档 profile。命令行参数优先于 defaults，profile 覆盖 defaults。devices: 每档的待跑设备类型列表（支持 cuda / metal / cpu，运行时按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的跳过并告警）；auto 表示由引擎自动选后端，all 表示探测到的全部后端；命令行 --devices 可覆盖。clients: cli / server。models / models_large_memory: 模型列表（可扩展），按本机可用内存/显存自动二选一：内存与显存都 < memory_threshold_gb（按 max(内存, 显存) 判定），或探测到的后端只有 cpu（无加速器，不论内存多大）用 models，否则用 models_large_memory；大模型档即使 devices 列表含 cpu 也只跑 metal/cuda（CPU 太慢，无意义）；每项 name/hf_repo/ms_repo，可选 aliases、enabled=false、quants=[...]（覆盖全局量化矩阵）、note；模型文件按 <name>-<quant>.lmf 命名。questions: 正整数或 \"all\"（题集全量，新增题目自动纳入）。",
   "defaults": {
     "memory_threshold_gb": 24,
     "models": [
@@ -118,7 +118,7 @@
     }
   },
   "param_cases": {
-    "_comment": "启动期 flags，逐 case 独立起进程。same_as = 输出须与参照 case 逐字一致；deterministic = 同 flags 重启两次一致；health = server 的 /health 参数快照校验。repeat_penalty 设为 1.0 才能让 greedy 投机解码真正生效（>1 时 rep_on 关闭 spec；cli 与 server 均支持）。",
+    "_comment": "启动期 flags，逐 case 独立起进程。same_as = 输出须与参照 case 逐字一致；deterministic = 同 flags 重启两次一致；health = server 的 /health 参数快照校验。spec 默认 false，设为 true 时强制开启投机解码并忽略采样参数（greedy 验证；cli 与 server 均支持）。",
     "greedy_base": {
       "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": false, "seed": 42, "repeat_penalty": 1.0}
     },
