@@ -133,6 +133,67 @@ def host_arch():
     return m or "unknown"
 
 
+def _host_ram_gb():
+    """宿主机物理内存（GiB）：macOS 用 hw.memsize，Linux 读 /proc/meminfo。"""
+    try:
+        if platform.system() == "Darwin":
+            rc, out = run_cmd(["sysctl", "-n", "hw.memsize"], timeout=10)
+            if rc == 0 and out.strip().isdigit():
+                return int(out.strip()) / float(1024 ** 3)
+        else:
+            m = re.search(r"MemTotal:\s+(\d+)\s+kB",
+                          Path("/proc/meminfo").read_text(encoding="utf-8"))
+            if m:
+                return int(m.group(1)) * 1024.0 / float(1024 ** 3)
+    except Exception:
+        pass
+    try:
+        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+                / float(1024 ** 3))
+    except Exception:
+        return None
+
+
+def _host_vram_gb():
+    """独立 GPU 显存（GiB）：有 nvidia-smi 时取各卡最大显存，否则 None。"""
+    try:
+        rc, out = run_cmd(["nvidia-smi", "--query-gpu=memory.total",
+                           "--format=csv,noheader,nounits"], timeout=5)
+        if rc == 0:
+            vals = []
+            for line in out.splitlines():
+                s = line.strip()
+                try:
+                    vals.append(float(s))
+                except ValueError:
+                    pass
+            if vals:
+                return max(vals) / 1024.0
+    except Exception:
+        pass
+    return None
+
+
+def detect_memory_gb(override=None):
+    """探测可用于模型选择的内存/显存容量（GiB）。
+
+    返回 {ram_gb, vram_gb, effective_gb, source}。统一内存（macOS）只有
+    ram；若检测到独立显存，可用容量取 min(ram, vram) —— 内存或显存任一
+    小于阈值都归入小模型档。override 用于命令行/本地模拟档位切换。
+    """
+    ram = _host_ram_gb()
+    vram = _host_vram_gb()
+    if override is not None:
+        return {"ram_gb": ram, "vram_gb": vram,
+                "effective_gb": float(override), "source": "override"}
+    cand = [x for x in (ram, vram) if x is not None]
+    eff = min(cand) if cand else None
+    src = "min(ram,vram)" if (ram is not None and vram is not None) else (
+        "ram" if ram is not None else ("vram" if vram is not None else "unknown"))
+    return {"ram_gb": ram, "vram_gb": vram,
+            "effective_gb": eff, "source": src}
+
+
 def ops_baseline_key(ops, backend, arch):
     """ops 判据段中该后端在当前架构下应使用的键。
 
@@ -149,6 +210,25 @@ def ops_baseline_key(ops, backend, arch):
     if backend in ops:
         return backend
     return None
+
+
+def probe_backends_quiet():
+    """不写报告的轻量后端探测（配置解析阶段用）。
+
+    返回探测到的后端名列表；smoke 二进制尚未构建或探测失败时返回 None
+    （表示未知，调用方按非 CPU-only 处理）。
+    """
+    if not (BIN / "lhm-duma-smoke").exists():
+        return None
+    rc, out = run_cmd([BIN / "lhm-duma-smoke"], timeout=60)
+    m = re.search(r"backends:([^)]*)\)", out)
+    names = m.group(1).split() if m else []
+    return names if rc == 0 and names else None
+
+
+def _cpu_only_backends(backends):
+    """探测到的后端只有 CPU（无 metal/cuda 等加速器）时返回 True。"""
+    return bool(backends) and all(b == "cpu" for b in backends)
 
 
 def detect_backends(rep):
@@ -272,7 +352,7 @@ STAGES = ["build", "ops", "model", "params"]
 # 复合入口：按顺序展开为多个阶段，配置取 config.json:profiles 中的同名 profile
 COMPOSITE_STEPS = {"benchmark": ["build", "ops"]}
 SERVER_FLAGS = {"temp", "top_k", "top_p", "spec", "spec_draft_len", "seed",
-                 "repeat_penalty", "repeat_last_n", "multimodal"}
+                 "repeat_penalty", "repeat_last_n", "multimodal", "think"}
 CLI_FLAGS = SERVER_FLAGS
 
 
@@ -285,6 +365,7 @@ def build_config(args):
     cfg.update({k: v for k, v in prof.items() if k != "_comment"})
     cfg["_tier"] = tier
     cfg["_cases"] = doc["param_cases"]
+    cfg["_models_explicit"] = "models" in prof   # profile 显式覆盖 models 时不按内存二选一
     overrides = {
         "models_dir": args.models_dir,
         "hf_probe_secs": args.hf_probe_secs, "questions_file": args.questions_file,
@@ -296,7 +377,10 @@ def build_config(args):
         if v is not None:
             cfg[k] = ([x.strip() for x in v.split(",") if x.strip()]
                       if k in ("quants", "clients", "param_cases", "params_clients") else v)
-    cfg["models"] = resolve_models(cfg, args)
+    cfg["_memory"] = detect_memory_gb(args.memory_gb)
+    backends_hint = ([b.strip() for b in args.backends.split(",") if b.strip()]
+                     if args.backends else probe_backends_quiet())
+    cfg["models"] = resolve_models(cfg, args, backends_hint)
     if args.model_path:
         cfg["_model_path"] = str(Path(args.model_path).expanduser().resolve())
         if len(cfg["models"]) != 1:
@@ -329,17 +413,7 @@ def build_config(args):
     return cfg
 
 
-def resolve_models(cfg, args):
-    """把配置里的 models 列表 + 命令行覆盖解析成最终选中列表。
-
-    优先级：--model（过滤/临时新增）> config.json 的 models 列表。
-    每项归一化成 {name, hf_repo, ms_repo, quants?}；enabled=false 的条目
-    默认不跑（保留在配置里当文档），显式 --model 点名仍可启用。
-    """
-    raw = cfg.get("models")
-    if not raw:   # 兼容旧的单模型写法 {"model": "...", "hf_repo": "..."}
-        raw = [{"name": cfg.get("model", "qwen3.5-4b"),
-                "hf_repo": cfg.get("hf_repo"), "ms_repo": cfg.get("ms_repo")}]
+def _norm_model_specs(raw, args):
     specs = []
     for m in raw:
         m = dict(m)
@@ -354,12 +428,50 @@ def resolve_models(cfg, args):
                 "_note": m.get("note", "")}
         if m.get("quants"):
             spec["quants"] = [str(q) for q in m["quants"]]
+        if m.get("flags"):
+            spec["flags"] = dict(m["flags"])
         specs.append(spec)
+    return specs
+
+
+def resolve_models(cfg, args, backends=None):
+    """把配置里的 models 列表 + 命令行覆盖解析成最终选中列表。
+
+    模型集按本机设备与可用内存/显存自动二选一：effective_gb（ram 与 vram
+    的较小值）>= memory_threshold_gb 且存在加速器后端（backends 不只是
+    cpu）时用 models_large_memory；否则（内存/显存不足，或设备只有 CPU，
+    不论内存多大）用 models。profile 显式写了 models 时尊重 profile。
+
+    优先级：--model（过滤/临时新增，可点名任一模型集里的 name/alias）>
+    自动选中的模型集。每项归一化成 {name, hf_repo, ms_repo, quants?}；
+    enabled=false 的条目默认不跑（保留在配置里当文档），显式 --model
+    点名仍可启用。
+    """
+    base_raw = cfg.get("models")
+    if not base_raw:   # 兼容旧的单模型写法 {"model": "...", "hf_repo": "..."}
+        base_raw = [{"name": cfg.get("model", "qwen3.5-4b"),
+                     "hf_repo": cfg.get("hf_repo"), "ms_repo": cfg.get("ms_repo")}]
+    large_raw = cfg.get("models_large_memory") or []
+    base_specs = _norm_model_specs(base_raw, args)
+    large_specs = _norm_model_specs(large_raw, args)
+    cfg["_model_sets"] = {"default": base_specs, "large": large_specs}
+    mem = cfg.get("_memory") or {}
+    threshold = float(cfg.get("memory_threshold_gb", 24) or 24)
+    eff = mem.get("effective_gb")
+    cpu_only = _cpu_only_backends(backends)
+    want_large_by_mem = bool(large_specs) and eff is not None and eff >= threshold
+    use_large = (not cfg.get("_models_explicit") and want_large_by_mem
+                 and not cpu_only)
+    cfg["_model_set"] = "large" if use_large else "default"
+    cfg["_model_set_reason"] = ("cpu-only" if (cpu_only and want_large_by_mem
+                                               and not cfg.get("_models_explicit"))
+                                else "")
+    chosen = large_specs if use_large else base_specs
     if args.model:
         want = [x.strip() for x in args.model.split(",") if x.strip()]
         by_name = {}
-        for sp in specs:                      # name 与 aliases 都能点名
-            by_name[sp["name"]] = sp
+        for sp in base_specs + large_specs:   # name 与 aliases 都能点名
+            by_name.setdefault(sp["name"], sp)
             for a in sp.get("aliases", []):
                 by_name.setdefault(a, sp)
         picked = []
@@ -374,11 +486,31 @@ def resolve_models(cfg, args):
                            "ms_repo": args.ms_repo or w,
                            "enabled": True, "_note": "命令行临时模型"})
         return picked
-    picked = [sp for sp in specs if sp["enabled"]]
+    picked = [sp for sp in chosen if sp["enabled"]]
     if not picked:
         raise SystemExit("config.json: models 列表里没有启用的模型"
                          "（enabled 全为 false，或至少配一项）")
     return picked
+
+
+def reselect_models_for_backends(cfg, args, backends):
+    """后端探测晚于配置解析时（如首次 build 后 smoke 才出现）的兜底：
+
+    若探测结果只有 CPU 而此前按内存选了大模型集（且未显式 --model /
+    profile 显式 models / --model-path），回退到默认小模型集。
+    """
+    if args.model or cfg.get("_models_explicit") or cfg.get("_model_path"):
+        return False
+    if not _cpu_only_backends(backends) or cfg.get("_model_set") != "large":
+        return False
+    base = (cfg.get("_model_sets") or {}).get("default") or []
+    picked = [sp for sp in base if sp["enabled"]]
+    if not picked:
+        return False
+    cfg["models"] = picked
+    cfg["_model_set"] = "default"
+    cfg["_model_set_reason"] = "cpu-only"
+    return True
 
 
 def model_quants(cfg, spec):
@@ -1024,9 +1156,11 @@ def select_questions(qs, n, balanced=False):
 
 
 def run_model_case(rep, cfg, baselines, mname, model, quant, dev, client,
-                   questions, update, model_names=None):
+                   questions, update, model_names=None, extra_flags=None):
     label = "%s/%s/%s/%s" % (mname, quant, dev, client)
     flags = base_flags(cfg)
+    if extra_flags:
+        flags.update(extra_flags)   # 模型条目级附加 flags（如 muse 的 think）
     # auto 不预设具体后端：先取模型/默认门槛，启动后再按实际后端细化
     lim = model_limits(baselines, mname, dev, quant)
     max_tokens = lim["max_tokens"]
@@ -1111,7 +1245,7 @@ def step_model(rep, cfg, baselines, backends, update, model_names=None):
                 for client in cfg["clients"]:
                     run_model_case(rep, cfg, baselines, spec["name"], model,
                                    quant, dev, client, questions, update,
-                                   model_names)
+                                   model_names, spec.get("flags"))
 
 
 # ---------------------------------------------------------------------------
@@ -1188,8 +1322,19 @@ def step_params(rep, cfg, backends):
 def print_matrix(cfg, backends, rep=None):
     devs = resolve_devices(cfg, backends, rep)
     qs = load_json(cfg["questions_file"])
+    mem = cfg.get("_memory") or {}
+    thr = float(cfg.get("memory_threshold_gb", 24) or 24)
+    fmt_gb = lambda v: "?" if v is None else "%.1fGB" % v
+    reason = cfg.get("_model_set_reason")
+    model_set = cfg.get("_model_set", "default") + (
+        "(%s)" % reason if reason else "")
     print("arch=%s  tier=%s  stages=%s" %
           (host_arch(), cfg["_tier"], ",".join(cfg["stages"])))
+    print("memory: ram=%s vram=%s usable=%s(%s)  threshold=%.0fGB  "
+          "model_set=%s" %
+          (fmt_gb(mem.get("ram_gb")), fmt_gb(mem.get("vram_gb")),
+           fmt_gb(mem.get("effective_gb")), mem.get("source") or "unknown",
+           thr, model_set))
     print("models=%s" % ", ".join(
         "%s[hf=%s ms=%s quants=%s]" % (sp["name"], sp.get("hf_repo") or "-",
                                        sp.get("ms_repo") or "-",
@@ -1225,10 +1370,14 @@ def main():
     ap.add_argument("--tier", choices=TIERS, help="单阶段执行时取哪一档的配置")
     ap.add_argument("--only", help="覆盖 profile 的阶段列表，逗号分隔")
     ap.add_argument("--model",
-                    help="模型名过滤（逗号分隔或重复给；默认用 ci/config.json 的 "
-                         "models 列表，含 qwen3.5-4b / gemma4-e2b-it）。"
-                         "name 与 aliases（如 gemma4-2b）都能点名；"
-                         "未在列表里的名字按临时实验处理（文件 <name>-<quant>.lmf）")
+                    help="模型名过滤（逗号分隔或重复给；默认按内存/显存自动选 "
+                         "models 或 models_large_memory 列表；name 与 aliases "
+                         "都能点名，如 gemma4-2b / muse-glimmer / qwen3.8 / "
+                         "gemma4-26b；未在列表里的名字按临时实验处理"
+                         "（文件 <name>-<quant>.lmf）")
+    ap.add_argument("--memory-gb", type=float,
+                    help="覆盖探测到的可用内存/显存容量（GiB），用于模型集选择"
+                         "（< memory_threshold_gb 用小模型集，否则用大模型集）")
     ap.add_argument("--model-path", help="直接指定 .lmf，跳过命名/量化解析")
     ap.add_argument("--quant", help="量化矩阵，逗号分隔")
     ap.add_argument("--clients", help="cli,server")
@@ -1276,6 +1425,8 @@ def main():
     # 本流程包含 build 时延后到编译完成后再探测，避免首次运行误报告警。
     if backends is None and (BIN / "lhm-duma-smoke").exists():
         backends = detect_backends(rep)
+    if reselect_models_for_backends(cfg, args, backends or []):
+        model_names = [sp["name"] for sp in cfg["models"]]
     if args.step == "backends":
         backends = backends or detect_backends(rep)
         print(" ".join(backends))
@@ -1297,6 +1448,8 @@ def main():
             continue
         if backends is None:
             backends = detect_backends(rep)
+            if reselect_models_for_backends(cfg, args, backends):
+                model_names = [sp["name"] for sp in cfg["models"]]
         if s == "ops":
             judge_ops(rep, baselines, backends, args.update_baseline,
                       args.ops_samples, model_names)

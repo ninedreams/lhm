@@ -36,7 +36,7 @@ e2e
 - macOS（arm64 可直接测 Metal）、CMake ≥ 3.16、AppleClang ≥ 14、Python 3（仅标准库）。
 - git 子模块已拉取（googletest 等），见 `docs/build.md`。
 - 需要自动下载模型时安装 `huggingface_hub` 与 `modelscope`（提供 `hf` / `modelscope` CLI）；本机实测 `/Users/mac/env-python312/bin` 下可用。
-- 基准模型：配置成列表，默认 `qwen3.5-4b` + `gemma4-e2b-it`（2B 级，别名 `gemma4-2b`）两个（`ci/config.json` 的 `models`），量化文件放 `~/.lhm/models/`。若已手工备好，可完全离线运行；没备好权重的模型整组记 SKIP，不影响其它模型。
+- 基准模型：配置成列表并按本机内存/显存自动二选一（`ci/config.json`）：可用容量（RAM 与 GPU 显存的较小值，macOS 统一内存按 RAM）`< memory_threshold_gb`（默认 24G），**或设备探测到的后端只有 `cpu`（无加速器，不论内存多大）**，用 `models`（默认 `qwen3.5-4b` + `gemma4-e2b-it`，2B 级别名 `gemma4-2b`）；`>= 24G` 且存在加速器后端（metal/cuda）用 `models_large_memory`（`muse-glimmer-1.5-30b`、`qwen3.8-27b`、`gemma4-26b-a4b-it`）。量化文件放 `~/.lhm/models/`，若已手工备好可完全离线运行；没备好权重的模型整组记 SKIP，不影响其它模型。`--memory-gb` 可覆盖探测值，`--model` 可点名任一模型集里的模型。
 
 首次运行不需要预先 `cmake`：`ci.py` 的 `build` 阶段会自行 configure。
 
@@ -77,6 +77,8 @@ python3 ci/ci.py fetch --quant q6_k_m
 | `full` | build, ops, model, params | cli, server | 9 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 10 个 | 是 |
 
 full 的 9 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s, q8_k`。
+
+**模型集按设备与内存/显存自动选择（五档一致）**：`ci.py` 每次运行都会探测可用容量 = `min(宿主机 RAM, GPU 显存)`（macOS 统一内存取 RAM；GPU 显存取 `nvidia-smi`，无则只看 RAM）与可用后端（`lhm-duma-smoke`）。**若探测到的后端只有 `cpu`（无 metal/cuda 加速器），不论内存多大都只跑默认小模型集**（`qwen3.5-4b` + `gemma4-e2b-it`）；否则可用容量 `< memory_threshold_gb`（默认 24G）跑 `defaults.models`，`>= 24G` 跑 `defaults.models_large_memory`（`muse-glimmer-1.5-30b`、`qwen3.8-27b`、`gemma4-26b-a4b-it`，各自 `quants` 限定为 `q4_k_m`）。`--dry-run` 会打印 `memory: ram=… vram=… usable=… threshold=… model_set=default|large`（CPU-only 时显示 `default(cpu-only)`）；`--memory-gb 16` 可本地模拟低内存档位，`--backends cpu` 可模拟 CPU-only 设备；profile 显式写了 `models` 时以 profile 为准。模型条目可配 `flags`（如 muse 的 `think/temp/top_k/top_p/seed`）覆盖该模型的启动 flags。
 
 矩阵规模 = `len(quants) × len(devices) × len(clients)` 个 model case，以及 `len(param_cases) × len(params_clients) × len(params_devices)` 个 params case（`params_devices` 默认 `["auto"]`，设备维长度为 1；`devices=auto` 设备维长度为 1，`all` 与列表按本机探测到的可用后端过滤后计数）：
 
@@ -264,7 +266,9 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `models` | `[qwen3.5-4b, gemma4-e2b-it]` | **模型列表**（可扩展），每项见下表；`name` 决定 `<name>-<quant>.lmf` 命名 |
+| `models` | `[qwen3.5-4b, gemma4-e2b-it]` | **默认模型列表**（可用内存/显存 < 阈值时使用），每项见下表；`name` 决定 `<name>-<quant>.lmf` 命名 |
+| `models_large_memory` | `[muse-glimmer-1.5-30b, qwen3.8-27b, gemma4-26b-a4b-it]` | **大内存模型列表**（可用内存/显存 >= 且存在加速器后端时使用），字段同 `models` |
+| `memory_threshold_gb` | 24 | 内存/显存阈值（GiB）：可用容量 `<` 该值，或设备只有 `cpu` 后端时用 `models`；否则用 `models_large_memory` |
 | `hf_probe_secs` | 3 | HF API 探测超时（逐模型探测） |
 | `models_dir` | `~/.lhm/models` | 量化模型、f16 源、下载源目录 |
 | `questions_file` | `ci/questions_bench.json` | 题集（相对仓库根或绝对路径） |
@@ -285,6 +289,7 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 | `ms_repo` | 二选一 | ModelScope 仓库 id（HF 不可达时回退） |
 | `enabled` | 否 | 默认 true；置 false 保留条目不跑（显式 `--model` 点名仍生效） |
 | `quants` | 否 | 该模型的量化子集，与全局 `quants` 取交集；配了就在该模型上覆盖档位差异 |
+| `flags` | 否 | 该模型专用的启动 flags 覆盖（如 `think` / `temp` / `top_k` / `top_p` / `seed`），与 `base_flags` 合并后下发 CLI/server |
 | `note` | 否 | 纯说明，便于以后扩展时读得懂 |
 
 扩展示例（加第三个模型只加一条，不需要改代码）：
@@ -307,7 +312,7 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 - `model.default`：`min_decode_tps=1.0`、`max_question_secs=600`、`min_pass_ratio=0.6`、`max_tokens=256`。
 - `model.backends.<name>`：覆盖 default，当前 cpu（1.0 tok/s / 600s / 256）、metal（4.0 / 240 / 384）、cuda（15.0 / 90 / 384）。
 - `model.quant_tps_factor.<quant>`：吞吐门槛系数，例如 q6_k_m=0.7、q2_k_m=1.6。
-- `model.per_model.<name>`：按模型的额外门槛覆盖（`default` / `backends`），用于 4B 与 2B 差别过大时单独设限；当前为空。
+- `model.per_model.<name>`：按模型的额外门槛覆盖（`default` / `backends`），用于 4B 与 2B 差别过大时单独设限；当前为 gemma4-e2b-it（max_tokens=1024）、gemma4-26b-a4b-it（max_tokens=1024，长回答 512 会被截断）与 muse-glimmer-1.5-30b（max_tokens=1024、cpu max_question_secs=1200）。
 - `model.calibrated[模型名][backend][quant]`：实测固化值，`min_decode_tps` / `measured_median_tps` / `calibrated`。**按模型分层**——4B 与 2B 的 tok/s 不在一个量级，混用会让小模型的实测值把大模型的门槛拉歪。
 
 限值优先级：`calibrated[模型][后端][量化]` > `per_model` > `default × 后端覆盖 × 量化系数`。即先按后端与量化估算，再被实测校准值整体覆盖。当前已校准 `qwen3.5-4b` 的 `metal/q4_k_m=6.39`、`metal/q6_k_m=1.36`；`gemma4-e2b-it` 尚未校准（走估算值，首轮 `--update-baseline` 后落盘）。旧版扁平结构（`calibrated[backend][quant]`）在读取时自动迁移到列表第一个模型名下，无需手工改历史提交。
@@ -355,7 +360,8 @@ hf_reachable(3s, 该模型 hf_repo) ── 通 ─→ hf download --local-dir ~/
 | `--only a,b` | 覆盖 profile 的阶段列表 |
 | `--dry-run` | 只打印矩阵 |
 | `--profile NAME` / `LHM_CI_PROFILE` | 报告里的 profile 标签 |
-| `--model NAME[,NAME]` | 模型名过滤（默认用 `config.json` 的 `models` 列表）；未在列表里的名字按临时实验处理，文件为 `<name>-<quant>.lmf` |
+| `--model NAME[,NAME]` | 模型名过滤（默认按设备与内存/显存自动选 `models` 或 `models_large_memory`；设备只有 cpu 时始终用 `models`）；可点名任一模型集里的 name/alias；未在列表里的名字按临时实验处理，文件为 `<name>-<quant>.lmf` |
+| `--memory-gb N` | 覆盖探测到的可用内存/显存（GiB），用于模型集选择（本地模拟档位） |
 | `--model-path PATH` | 直接指定 .lmf（只能与单个模型搭配） |
 | `--quant q4_k_m,q6_k_m` | 量化矩阵 |
 | `--clients cli,server` | 模型矩阵客户端 |

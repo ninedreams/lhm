@@ -1,6 +1,7 @@
 {
-  "_comment": "lhm CI 默认配置与多档 profile。命令行参数优先于 defaults，profile 覆盖 defaults。devices: 每档的待跑设备类型列表（支持 cuda / metal / cpu，运行时按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的跳过并告警）；auto 表示由引擎自动选后端，all 表示探测到的全部后端；命令行 --devices 可覆盖。clients: cli / server。models: 模型列表（可扩展），每项 name/hf_repo/ms_repo，可选 aliases、enabled=false、quants=[...]（覆盖全局量化矩阵）、note；模型文件按 <name>-<quant>.lmf 命名。questions: 正整数或 \"all\"（题集全量，新增题目自动纳入）。",
+  "_comment": "lhm CI 默认配置与多档 profile。命令行参数优先于 defaults，profile 覆盖 defaults。devices: 每档的待跑设备类型列表（支持 cuda / metal / cpu，运行时按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的跳过并告警）；auto 表示由引擎自动选后端，all 表示探测到的全部后端；命令行 --devices 可覆盖。clients: cli / server。models / models_large_memory: 模型列表（可扩展），按本机可用内存/显存自动二选一：内存或显存 < memory_threshold_gb，或探测到的后端只有 cpu（无加速器，不论内存多大）用 models，否则用 models_large_memory；每项 name/hf_repo/ms_repo，可选 aliases、enabled=false、quants=[...]（覆盖全局量化矩阵）、note；模型文件按 <name>-<quant>.lmf 命名。questions: 正整数或 \"all\"（题集全量，新增题目自动纳入）。",
   "defaults": {
+    "memory_threshold_gb": 24,
     "models": [
       { "name": "qwen3.5-4b",
         "hf_repo": "Qwen/Qwen3.5-4B",
@@ -11,6 +12,27 @@
         "hf_repo": "google/gemma-4-E2B-it",
         "ms_repo": "google/gemma-4-E2B-it",
         "note": "2B 级（E2B）变体；name 与 walkthrough 产出的 gemma4-e2b-it-<quant>.lmf 一致，gemma4-2b 走 aliases。换尺寸（E4B/27B）复制这一项改名即可" }
+    ],
+    "models_large_memory": [
+      { "name": "muse-glimmer-1.5-30b",
+        "aliases": ["muse-glimmer", "muse-glimmer-1.5", "muse"],
+        "hf_repo": "meta-models/Muse-Glimmer-1.5-30B",
+        "ms_repo": "meta-models/Muse-Glimmer-1.5-30B",
+        "quants": ["q4_k_m"],
+        "flags": { "think": true, "temp": 0.7, "top_k": 20, "top_p": 0.8, "seed": 42 },
+        "note": "30B 大模型（>=24G 内存/显存档）：sliding/full 混合注意力 + NoPE full 层 + 门控注意力；思考段默认隐藏会判空输出，故 CI 开启 -think，并用官方推荐采样避免 greedy 复读退化" },
+      { "name": "qwen3.8-27b",
+        "aliases": ["qwen3.8", "qwen38"],
+        "hf_repo": "Qwen/Qwen3.8-27B",
+        "ms_repo": "Qwen/Qwen3.8-27B",
+        "quants": ["q4_k_m"],
+        "note": "27B 大模型（>=24G 档）：Qwen3.5 家族（swish 门控 + partial RoPE + 视觉塔）" },
+      { "name": "gemma4-26b-a4b-it",
+        "aliases": ["gemma4-26b", "gemma4-26b-a4b"],
+        "hf_repo": "google/gemma-4-26B-A4B-it",
+        "ms_repo": "google/gemma-4-26B-A4B-it",
+        "quants": ["q4_k_m"],
+        "note": "26B-A4B MoE 大模型（>=24G 档）：Gemma4 异构 KV heads + k_eq_v + MoE 专家块" }
     ],
     "hf_probe_secs": 3,
     "models_dir": "~/.lhm/models",
