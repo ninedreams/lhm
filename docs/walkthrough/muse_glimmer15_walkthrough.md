@@ -1,7 +1,8 @@
-# Muse Glimmer 1.5 完整流程：下载 → 转换/量化 lmf → 运行（文本栈）
+# Muse Glimmer 1.5 完整流程：下载 → 转换/量化 lmf → 运行（文本 + 多模态）
 
-本文给出 Muse Glimmer 1.5 文本栈从零开始的完整流程：下载官方权重，
-转换为 lmf（可选一步量化），用 `lhm-cli` / `lhm-server` 本地推理。
+本文给出 Muse Glimmer 1.5 从零开始的完整流程：下载官方权重，转换为 lmf
+（可选一步量化），用 `lhm-cli` / `lhm-server` 本地推理。文本栈与视觉塔
+（图片 / 视频）均已实现；多模态用法见第 7 节。
 
 ```
 ModelScope/HF 下载      lhm-safetensors2lmf        lhm-quantize
@@ -30,7 +31,7 @@ Muse Glimmer 1.5 权重 ─►  f16 lmf（内嵌 tokenizer） ─►  Q4_K_M lmf
 | KV cache | 每层独立（无跨层共享），按位置覆写、无递推状态 → 投机解码快照/回退天然安全 |
 | 输出协议 | ATEM（`<|start|>` / `<|message|>` / `<|eot|>` 等），`to=self` 为私有推理、默认隐藏；`-think` 开启时显示 |
 | 后端 | **无设备执行器**：支持 `cpu` / `metal`；`-device cuda` 显式失败，`auto` 自动跳过 CUDA |
-| 已支持部分 | 文本栈；HF 的 DFlash drafter（`MuseGlimmerAssistantModel`）尚未支持，转换器显式拒绝 |
+| 已支持部分 | 文本栈 + 视觉塔（图片 / 视频；无音频塔）；HF 的 DFlash drafter（`MuseGlimmerAssistantModel`）尚未支持，转换器显式拒绝 |
 
 架构要点与权重名约定详见 `src/models/muse-glimmer/muse_glimmer15.h` 头注释。
 
@@ -100,12 +101,19 @@ MODEL_DIR=models/Muse-Glimmer-1.5
 
 ```bash
 ./build/bin/lhm-safetensors-quantize $MODEL_DIR models/muse-glimmer-1.5-q4_k_m.lmf \
-    -q q4_k_m -min_elems 4096
+    -q q4_k_m -min_elems 4096 \
+    -keep vision_tower,vision_adapter,vision_projection
 ```
 
 产物与「先 `lhm-safetensors2lmf` 再 `lhm-quantize`」语义等价，完成后直接跳到第 5 节运行；
 `-max_mem_mb` / `-keep` / `-dtype` 等参数见
 [docs/walkthrough/qwen35_4b_walkthrough.md §2.1](qwen35_4b_walkthrough.md)。
+
+> **视觉塔不要量化（`-keep vision_tower,vision_adapter,vision_projection`）**：
+> 视觉塔为 50 层深层残差栈，q4_k 量化噪声会逐层放大。实测视觉塔整体
+> q4_k 化后视觉 embedding 与 HF bf16 参考的余弦相似度仅 ~0.968
+> （相对误差 ~0.25）；保持 bf16 后余弦 0.999999、相对误差 ~2e-5。
+> 该 `-keep` 产物约 19.85 GiB（纯 q4_k_m 约 17.3 GiB）。
 
 ---
 
@@ -182,3 +190,42 @@ ctest --test-dir build -R muse_glimmer
 
 另外 `ci/check_graph.py` 冻结了该 fixture 的计算图 golden
 （`ci/golden/graph_muse_glimmer_f32.txt`）。
+
+多模态另有 `tests/tiny_e2e/tiny_muse_glimmer_mm.lmf`（`make_tiny_muse_glimmer.py`
+生成，带微型视觉塔），单测 `MuseGlimmerMm.*` 覆盖能力声明、prompt 展开、
+视觉编码输出形状、embedding 注入 prefill 与缺省关闭行为。
+
+---
+
+## 7. 多模态（图片 / 视频）
+
+视觉塔实现位于 `src/models/muse-glimmer/muse_glimmer_mm.{h,cpp}`，结构与
+HF `MuseGlimmerVisionModel` 对齐：
+
+- `patch_embedder`：Linear(`patch_temporal*3*patch² -> 1536`) + 学习式
+  `position_embedding_table`（bilinear align_corners=False、padding zeros）；
+- `ln_pre` → 50 层窗口/全注意力混合 encoder（窗口按 `pos_emb_height` 个
+  patch 像素滑动；axial 2D RoPE；LayerNorm eps 1e-5；gelu erf）→ `ln_post`；
+- `pixel_shuffle`（merge 2×2，通道外层布局）→ `vision_adapter`（fc1/fc2
+  + gelu）→ `vision_projection` → 无权重 RMSNorm；
+- 预处理：Lanczos 抗锯齿缩放 + `smart_resize`（factor = patch×merge，
+  图像 `max_image_tokens=4096`、视频每帧 `max_video_frame_tokens=256`、
+  fps=2 `num_frames` 上限；本地视频帧数默认再夹到 32 帧，lmf KV
+  `vision.video_max_frames` 可覆盖）。
+
+Prompt 协议：图片 = `<|image_start|>` + `<|patch|>×N` + `<|image_end|>`；
+视频 = `<|vid_start|>` + 每组 `Time: {ts:.1f}s` + `<|video|>×tokens_per_group`
++ `<|vid_frame_separator|>`（末组 `<|vid_end|>`）。音频无塔，显式不支持。
+
+运行（CLI / server 均需 `-multimodal`）：
+
+```bash
+printf '/image images/2026-12-30_20.39.01.png\ndescribe this image in one sentence.\n' | \
+  ./build/bin/lhm-cli -m models/muse-glimmer-1.5-q4_k_m.lmf \
+      -multimodal=true -device metal -think -max_new_tokens 80
+```
+
+视觉塔在 CPU 上计算：实测图片 952×672 → 816 token 约 97 秒；视频
+`videos/270941_medium.mp4`（分片 MP4，解码抽帧后 12 帧 / 6 个 temporal
+组 / 1512 token）约 136 秒，decode ~16 tok/s。视频按采样帧数线性增长
+（本地默认 32 帧上限即出于此保护）。

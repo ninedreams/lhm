@@ -642,10 +642,18 @@ bool Engine::build_parts_prompt(const std::vector<media::ContentPart>& parts,
             LHM_ERROR("chat: {}", last_error_);
             return false;
         }
-        user_text += model_->media_span_prefix(p.kind);
-        for (int t = 0; t < n; ++t) user_text += ph;
-        user_text += model_->media_span_suffix(p.kind);
-        spans.push_back({n, ph, (int)i});
+        MediaPrompt mp;
+        if (!model_->build_media_prompt(p, mp) || mp.spans.empty()) {
+            last_error_ = std::string("arch '") + cfg_.arch +
+                          "' failed to expand " + kind_name(p.kind) +
+                          " prompt";
+            LHM_ERROR("chat: {}", last_error_);
+            return false;
+        }
+        user_text += mp.text;
+        for (const auto& sp : mp.spans)
+            spans.push_back({sp.token_count, sp.placeholder, (int)i,
+                             sp.row_offset});
     }
     return true;
 }
@@ -771,31 +779,45 @@ std::string Engine::chat(const std::vector<media::ContentPart>& parts,
     }
 
     // ---- 4) 媒体 -> embedding（L3 编码器）--------------------------
-    std::vector<std::vector<float>> vecs(media_spans.size());
+    // 同一媒体段可能拆成多个占位子 span（如视频每帧组一段），编码只做
+    // 一次，再按 row_offset 切片注入。
+    std::vector<int> part_slot(parts.size(), -1);
     std::vector<media::ContentPart> media_parts;
-    media_parts.reserve(media_spans.size());
-    for (const auto& ms : media_spans)
-        media_parts.push_back(parts[(size_t)ms.part_index]);
-    if (!model_->encode_media(media_parts, vecs)) {
+    for (const auto& ms : media_spans) {
+        const size_t pi = (size_t)ms.part_index;
+        if (part_slot[pi] < 0) {
+            part_slot[pi] = (int)media_parts.size();
+            media_parts.push_back(parts[pi]);
+        }
+    }
+    std::vector<std::vector<float>> vecs;
+    if (!model_->encode_media(media_parts, vecs) ||
+        vecs.size() != media_parts.size()) {
         last_error_ = "media encoding failed (arch '" + cfg_.arch + "')";
         LHM_ERROR("chat: {}", last_error_);
         return text;
     }
     const int hidden = cfg_.hidden_size;
     for (size_t m = 0; m < media_spans.size(); ++m) {
-        if ((int)vecs[m].size() !=
-            media_spans[m].n_tok * hidden) {
-            last_error_ = "media embedding size mismatch (" +
-                          std::to_string(vecs[m].size()) + " != " +
-                          std::to_string(media_spans[m].n_tok) + "x" +
-                          std::to_string(hidden) + ")";
+        const int u = part_slot[(size_t)media_spans[m].part_index];
+        const int total_rows =
+            vecs[(size_t)u].size() / (size_t)std::max(1, hidden);
+        const int r0 = media_spans[m].row_offset;
+        const int rn = media_spans[m].n_tok;
+        if (r0 < 0 || rn <= 0 || r0 + rn > total_rows) {
+            last_error_ = "media embedding slice out of range (" +
+                          std::to_string(r0) + "+" +
+                          std::to_string(rn) + " > " +
+                          std::to_string(total_rows) + ")";
             LHM_ERROR("chat: {}", last_error_);
             return text;
         }
-        spans[m].embeddings = std::move(vecs[m]);
+        const float* src = vecs[(size_t)u].data() +
+                           (size_t)r0 * (size_t)hidden;
+        spans[m].embeddings.assign(src, src + (size_t)rn * (size_t)hidden);
     }
-    LHM_INFO("chat: multimodal prompt {} tokens, {} media segment(s)",
-             ids.size(), media_spans.size());
+    LHM_INFO("chat: multimodal prompt {} tokens, {} media part(s) / {} "
+             "span(s)", ids.size(), media_parts.size(), media_spans.size());
 
     // ---- 5) 生成（generate 内 prefill 注入后即清）-------------------
     auto emit = [&](const std::string& piece) {

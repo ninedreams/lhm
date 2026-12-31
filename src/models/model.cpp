@@ -71,6 +71,20 @@ std::unique_ptr<Model::StreamFilter> Model::make_think_tag_filter(
     return std::make_unique<ThinkTagFilter>(start_in_think);
 }
 
+bool Model::build_media_prompt(const media::ContentPart& part,
+                               MediaPrompt& out) const {
+    out = MediaPrompt{};
+    const int n = media_token_count(part);
+    if (n <= 0) return false;
+    const std::string ph = media_placeholder(part.kind);
+    if (ph.empty()) return false;
+    out.text = media_span_prefix(part.kind);
+    for (int i = 0; i < n; ++i) out.text += ph;
+    out.text += media_span_suffix(part.kind);
+    out.spans.push_back(MediaEmbSpan{ph, n, 0});
+    return true;
+}
+
 ModelConfig Model::parse_config(const LmfReader& lmf) const {
     ModelConfig c;
     int64_t     v = 0;

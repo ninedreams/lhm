@@ -444,6 +444,105 @@ void resize_bicubic_antialias(const float* src, int sw, int sh, int C,
     }
 }
 
+namespace {
+// Lanczos-3 核
+inline float lanczos3_kernel(float x) {
+    constexpr float kPi = 3.14159265358979323846f;
+    x = std::fabs(x);
+    if (x < 1e-7f) return 1.f;
+    if (x >= 3.f) return 0.f;
+    const float px = kPi * x;
+    return (std::sin(px) / px) * (std::sin(px / 3.f) / (px / 3.f));
+}
+
+AxisWeights build_axis_weights_lanczos(int in, int out) {
+    AxisWeights aw;
+    const double scale = (double)in / (double)out;
+    const double filter_scale = std::max(1.0, scale);
+    const double support = 3.0 * filter_scale;
+    aw.left.resize((size_t)out);
+    aw.count.resize((size_t)out);
+    aw.off.resize((size_t)out + 1, 0);
+    for (int i = 0; i < out; ++i) {
+        const double center = scale * ((double)i + 0.5) - 0.5;
+        const int l = (int)std::ceil(center - support);
+        const int r = (int)std::floor(center + support);
+        const int n = r - l + 1;
+        aw.left[(size_t)i] = l;
+        aw.count[(size_t)i] = n;
+        aw.off[(size_t)i + 1] = aw.off[(size_t)i] + n;
+    }
+    aw.w.resize((size_t)aw.off.back());
+    for (int i = 0; i < out; ++i) {
+        const double center = scale * ((double)i + 0.5) - 0.5;
+        const int l = aw.left[(size_t)i];
+        const int n = aw.count[(size_t)i];
+        double sum = 0.0;
+        float* w = aw.w.data() + aw.off[(size_t)i];
+        for (int k = 0; k < n; ++k) {
+            const double d = ((double)(l + k) - center) / filter_scale;
+            w[k] = lanczos3_kernel((float)d);
+            sum += w[k];
+        }
+        if (sum != 0.0)
+            for (int k = 0; k < n; ++k) w[k] = (float)(w[k] / sum);
+    }
+    return aw;
+}
+} // namespace
+
+void resize_lanczos_antialias(const float* src, int sw, int sh, int C,
+                              int dw, int dh, std::vector<float>& out) {
+    out.assign((size_t)C * (size_t)dw * (size_t)dh, 0.f);
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || C <= 0) return;
+    if (sw == dw && sh == dh) {
+        std::memcpy(out.data(), src, out.size() * sizeof(float));
+        return;
+    }
+    const AxisWeights wx = build_axis_weights_lanczos(sw, dw);
+    const AxisWeights wy = build_axis_weights_lanczos(sh, dh);
+    std::vector<float> tmp((size_t)C * (size_t)sh * (size_t)dw, 0.f);
+    for (int c = 0; c < C; ++c) {
+        for (int y = 0; y < sh; ++y) {
+            const float* srow =
+                src + ((size_t)c * (size_t)sh + (size_t)y) * (size_t)sw;
+            float* trow = tmp.data() +
+                          ((size_t)c * (size_t)sh + (size_t)y) * (size_t)dw;
+            for (int x = 0; x < dw; ++x) {
+                const int l = wx.left[(size_t)x];
+                const int n = wx.count[(size_t)x];
+                const float* w = wx.w.data() + wx.off[(size_t)x];
+                double acc = 0.0;
+                for (int k = 0; k < n; ++k) {
+                    const int sx = std::min(sw - 1, std::max(0, l + k));
+                    acc += (double)w[k] * (double)srow[sx];
+                }
+                trow[x] = (float)acc;
+            }
+        }
+    }
+    for (int c = 0; c < C; ++c) {
+        for (int y = 0; y < dh; ++y) {
+            const int l = wy.left[(size_t)y];
+            const int n = wy.count[(size_t)y];
+            const float* w = wy.w.data() + wy.off[(size_t)y];
+            float* orow =
+                out.data() + ((size_t)c * (size_t)dh + (size_t)y) * (size_t)dw;
+            for (int x = 0; x < dw; ++x) {
+                double acc = 0.0;
+                for (int k = 0; k < n; ++k) {
+                    const int sy = std::min(sh - 1, std::max(0, l + k));
+                    acc += (double)w[k] *
+                           (double)tmp[((size_t)c * (size_t)sh + (size_t)sy) *
+                                           (size_t)dw +
+                                       (size_t)x];
+                }
+                orow[x] = (float)acc;
+            }
+        }
+    }
+}
+
 void normalize_chw(const uint8_t* rgb, int w, int h, const float mean[3],
                    const float stdv[3], std::vector<float>& out) {
     const size_t plane = (size_t)w * h;

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "lmf/lmf.h"
+#include "media/media.h"
 #include "models/model.h"
 #include "models/model_registry.h"
 
@@ -18,23 +19,50 @@ using namespace lhm;
 namespace {
 
 const char* kFixture = LHM_TEST_FIXTURE_DIR "/tiny_muse_glimmer.lmf";
+const char* kMmFixture = LHM_TEST_FIXTURE_DIR "/tiny_muse_glimmer_mm.lmf";
 
 struct Loaded {
     LmfReader              lmf;
     std::unique_ptr<Model> model;
     bool                   ok = false;
 
-    explicit Loaded(const char* path = kFixture) {
+    explicit Loaded(const char* path = kFixture, bool multimodal = true) {
         lmf.open(path);
         const std::string arch = parse_arch(lmf);
         if (arch.empty()) return;
         model = ModelRegistry::instance().create(arch);
         if (!model) return;
-        const ModelConfig cfg = model->parse_config(lmf);
+        ModelConfig cfg = model->parse_config(lmf);
+        cfg.multimodal = multimodal;
         if (!model->init(cfg, "cpu")) return;
         ok = model->load_weights(lmf);
     }
 };
+
+media::ContentPart make_image_part(int w, int h) {
+    media::ContentPart p = media::ContentPart::make_image({});
+    p.image().w = w;
+    p.image().h = h;
+    p.image().rgb.assign((size_t)w * h * 3, 128);
+    for (size_t i = 0; i < p.image().rgb.size(); ++i)
+        p.image().rgb[i] = (uint8_t)((i * 37 + 11) % 256);
+    return p;
+}
+
+media::ContentPart make_video_part(int w, int h, int nframes) {
+    media::ContentPart p = media::ContentPart::make_video({});
+    p.video().fps = 2.0;
+    for (int f = 0; f < nframes; ++f) {
+        media::Image im;
+        im.w = w;
+        im.h = h;
+        im.rgb.assign((size_t)w * h * 3, 0);
+        for (size_t i = 0; i < im.rgb.size(); ++i)
+            im.rgb[i] = (uint8_t)((i * 13 + f * 29) % 256);
+        p.video().frames.push_back(std::move(im));
+    }
+    return p;
+}
 
 } // namespace
 
@@ -251,4 +279,156 @@ TEST(MuseGlimmer, AtemFilterHandlesSplitMarkers) {
     for (char ch : stream) out += f->feed(std::string(1, ch));
     out += f->flush();
     EXPECT_EQ(out, "hi ");
+}
+
+// ---------------------------------------------------------------------------
+// 多模态（Muse Glimmer 1.5 视觉塔 / prompt 展开 / prefill 注入）
+// ---------------------------------------------------------------------------
+TEST(MuseGlimmerMm, DisabledWhenMultimodalFalse) {
+    Loaded L(kMmFixture, /*multimodal=*/false);
+    ASSERT_TRUE(L.ok);
+    EXPECT_FALSE(L.model->supports_multimodal());
+    EXPECT_FALSE(L.model->supports_media(media::ContentPart::Kind::Image));
+    EXPECT_FALSE(L.model->supports_media(media::ContentPart::Kind::Video));
+    EXPECT_EQ(L.model->media_token_count(make_image_part(16, 16)), -1);
+    std::vector<std::vector<float>> vecs;
+    EXPECT_FALSE(L.model->encode_media({make_image_part(16, 16)}, vecs));
+}
+
+TEST(MuseGlimmerMm, CapabilitiesAndPrompts) {
+    Loaded L(kMmFixture);
+    ASSERT_TRUE(L.ok);
+    EXPECT_TRUE(L.model->supports_multimodal());
+    using K = media::ContentPart::Kind;
+    EXPECT_TRUE(L.model->supports_media(K::Image));
+    EXPECT_TRUE(L.model->supports_media(K::Video));
+    EXPECT_FALSE(L.model->supports_media(K::Audio));
+    EXPECT_EQ(L.model->media_placeholder(K::Image), "<|patch|>");
+    EXPECT_EQ(L.model->media_span_prefix(K::Image), "<|image_start|>");
+    EXPECT_EQ(L.model->media_span_suffix(K::Image), "<|image_end|>");
+    EXPECT_EQ(L.model->max_media_parts(), 4);
+
+    // 16x16 图 → factor=patch*merge=4 → 4x4 patch 网格 → merge 2x2 → 4 token?
+    // patch=2 → 8x8 patch 网格 → merged 4x4 = 16 token（预算 16）。
+    const media::ContentPart img = make_image_part(16, 16);
+    EXPECT_EQ(L.model->media_token_count(img), 16);
+    MediaPrompt mp;
+    ASSERT_TRUE(L.model->build_media_prompt(img, mp));
+    std::string expect_img = "<|image_start|>";
+    for (int i = 0; i < 16; ++i) expect_img += "<|patch|>";
+    expect_img += "<|image_end|>";
+    EXPECT_EQ(mp.text, expect_img);
+    EXPECT_EQ(mp.spans.size(), 1u);
+    EXPECT_EQ(mp.spans[0].placeholder, "<|patch|>");
+    EXPECT_EQ(mp.spans[0].token_count, 16);
+    EXPECT_EQ(mp.spans[0].row_offset, 0);
+
+    // 视频：16x16、4 帧、fps=2 → 全采样 4 帧 → grid_t=2 组 × 16 token
+    const media::ContentPart vid = make_video_part(16, 16, 4);
+    EXPECT_EQ(L.model->media_token_count(vid), 32);
+    MediaPrompt vp;
+    ASSERT_TRUE(L.model->build_media_prompt(vid, vp));
+    ASSERT_EQ(vp.spans.size(), 2u);
+    EXPECT_EQ(vp.spans[0].token_count, 16);
+    EXPECT_EQ(vp.spans[1].token_count, 16);
+    EXPECT_EQ(vp.spans[1].row_offset, 16);
+    EXPECT_EQ(vp.text.rfind("<|vid_start|>Time: 0.0s<|video|>", 0), 0u);
+    EXPECT_NE(vp.text.find("<|vid_frame_separator|>Time: 1.0s"), 
+              std::string::npos);
+    EXPECT_EQ(vp.text.substr(vp.text.size() - 11), "<|vid_end|>");
+}
+
+TEST(MuseGlimmerMm, EncodeMediaShapesFinite) {
+    Loaded L(kMmFixture);
+    ASSERT_TRUE(L.ok);
+    const int H = L.model->parse_config(L.lmf).hidden_size;
+    std::vector<std::vector<float>> vecs;
+    const media::ContentPart img = make_image_part(16, 16);
+    ASSERT_TRUE(L.model->encode_media({img}, vecs));
+    ASSERT_EQ(vecs.size(), 1u);
+    ASSERT_EQ(vecs[0].size(), (size_t)16 * (size_t)H);
+    for (float x : vecs[0]) EXPECT_TRUE(std::isfinite(x));
+
+    const media::ContentPart vid = make_video_part(16, 16, 4);
+    std::vector<std::vector<float>> vvecs;
+    ASSERT_TRUE(L.model->encode_media({vid}, vvecs));
+    ASSERT_EQ(vvecs.size(), 1u);
+    ASSERT_EQ(vvecs[0].size(), (size_t)32 * (size_t)H);
+    for (float x : vvecs[0]) EXPECT_TRUE(std::isfinite(x));
+}
+
+// prefill 注入路径：token id 被 override 行替换（替换后的 logits 与
+// 原 token id 无关）；批量（>8 token）与逐 token 路径一致；span 未命中显式失败。
+TEST(MuseGlimmerMm, EmbeddingInjectionPath) {
+    Loaded L(kMmFixture);
+    ASSERT_TRUE(L.ok);
+    const int V = L.model->vocab_size();
+    const int H = L.model->parse_config(L.lmf).hidden_size;
+
+    auto vec = [&](float base) {
+        std::vector<float> e((size_t)H);
+        for (int i = 0; i < H; ++i)
+            e[(size_t)i] = base + 0.01f * (float)i;
+        return e;
+    };
+    PrecomputedEmb pe;
+    pe.token_start = 2;
+    pe.embeddings = vec(0.3f);
+
+    auto run_with_injection = [&](const std::vector<int>& toks) {
+        L.model->reset_state();
+        L.model->set_input_embeddings({pe});
+        return L.model->forward(toks, 0);
+    };
+
+    // 长度 12（>8 → 走批量层栈图），注入在 span 内 token 2：
+    // 替换 token 2 的 token id 不影响输出
+    std::vector<int> a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::vector<int> b = a;
+    b[2] = 7;
+    auto la = run_with_injection(a);
+    auto lb = run_with_injection(b);
+    ASSERT_EQ((int)la.size(), V);
+    ASSERT_EQ((int)lb.size(), V);
+    for (int i = 0; i < V; ++i) EXPECT_FLOAT_EQ(la[(size_t)i], lb[(size_t)i]);
+
+    // 无注入时结果不同
+    L.model->reset_state();
+    L.model->clear_input_embeddings();
+    auto plain = L.model->forward(a, 0);
+    ASSERT_EQ((int)plain.size(), V);
+    double diff = 0.0;
+    for (int i = 0; i < V; ++i)
+        diff = std::max(diff, (double)std::fabs(la[(size_t)i] -
+                                               plain[(size_t)i]));
+    EXPECT_GT(diff, 1e-4);
+
+    // 注入替换 token embedding：若同时注入完整向量（每 token 不同），
+    // 修改被替换位置的 token id 仍应一致（单 token 逐 decode 路径）
+    L.model->reset_state();
+    std::vector<int> short_toks = {1, 2, 3};
+    PrecomputedEmb pe0;
+    pe0.token_start = 1;
+    pe0.embeddings = vec(-0.2f);
+    const std::vector<float> row2 = vec(0.17f);
+    pe0.embeddings.insert(pe0.embeddings.end(), row2.begin(),
+                          row2.end());   // 覆盖下标 1..2 两行
+    L.model->set_input_embeddings({pe0});
+    auto s1 = L.model->forward(short_toks, 4);
+
+    L.model->reset_state();
+    std::vector<int> short_toks2 = {1, 2, 9};
+    L.model->set_input_embeddings({pe0});
+    auto s2 = L.model->forward(short_toks2, 4);
+    ASSERT_EQ((int)s1.size(), V);
+    ASSERT_EQ((int)s2.size(), V);
+    for (int i = 0; i < V; ++i) EXPECT_FLOAT_EQ(s1[(size_t)i], s2[(size_t)i]);
+
+    // span 未命中（超出 tokens 长度）→ forward 显式失败返回空
+    L.model->reset_state();
+    PrecomputedEmb bad;
+    bad.token_start = 5;
+    bad.embeddings = vec(0.1f);
+    L.model->set_input_embeddings({bad});
+    EXPECT_TRUE(L.model->forward({1, 2}, 0).empty());
 }

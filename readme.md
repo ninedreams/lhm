@@ -16,6 +16,7 @@
 | `qwen3.5` | Qwen3.5 | 混合架构：full-attention + Gated DeltaNet 线性注意力，支持 think 模式 |
 | `qwen3.8` / `qwen38_vl` | Qwen3.8 | Qwen3.5 架构家族（`output_gate_type=swish`、partial RoPE、reasoning_effort 模板），支持 think 模式与视觉塔 |
 | `gemma4` / `gemma4_text` | Gemma4 | 文本 / 多模态模型 |
+| `muse_glimmer` | Muse Glimmer 1.5 | sliding/full 混合注意力 + NoPE + gated attention，支持 think 模式与视觉塔（图像 / 视频） |
 
 详见 [支持的模型与推荐参数](docs/models.md)。
 

@@ -353,6 +353,25 @@ TEST(MediaVideo, Mp4LoadByPath) {
     EXPECT_EQ(v.frames.size(), 3u);
 }
 
+TEST(MediaVideo, Mp4FragmentedH264ThreeFrames) {
+    // 分片 MP4（moov stbl 为空表，样本由 moof/traf/tfhd+trun 描述）
+    std::vector<uint8_t> raw, ref_raw;
+    ASSERT_TRUE(load_fixture("tiny_avc_fmp4.mp4", raw));
+    ASSERT_TRUE(load_fixture("tiny_avc.mp4", ref_raw));
+    Video       v, ref;
+    std::string err;
+    ASSERT_TRUE(decode_video(raw.data(), raw.size(), 16, v, &err)) << err;
+    ASSERT_TRUE(decode_video(ref_raw.data(), ref_raw.size(), 16, ref, &err))
+        << err;
+    ASSERT_EQ(v.frames.size(), ref.frames.size());
+    EXPECT_NEAR(v.fps, ref.fps, 1e-6);
+    for (size_t f = 0; f < v.frames.size(); ++f) {
+        EXPECT_EQ(v.frames[f].w, ref.frames[f].w);
+        EXPECT_EQ(v.frames[f].h, ref.frames[f].h);
+        EXPECT_EQ(v.frames[f].rgb, ref.frames[f].rgb);
+    }
+}
+
 // ---- base64 / 预处理 ----------------------------------------------------------
 
 TEST(MediaBase64, Roundtrip) {
@@ -402,6 +421,30 @@ TEST(MediaPreprocess, ResizeBilinearAndNormalize) {
     EXPECT_NEAR(chw[0], (200.f / 255.f - 0.5f) / 0.5f, 1e-6);
     EXPECT_NEAR(chw[4], (100.f / 255.f - 0.5f) / 0.5f, 1e-6);   // G 平面
     EXPECT_NEAR(chw[8], (50.f / 255.f - 0.5f) / 0.5f, 1e-6);    // B 平面
+}
+
+TEST(MediaPreprocess, ResizeLanczosAntialias) {
+    // 常量图任意放大/缩小应保持常量，输出布局为 CHW
+    const int sw = 3, sh = 2;
+    std::vector<float> src((size_t)3 * sw * sh);
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < sw * sh; ++i)
+            src[(size_t)c * sw * sh + i] = 0.25f * (float)(c + 1);
+    std::vector<float> dst;
+    resize_lanczos_antialias(src.data(), sw, sh, 3, 6, 4, dst);
+    ASSERT_EQ(dst.size(), (size_t)3 * 6 * 4);
+    for (int c = 0; c < 3; ++c) {
+        const float want = 0.25f * (float)(c + 1);
+        for (int i = 0; i < 6 * 4; ++i)
+            EXPECT_NEAR(dst[(size_t)c * 6 * 4 + i], want, 1e-4f);
+    }
+    // 缩小：1x1 中心冲激在 2x2 平均中能量守恒（无负振铃溢出）
+    std::vector<float> small;
+    resize_lanczos_antialias(src.data(), sw, sh, 3, 1, 1, small);
+    ASSERT_EQ(small.size(), 3u);
+    EXPECT_NEAR(small[0], 0.25f, 1e-4f);
+    EXPECT_NEAR(small[1], 0.50f, 1e-4f);
+    EXPECT_NEAR(small[2], 0.75f, 1e-4f);
 }
 
 // ---- 畸形输入回归（内存安全）----------------------------------------------
@@ -748,4 +791,46 @@ TEST(MediaRobust, Mp4MalformedSampleTablesRejected) {
             put_be32(raw, stsc + 12, 5);              // entry[0].first_chunk
         },
         "first_chunk out of range");
+}
+
+TEST(MediaRobust, Mp4FragmentedMalformedRejected) {
+    std::vector<uint8_t> base;
+    ASSERT_TRUE(load_fixture("tiny_avc_fmp4.mp4", base));
+
+    auto expect_rejected =
+        [&](const char* what,
+            const std::function<void(std::vector<uint8_t>&)>& mutate,
+            const char* needle) {
+            std::vector<uint8_t> raw = base;
+            mutate(raw);
+            Video       v;
+            std::string err;
+            EXPECT_FALSE(decode_video(raw.data(), raw.size(), 16, v, &err))
+                << what;
+            EXPECT_NE(err.find(needle), std::string::npos)
+                << what << ": " << err;
+            EXPECT_TRUE(v.frames.empty()) << what;
+        };
+
+    // trun data_offset 越出文件边界
+    expect_rejected(
+        "trun data_offset out of bounds",
+        [&](std::vector<uint8_t>& raw) {
+            const size_t trun = find_tag(raw, "trun");
+            ASSERT_NE(trun, std::string::npos);
+            // tag 位于 box 头 +4：version/flags 在 tag+4，sample_count 在
+            // tag+8，data_offset 在 tag+12（trun flags 含 data-offset）
+            put_be32(raw, trun + 12, 0x10000000u);
+        },
+        "out of file bounds");
+
+    // trun sample_count 超过文件字节数（分配炸弹防护）
+    expect_rejected(
+        "trun sample count bomb",
+        [&](std::vector<uint8_t>& raw) {
+            const size_t trun = find_tag(raw, "trun");
+            ASSERT_NE(trun, std::string::npos);
+            put_be32(raw, trun + 8, 0xFFFFFFFFu);
+        },
+        "sample count");
 }
