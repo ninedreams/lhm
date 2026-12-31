@@ -153,6 +153,10 @@ struct DeltaNetArgs {
     float eps = 1e-5f;
     int   a_off = 0, b_off = 0;
     int   z_sigmoid = 0;        // 0 = silu（Qwen3.5），1 = sigmoid（Qwen4）
+    // 批量 prefill（n>1）：各缓冲按 token 行连续布局，行跨度（元素数）
+    // 为 qkv_row/z_row/a_row/b_row。n==1 时忽略（单 token 语义不变）。
+    int    n = 1;
+    size_t qkv_row = 0, z_row = 0, a_row = 0, b_row = 0;
 };
 bool deltanet_step(const DeltaNetArgs& args);
 
@@ -183,6 +187,13 @@ struct AttnArgs {
     int   window = 0;
     int   q_gate = 1, plain_norm = 0, v_norm = 0, write_kv = 1;
     int   ctx_pos = 0;      // 当前 token 位置（0-based）
+    // 批量 prefill（n>1）：qbuf/kbuf/vbuf/out/out_gate 按 token 行连续布局，
+    // 行跨度（元素数）q_row/kv_row/o_row/og_row；rope_cos/sin 每 token 前进
+    // rope_stride 个 float（0 = 所有 token 共用同一表）。内核一次编排放完
+    // n 个 token 的 Q 预处理 / KV 写入 / 因果注意力打分与门控输出。
+    int    n = 1;
+    size_t q_row = 0, kv_row = 0, o_row = 0, og_row = 0;
+    size_t rope_stride = 0;
 };
 bool attention_decode(const AttnArgs& args);
 

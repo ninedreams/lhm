@@ -469,7 +469,7 @@ const ExtensionOp kExtMoeFfn = {
     {OpCode::GEMV, OpCode::SOFTMAX, OpCode::GEMV, OpCode::SILU,
      OpCode::MUL, OpCode::GEMV, OpCode::ADD, OpCode::MUL},
     false, StateKind::None, 1, 1, true,
-    &check_moe, &k_moe, nullptr, &dump_moe, &clone_as<MoeParams>,
+    &check_moe, &k_moe, nullptr, &dump_moe, &clone_as<MoeParams>, true,
 };
 const ExtensionOp kExtPleStep = {
     "PleStep",

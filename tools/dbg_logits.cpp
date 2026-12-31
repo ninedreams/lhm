@@ -47,6 +47,7 @@ int main(int argc, char** argv) {
     std::string model_path, backend = "cpu";
     std::vector<int> seq{10, 11, 5, 7, 22, 10, 11, 5, 7, 22, 10, 11};
     int n_last = 3;
+    bool multimodal = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "-m") && i + 1 < argc) model_path = argv[++i];
         else if (!std::strcmp(argv[i], "-device") && i + 1 < argc)
@@ -55,6 +56,7 @@ int main(int argc, char** argv) {
             seq = parse_seq(argv[++i]);
         else if (!std::strcmp(argv[i], "-n_last") && i + 1 < argc)
             n_last = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "-multimodal")) multimodal = true;
     }
     if (model_path.empty()) {
         std::fprintf(stderr, "usage: lhm-dbg-logits -m model.lmf "
@@ -69,7 +71,11 @@ int main(int argc, char** argv) {
     }
     auto model = ModelRegistry::instance().create(parse_arch(lmf));
     if (!model) { std::fprintf(stderr, "no model for arch\n"); return 1; }
-    const ModelConfig cfg = model->parse_config(lmf);
+    ModelConfig cfg = model->parse_config(lmf);
+    cfg.multimodal = multimodal;   // 默认与 lhm-cli 一致：不加载视觉塔
+    // 本工具只跑短序列：像 engine 的 fit_ctx 一样压小上下文，避免按模型
+    // 原生 max_ctx 分配超大 KV cache（大模型在 Metal 上会 Insufficient Memory）。
+    if (cfg.max_ctx > 512) cfg.max_ctx = 512;
     if (!model->init(cfg, backend)) { std::fprintf(stderr, "init failed\n"); return 1; }
     if (!model->load_weights(lmf)) { std::fprintf(stderr, "load failed\n"); return 1; }
 

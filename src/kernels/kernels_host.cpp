@@ -153,7 +153,9 @@ bool k_gemm(void* v) {
     if (!gemm_dispatch(c, *p.weight, in(c, 0), p.n, out(c, 0), p.fast_batch))
         return false;
     // 批量 LMHead：logit_scale（Muse Glimmer output_multiplier）+ softcap
+    // （以下在 CPU 侧逐元素改写 Y，先等挂起 GPU 批量 GEMM 写完输出）。
     if (p.logit_scale != 1.f || p.softcap > 0.f) {
+        duma::metal::flush();
         float* Y = out(c, 0);
         const int64_t total = (int64_t)p.n * (int64_t)p.weight->rows;
         for (int64_t i = 0; i < total; ++i) {
@@ -175,6 +177,43 @@ bool k_attention_decode(void* v) {
     // 节点 rope 表在 n>1 时按 token 连续（stride 2*half：cos|sin）；
     // 未提供节点表时退回执行上下文的逐位置表（单 token 语义）。
     const bool node_rope = p.rope_cos != nullptr;
+    // 批量 prefill（Metal）：n>1 时走批量设备内核，一次编排放完 n 个 token
+    // 的 Q 预处理 / KV 写入 / 因果打分+门控（不再逐 token 发射多组内核）。
+    if (c.backend == duma::BackendKind::Metal && n > 1) {
+        duma::metal::AttnArgs a;
+        a.qbuf = in(c, 0);
+        a.kbuf = in(c, 1);
+        a.vbuf = in(c, 2);
+        a.out_gate = p.out_gate ? in(c, 3) : nullptr;
+        a.out = out(c, 0);
+        a.k_cache = p.k_cache;
+        a.v_cache = p.v_cache;
+        a.q_norm_w = p.q_norm_w;
+        a.k_norm_w = p.k_norm_w;
+        a.rope_cos = node_rope ? p.rope_cos : c.ctx->rope_cos;
+        a.rope_sin = node_rope ? p.rope_sin : c.ctx->rope_sin;
+        a.NH = p.NH;
+        a.NK = p.NK;
+        a.HD = p.HD;
+        a.half = p.half;
+        a.scale = p.scale;
+        a.eps = p.eps;
+        a.softcap = p.softcap;
+        a.window = p.window;
+        a.q_gate = p.q_gate ? 1 : 0;
+        a.plain_norm = p.plain_norm ? 1 : 0;
+        a.v_norm = p.v_norm ? 1 : 0;
+        a.write_kv = p.write_kv ? 1 : 0;
+        a.ctx_pos = c.ctx->pos;
+        a.n = n;
+        a.q_row = qrow;
+        a.kv_row = kvrow;
+        a.o_row = orow;
+        a.og_row = ogrow;
+        a.rope_stride = node_rope ? (size_t)(2 * p.half) : 0;
+        if (duma::metal::attention_decode(a)) return true;
+        duma::metal::flush();   // 批量路径失败：排空后回退逐 token 路径
+    }
     // 依序推进 n 个 token：token t 位于 pos+t，写 KV 后即可被后续 token
     // 因果可见（与逐 token 解码语义完全一致）。
     for (int t = 0; t < n; ++t) {
@@ -246,6 +285,38 @@ bool k_deltanet_step(void* v) {
         ? (size_t)(p.a_off > p.b_off ? p.a_off : p.b_off) + (size_t)p.nv
         : (size_t)p.nv;
     const size_t brow = arow;
+    // 批量 prefill（Metal）：n>1 时走批量设备内核（一次办完 n 个 token 的
+    // 卷积历史推进与递推状态更新），避免逐 token 发射 dispatch。
+    if (c.backend == duma::BackendKind::Metal && n > 1) {
+        duma::metal::DeltaNetArgs a;
+        a.qkv_in = in(c, 0);
+        a.z = in(c, 1);
+        a.a = in(c, 2);
+        a.b = in(c, 3);
+        a.out = out(c, 0);
+        a.dn_state = p.dn_state;
+        a.dn_conv_hist = p.dn_conv_hist;
+        a.conv_w = p.conv_w;
+        a.a_log = p.a_log;
+        a.dt_bias = p.dt_bias;
+        a.gnorm = p.gnorm;
+        a.nk = p.nk;
+        a.nv = p.nv;
+        a.dk = p.dk;
+        a.dv = p.dv;
+        a.kw = p.kw;
+        a.eps = p.eps;
+        a.a_off = p.a_off;
+        a.b_off = p.b_off;
+        a.z_sigmoid = p.z_sigmoid ? 1 : 0;
+        a.n = n;
+        a.qkv_row = qkvrow;
+        a.z_row = zrow;
+        a.a_row = arow;
+        a.b_row = brow;
+        if (duma::metal::deltanet_step(a)) return true;
+        duma::metal::flush();   // 批量路径失败：排空后回退逐 token 路径
+    }
     // 依序推进 n 个 token：递推状态与 conv 历史按 token 顺序更新。
     for (int t = 0; t < n; ++t) {
         float* qkv = in(c, 0) + (size_t)t * qkvrow;

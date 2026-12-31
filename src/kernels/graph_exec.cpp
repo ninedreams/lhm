@@ -11,11 +11,12 @@ namespace {
 // 权重投影，连续执行时累积进同一 command buffer，遇到纯 CPU 算子前
 // flush。LMHead 内部自己 flush。轻量逐元素算子（RMSNorm/ResidualAdd/
 // SwiGLU/Scale/GeGLU）若设备路径失败回退 CPU，会在其 CPU 分支内先 flush。
-inline bool metal_deferred_op(duma::BackendKind k, OpType op) {
+inline bool metal_deferred_op(duma::BackendKind k, const GraphNode& node) {
     if (k != duma::BackendKind::Metal) return false;
-    switch (op) {
+    switch (node.op) {
         case OpType::Gemv:
         case OpType::Gemv2:
+        case OpType::Gemm:
         case OpType::LMHead:
         case OpType::RMSNorm:
         case OpType::ResidualAdd:
@@ -25,6 +26,12 @@ inline bool metal_deferred_op(duma::BackendKind k, OpType op) {
         case OpType::DeltaNetStep:
         case OpType::AttentionDecode:
             return true;
+        case OpType::Extension: {
+            // 扩展算子由描述符声明是否只编码进当前批处理；CPU 回退分支
+            // 须自行 flush 后才能读 GPU 输出。
+            const auto* ea = std::get_if<ExtensionAttrs>(&node.attrs);
+            return ea && ea->op && ea->op->metal_batchable;
+        }
         default:
             return false;
     }
@@ -71,7 +78,7 @@ void HostGraphExecutor::dispatch(ComputeGraph& graph, const GraphNode& node,
     }
     // 非延后算子（CPU 或 CUDA 路径）：执行前先 flush 挂起的 Metal 批处理，
     // 保证其 CPU 读到的输入已被 GPU 写好。
-    if (!metal_deferred_op(kind_, node.op)) duma::metal::flush();
+    if (!metal_deferred_op(kind_, node)) duma::metal::flush();
     Call call;
     call.graph      = &graph;
     call.node       = &node;
