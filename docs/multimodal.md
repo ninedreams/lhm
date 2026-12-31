@@ -34,8 +34,25 @@
 │     Conv3d patchify + 加性 pos_embed → ViT blocks       │
 │     （轴向 2D RoPE + 全注意力）→ merger（norm → 2x2     │
 │     拼接 → MLP）                                        │
+│   Gemma4 视觉塔 + 音频塔（ClippableLinear / 2D pos 表 / │
+│     3x3 pool / mel 特征 + 分块局部注意力）              │
 └─────────────────────────────────────────────────────────┘
 ```
+
+**模型基础层（`ModelBase`）的多模态公共抽象**：多模态中与具体塔结构无关
+的部分统一落在模型基础类，模型层只写自身特有逻辑：
+
+- **能力声明表**：模型在 init/load 时调用 `declare_media(kind, supported,
+  placeholder, span_prefix, span_suffix)` 登记每类媒体；基类据此实现
+  `supports_multimodal` / `supports_media` / `media_placeholder` /
+  `media_span_prefix` / `media_span_suffix`（`media_enabled_` 为假时整体关闭）。
+- **编码约定**：`ModelBase::encode_media` 统一做逐段循环与
+  `media_token_count × hidden` 形状校验及错误日志；模型只覆盖
+  `encode_media_part(part, out)` 实现自己的媒体塔编码。
+- **prefill 注入状态机**：`set_input_embeddings` / `clear_input_embeddings` /
+  `emb_row_for` / `reset_emb_cursor` / `input_embeddings_consumed` 与
+  `pending_emb_` / `emb_cursor_` 状态统一在基类维护，各模型 forward 只在
+  开头复位、末尾校验 span 全部命中。
 
 - **入口**：CLI（`/image` 等）、server（OpenAI content 数组）、web
   （📎 上传）。

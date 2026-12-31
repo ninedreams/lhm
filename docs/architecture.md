@@ -142,8 +142,17 @@ M2 只依赖 `Model` 的 8 个虚函数（`src/models/model.h`，均有"不支�
 | `media_token_count(part)` | 媒体段占几个 token（图片按 patch 网格、视频乘帧数） | 返回 `<0` = 不支持该媒体，Engine 显式报 `arch 'xxx' does not support yy input` |
 | `media_placeholder(kind)` | 占位符模板，重复 N 次拼进 user 文本 | 空串 = 不支持；**必须是 tokenizer.json 里存在的 special token** |
 | `media_span_prefix(kind)` / `media_span_suffix(kind)` | span 包夹 token（如 Qwen-VL 的 `<|vision_start|>` / `<|vision_end|>`） | 空串 = 无包夹；包夹 token 走正常查表，只有 pad 段被注入 |
-| `encode_media(parts, out)` | 在 M3 里跑媒体编码器，产出每段 `n×hidden` 向量 | 默认 `false` = 编码失败，Engine 显式报错 |
-| `set_input_embeddings(embs)` / `clear_input_embeddings()` | 下发 / 清空 prefill 注入段 | 默认空实现；约定 set 后只跑一次 prefill，Engine 立即 clear |
+| `encode_media(parts, out)` | 在 M3 里跑媒体编码器，产出每段 `n×hidden` 向量 | 模型层不重复实现：`ModelBase` 统一做逐段循环 + 形状校验，模型只覆盖 `encode_media_part(part, out)` |
+| `set_input_embeddings(embs)` / `clear_input_embeddings()` | 下发 / 清空 prefill 注入段 | `ModelBase` 统一维护注入状态机（`pending_emb_` / `emb_cursor_` / `emb_row_for`）；约定 set 后只跑一次 prefill，Engine 立即 clear |
+
+上述接口的**通用骨架实现都在 `ModelBase`（`src/models/model_base.{h,cpp}`）**，
+属于模型基础能力而非各模型重复代码：能力声明表（`declare_media` 登记每类
+媒体的支持位、占位符与 span 包夹 token，驱动 `supports_multimodal` /
+`supports_media` / `media_placeholder` / `media_span_*`）、`encode_media`
+的逐段循环与形状校验（模型只实现 `encode_media_part`）、以及 prefill 注入
+状态机（`set_input_embeddings` / `clear_input_embeddings` / `emb_row_for` /
+`reset_emb_cursor` / `input_embeddings_consumed`）。模型（如 `qwen35_vl`、
+Gemma4）只在 L3 声明自己的媒体能力并实现编码钩子。
 
 `Engine::chat(parts)` 的流水线（`src/runtime/engine.cpp`，对应图中 M2 四步）：
 

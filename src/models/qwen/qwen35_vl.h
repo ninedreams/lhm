@@ -39,29 +39,18 @@ public:
     bool init(const ModelConfig& cfg, const std::string& backend) override;
     bool load_weights(const LmfReader& lmf) override;
 
-    // ---- 多模态能力（L2 通用接口的 L3 实现）--------------------------
+    // ---- 多模态能力（能力声明表 / 占位符 / span 包夹 / prefill 注入由
+    //      ModelBase 统一提供，本类只声明 Qwen3.5-VL 的图片/视频能力并
+    //      实现视觉塔编码钩子）--------------------------------------------
     // 由 -multimodal（ModelConfig::multimodal）决定：false 时视觉塔
     // 不加载，能力入口整体关闭（文本栈照常工作）
-    bool supports_multimodal() const override { return mm_enabled_; }
-    // 只支持图片/视频（视觉塔）；音频无编码器，显式不支持
-    bool supports_media(media::ContentPart::Kind kind) const override {
-        return mm_enabled_ && (kind == media::ContentPart::Kind::Image ||
-                               kind == media::ContentPart::Kind::Video);
-    }
     // 图片：(H/32)*(W/32)（smart_resize 后，32 = patch 16 × merge 2）；
     // 视频：时间槽数 × 上式；音频：-1（Qwen3.5-VL 无音频塔）
     int media_token_count(const media::ContentPart& part) const override;
-    std::string media_placeholder(
-        media::ContentPart::Kind kind) const override;
-    // <|vision_start|> / <|vision_end|> 包夹
-    std::string media_span_prefix(
-        media::ContentPart::Kind) const override;
-    std::string media_span_suffix(
-        media::ContentPart::Kind) const override;
-    bool encode_media(const std::vector<media::ContentPart>& parts,
-                      std::vector<std::vector<float>>& out) override;
 
 private:
+    bool encode_media_part(const media::ContentPart& part,
+                           std::vector<float>& out) override;
     struct VisionCfg {
         int    hidden      = 1024;   // vision.hidden_size
         int    depth       = 24;     // vision.depth
@@ -116,8 +105,7 @@ private:
         std::vector<float> norm2_w, norm2_b;
     };
 
-    // 多模态加载开关（init 时从 cfg.multimodal 取）
-    bool                mm_enabled_ = false;
+    // 多模态加载开关在 ModelBase（media_enabled_，init 时从 cfg.multimodal 取）
     VisionCfg           vcfg_{};
     WMat                patch_w_;    // (hidden, 3*temporal*patch*patch)
     std::vector<float>  patch_b_;    // (hidden,)

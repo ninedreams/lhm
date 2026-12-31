@@ -829,39 +829,7 @@ bool Qwen35::freeze_executor_plans() {
 
 // 按图执行一次单 token decode：embedding 行反量化写入图输入槽 → 逐节点
 // 执行 → LMHead 节点把 logits 写到调用方缓冲。
-// ---- 多模态 prefill 注入 -------------------------------------------------
-void Qwen35::set_input_embeddings(std::vector<PrecomputedEmb> embs) {
-    pending_emb_ = std::move(embs);
-    emb_cursor_  = 0;
-}
-
-void Qwen35::clear_input_embeddings() {
-    pending_emb_.clear();
-    emb_cursor_ = 0;
-}
-
-const float* Qwen35::emb_row_for(int ti) {
-    const int hidden = cfg_.hidden_size;
-    while (emb_cursor_ < (int)pending_emb_.size()) {
-        const PrecomputedEmb& pe = pending_emb_[(size_t)emb_cursor_];
-        const int n = pe.n_tokens(hidden);
-        if (n <= 0) { ++emb_cursor_; continue; }
-        if (ti < pe.token_start + n) break;
-        ++emb_cursor_;
-    }
-    if (emb_cursor_ >= (int)pending_emb_.size()) return nullptr;
-    const PrecomputedEmb& pe = pending_emb_[(size_t)emb_cursor_];
-    const int n = pe.n_tokens(hidden);
-    if (ti < pe.token_start) return nullptr;   // 尚未到 span
-    if (ti >= pe.token_start + n) return nullptr;
-    const float* row =
-        pe.embeddings.data() + (size_t)(ti - pe.token_start) * (size_t)hidden;
-    // 命中 span 末行即标记该段已消费，供 forward 尾部校验（span 覆盖到
-    // 最后一个 token 时 cursor 不会在循环内越界推进，须在此自增）。
-    if (ti == pe.token_start + n - 1) ++emb_cursor_;
-    return row;
-}
-
+// （多模态 prefill 注入状态机由 ModelBase 统一提供，见 model_base.cpp）
 bool Qwen35::graph_forward(int token, int pos, float* logits,
                            const float* emb_override) {
     const ModelConfig& c = cfg_;
@@ -1019,7 +987,7 @@ std::vector<float> Qwen35::forward(const std::vector<int>& tokens,
     // CUDA 后端图内持久状态驻显存，输入输出只有 embedding H2D / logits
     // D2H；任何 kernel 失败都显式报错，不回退主机计算（主机副本已过期）。
     // 多模态注入状态复位（span 相对本次 tokens 下标）
-    emb_cursor_ = 0;
+    reset_emb_cursor();
     const bool has_emb = !pending_emb_.empty();
     // prefill 图（host）：多 token prefill 时前缀 token 走无 LMHead 的
     // 层堆栈图（只推进 KV/递推状态），只有最后一个 token 过 decode 图
@@ -1043,12 +1011,7 @@ std::vector<float> Qwen35::forward(const std::vector<int>& tokens,
         });
     if (logits.empty()) return logits;
     // 注入 span 必须全部命中（否则 prompt 与 span 不符，显式失败）
-    if (has_emb && emb_cursor_ < (int)pending_emb_.size()) {
-        LHM_ERROR("forward: 多模态注入 span 未被完整消费"
-                  "（cursor={}, 共 {} 段），prompt 与 span 不符",
-                  emb_cursor_, pending_emb_.size());
-        return {};
-    }
+    if (has_emb && !input_embeddings_consumed("qwen35")) return {};
     return logits;
 }
 

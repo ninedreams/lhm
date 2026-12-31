@@ -110,8 +110,17 @@ bool Qwen35VL::init(const ModelConfig& cfg, const std::string& backend) {
     if (!Qwen35::init(cfg, backend)) return false;
     // -multimodal=false：不初始化视觉塔（后续 load_weights 同样跳过
     // visual.* 权重，省视觉参数内存；文本栈与纯文本模型完全一致）
-    mm_enabled_ = cfg.multimodal;
-    if (!mm_enabled_) {
+    media_enabled_ = cfg.multimodal;
+    // 能力声明（ModelBase 声明表）：只支持图片/视频（视觉塔），
+    // 音频无编码器显式不支持；占位符为 Qwen3.5 实测 tokenizer.json 的
+    // special token（image_pad=248056 / video_pad=248057），
+    // <|vision_start|>(248053) / <|vision_end|>(248054) 包夹。
+    using K = media::ContentPart::Kind;
+    declare_media(K::Image, true, "<|image_pad|>", "<|vision_start|>",
+                  "<|vision_end|>");
+    declare_media(K::Video, true, "<|video_pad|>", "<|vision_start|>",
+                  "<|vision_end|>");
+    if (!media_enabled_) {
         LHM_INFO("qwen35_vl: multimodal disabled, skip vision tower "
                  "(text-only mode)");
         return true;
@@ -162,7 +171,7 @@ bool Qwen35VL::load_weights(const LmfReader& lmf) {
     if (!Qwen35::load_weights(lmf)) return false;
     // -multimodal=false：不加载 visual.* 权重（视觉张量留在 lmf 里
     // 不读，mmap 不常驻，省视觉参数内存）
-    if (!mm_enabled_) return true;
+    if (!media_enabled_) return true;
 
     // ---- preprocessor 配置（asset preprocessor_config.json）-----------
     // 用 nlohmann::json 解析 image_mean / image_std（缺失 / 解析失败时
@@ -414,7 +423,7 @@ bool Qwen35VL::plan_video(const media::Video& video,
 int Qwen35VL::media_token_count(const media::ContentPart& part) const {
     using K = media::ContentPart::Kind;
     // 视觉塔未加载（-multimodal=false）：显式不支持，Engine 据此报错
-    if (!mm_enabled_) return -1;
+    if (!media_enabled_) return -1;
     // factor = patch*merge（Qwen-VL smart resize 对齐因子；smart_resize
     // 保证输出为 factor 整数倍，token 数即 (H/f)*(W/f)）
     const int f = vcfg_.patch * vcfg_.merge;
@@ -430,31 +439,6 @@ int Qwen35VL::media_token_count(const media::ContentPart& part) const {
         return plan.tokens;
     }
     return -1;   // audio：Qwen3.5-VL 只覆盖视觉塔，显式不支持
-}
-
-std::string Qwen35VL::media_placeholder(
-    media::ContentPart::Kind kind) const {
-    // Qwen3.5 实测 tokenizer.json 的 special token
-    //（id：image_pad=248056 / video_pad=248057）
-    if (kind == media::ContentPart::Kind::Image) return "<|image_pad|>";
-    if (kind == media::ContentPart::Kind::Video) return "<|video_pad|>";
-    return {};
-}
-
-std::string Qwen35VL::media_span_prefix(
-    media::ContentPart::Kind kind) const {
-    if (kind == media::ContentPart::Kind::Image ||
-        kind == media::ContentPart::Kind::Video)
-        return "<|vision_start|>";   // id 248053
-    return {};
-}
-
-std::string Qwen35VL::media_span_suffix(
-    media::ContentPart::Kind kind) const {
-    if (kind == media::ContentPart::Kind::Image ||
-        kind == media::ContentPart::Kind::Video)
-        return "<|vision_end|>";     // id 248054
-    return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -850,59 +834,41 @@ bool Qwen35VL::encode_frames(const std::vector<media::Image>& frames,
 // 媒体 -> hidden embedding（Engine::chat(parts) 调用；vec[i] 与 parts[i]
 // 一一对应，token 数 = media_token_count(parts[i])）
 // ---------------------------------------------------------------------------
-bool Qwen35VL::encode_media(const std::vector<media::ContentPart>& parts,
-                            std::vector<std::vector<float>>& out) {
+// 多模态编码钩子（单段）：逐段循环与输出形状校验（media_token_count ×
+// hidden）由 ModelBase::encode_media 统一做，本类只实现视觉塔编码。
+bool Qwen35VL::encode_media_part(const media::ContentPart& p,
+                                 std::vector<float>& out) {
     // 视觉塔未加载（-multimodal=false）：无编码路径（正常调用链
     // 不会走到这里——media_token_count 已返回 -1，防御性兜底）
-    if (!mm_enabled_) return false;
-    out.assign(parts.size(), {});
-    for (size_t i = 0; i < parts.size(); ++i) {
-        const auto& p = parts[i];
-        if (p.kind == media::ContentPart::Kind::Image) {
-            if (!encode_frames({p.image()}, out[i],
-                               vcfg_.min_pixels, vcfg_.max_pixels))
-                return false;
-            continue;
-        }
-        if (p.kind == media::ContentPart::Kind::Video) {
-            // 抽帧 + 全片总像素预算（与 media_token_count 同一份规划）
-            VideoPlan plan;
-            if (!plan_video(p.video(), plan)) {
-                LHM_ERROR("qwen35_vl: encode_media: video plan failed "
-                          "({} frames, {}x{})",
-                          p.video().frames.size(), p.video().frames[0].w,
-                          p.video().frames[0].h);
-                return false;
-            }
-            std::vector<media::Image> sampled;
-            sampled.reserve(plan.idx.size());
-            for (int fi : plan.idx)
-                sampled.push_back(p.video().frames[(size_t)fi]);
-            LHM_INFO("qwen35_vl: video {} frames (fps={:.2f}) -> sample {} "
-                     "-> resize {}x{} ({} tokens)",
-                     p.video().frames.size(), p.video().fps, plan.idx.size(),
-                     plan.W, plan.H, plan.tokens);
-            if (!encode_frames(sampled, out[i], vcfg_.v_min_pixels,
-                               vcfg_.v_max_pixels, plan.W, plan.H))
-                return false;
-            continue;
-        }
-        // audio 等：media_token_count 已在 Engine 层显式拒绝，这里
-        // 防御性报错（不静默产出空向量）
-        LHM_ERROR("qwen35_vl: encode_media: unsupported media kind");
-        return false;
-    }
-    // 形状校验：encode 输出 token 数必须与 media_token_count 一致
-    for (size_t i = 0; i < parts.size(); ++i) {
-        const int want = media_token_count(parts[i]);
-        if ((int)out[i].size() != want * cfg_.hidden_size) {
-            LHM_ERROR("qwen35_vl: encode_media: part {} 输出 {} floats，"
-                      "期望 {} tokens x hidden {}",
-                      i, out[i].size(), want, cfg_.hidden_size);
+    if (!media_enabled_) return false;
+    if (p.kind == media::ContentPart::Kind::Image)
+        return encode_frames({p.image()}, out,
+                             vcfg_.min_pixels, vcfg_.max_pixels);
+    if (p.kind == media::ContentPart::Kind::Video) {
+        // 抽帧 + 全片总像素预算（与 media_token_count 同一份规划）
+        VideoPlan plan;
+        if (!plan_video(p.video(), plan)) {
+            LHM_ERROR("qwen35_vl: encode_media: video plan failed "
+                      "({} frames, {}x{})",
+                      p.video().frames.size(), p.video().frames[0].w,
+                      p.video().frames[0].h);
             return false;
         }
+        std::vector<media::Image> sampled;
+        sampled.reserve(plan.idx.size());
+        for (int fi : plan.idx)
+            sampled.push_back(p.video().frames[(size_t)fi]);
+        LHM_INFO("qwen35_vl: video {} frames (fps={:.2f}) -> sample {} "
+                 "-> resize {}x{} ({} tokens)",
+                 p.video().frames.size(), p.video().fps, plan.idx.size(),
+                 plan.W, plan.H, plan.tokens);
+        return encode_frames(sampled, out, vcfg_.v_min_pixels,
+                             vcfg_.v_max_pixels, plan.W, plan.H);
     }
-    return true;
+    // audio 等：media_token_count 已在 Engine 层显式拒绝，这里
+    // 防御性报错（不静默产出空向量）
+    LHM_ERROR("qwen35_vl: encode_media: unsupported media kind");
+    return false;
 }
 
 } // namespace lhm
