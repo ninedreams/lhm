@@ -11,7 +11,8 @@
 
 每档 profile 的 devices 是设备类型列表（cuda / metal / cpu），运行时按
 lhm-duma-smoke 探测到的可用后端过滤，未探测到的类型跳过并记 INFO；
-auto / all 仍可用，--devices 可覆盖 profile 设置。
+auto / all 仍可用，--devices 可覆盖 profile 设置。内存或显存任一 >= 24G
+且存在加速器时自动切到大模型集，此时强制剔除 cpu，只跑 metal/cuda。
 
     python3 ci/ci.py model --tier mid --quant q4_k_m --clients server
     python3 ci/ci.py ops --update-baseline
@@ -175,23 +176,27 @@ def _host_vram_gb():
 
 
 def detect_memory_gb(override=None):
-    """探测可用于模型选择的内存/显存容量（GiB）。
+    """探测内存/显存容量（GiB）。
 
-    返回 {ram_gb, vram_gb, effective_gb, source}。统一内存（macOS）只有
-    ram；若检测到独立显存，可用容量取 min(ram, vram) —— 内存或显存任一
-    小于阈值都归入小模型档。override 用于命令行/本地模拟档位切换。
+    返回 {ram_gb, vram_gb, effective_gb, select_gb, source}。统一内存
+    （macOS）只有 ram；effective_gb 取 min(ram, vram)（展示/参考可行性），
+    select_gb 取 max(ram, vram)：内存或显存任一 >= 阈值即进入大模型档。
+    override 用于命令行/本地模拟档位切换（同时覆盖 effective_gb 与
+    select_gb，避免高内存主机用 --memory-gb 模拟低档时仍选中大模型）。
     """
     ram = _host_ram_gb()
     vram = _host_vram_gb()
     if override is not None:
         return {"ram_gb": ram, "vram_gb": vram,
-                "effective_gb": float(override), "source": "override"}
+                "effective_gb": float(override),
+                "select_gb": float(override), "source": "override"}
     cand = [x for x in (ram, vram) if x is not None]
     eff = min(cand) if cand else None
+    sel = max(cand) if cand else None
     src = "min(ram,vram)" if (ram is not None and vram is not None) else (
         "ram" if ram is not None else ("vram" if vram is not None else "unknown"))
     return {"ram_gb": ram, "vram_gb": vram,
-            "effective_gb": eff, "source": src}
+            "effective_gb": eff, "select_gb": sel, "source": src}
 
 
 def ops_baseline_key(ops, backend, arch):
@@ -437,10 +442,11 @@ def _norm_model_specs(raw, args):
 def resolve_models(cfg, args, backends=None):
     """把配置里的 models 列表 + 命令行覆盖解析成最终选中列表。
 
-    模型集按本机设备与可用内存/显存自动二选一：effective_gb（ram 与 vram
-    的较小值）>= memory_threshold_gb 且存在加速器后端（backends 不只是
-    cpu）时用 models_large_memory；否则（内存/显存不足，或设备只有 CPU，
-    不论内存多大）用 models。profile 显式写了 models 时尊重 profile。
+    模型集按本机设备与内存/显存自动二选一：select_gb（ram 与 vram 的
+    较大值，即内存或显存任一可用容量）>= memory_threshold_gb 且存在加速器
+    后端（backends 不只是 cpu）时用 models_large_memory；否则（内存与显存
+    都不足，或设备只有 CPU，不论内存多大）用 models。profile 显式写了
+    models 时尊重 profile。
 
     优先级：--model（过滤/临时新增，可点名任一模型集里的 name/alias）>
     自动选中的模型集。每项归一化成 {name, hf_repo, ms_repo, quants?}；
@@ -457,9 +463,11 @@ def resolve_models(cfg, args, backends=None):
     cfg["_model_sets"] = {"default": base_specs, "large": large_specs}
     mem = cfg.get("_memory") or {}
     threshold = float(cfg.get("memory_threshold_gb", 24) or 24)
-    eff = mem.get("effective_gb")
+    sel = mem.get("select_gb")
+    if sel is None:
+        sel = mem.get("effective_gb")
     cpu_only = _cpu_only_backends(backends)
-    want_large_by_mem = bool(large_specs) and eff is not None and eff >= threshold
+    want_large_by_mem = bool(large_specs) and sel is not None and sel >= threshold
     use_large = (not cfg.get("_models_explicit") and want_large_by_mem
                  and not cpu_only)
     cfg["_model_set"] = "large" if use_large else "default"
@@ -485,6 +493,11 @@ def resolve_models(cfg, args, backends=None):
                            "hf_repo": args.hf_repo or w,
                            "ms_repo": args.ms_repo or w,
                            "enabled": True, "_note": "命令行临时模型"})
+        # 显式点名大模型集中的模型时也进入大模型档（设备矩阵剔除 cpu）
+        if any(sp in large_specs for sp in picked):
+            cfg["_model_set"] = "large"
+            if not cfg.get("_model_set_reason"):
+                cfg["_model_set_reason"] = "explicit-model"
         return picked
     picked = [sp for sp in chosen if sp["enabled"]]
     if not picked:
@@ -526,10 +539,19 @@ def resolve_devices(cfg, backends, rep=None):
 
     列表保持配置顺序并按 lhm-duma-smoke 探测到的可用后端过滤，未探测到的
     设备跳过并记 INFO；过滤后为空时回退 auto。backends 尚未探测时不作过滤。
+    大模型档（_model_set == "large"）强制剔除 cpu：即使 devices 配置里
+    写了 cpu 或 all，也只跑 metal/cuda（大模型 CPU 过慢，无意义）。
     """
     d = cfg.get("devices", "auto")
+    large = cfg.get("_model_set") == "large"
     if d == "all":
-        return list(backends or [])
+        out = list(backends or [])
+        if large:
+            out = [b for b in out if b != "cpu"]
+            if backends and not out:
+                raise SystemExit("大模型档不跑 CPU，但本机未探测到 metal/cuda 后端"
+                                 "（可用: %s）" % ",".join(backends))
+        return out
     if isinstance(d, list):
         want = list(dict.fromkeys(
             str(x).strip() for x in d if str(x).strip()))
@@ -538,18 +560,34 @@ def resolve_devices(cfg, backends, rep=None):
             raise SystemExit("devices 只支持 %s / auto / all，未知: %s"
                              % ("/".join(sorted(KNOWN_BACKENDS)),
                                 ",".join(bad)))
+        dropped_cpu = large and "cpu" in want
+        if dropped_cpu:
+            want = [x for x in want if x != "cpu"]
         avail = list(backends or [])
         if not avail:
-            return want
+            return want or ["auto"]
         kept = [x for x in want if x in avail]
         skipped = [x for x in want if x not in avail]
+        if dropped_cpu and rep is not None and not any(
+                it.get("group") == "setup" and it.get("name") == "devices"
+                for it in rep.items):
+            rep.add("setup", "devices", INFO,
+                    "大模型档不跑 CPU（过慢），剔除 cpu；仅跑加速器后端")
         if skipped and rep is not None and not any(
                 it.get("group") == "setup" and it.get("name") == "devices"
                 for it in rep.items):
             rep.add("setup", "devices", INFO,
                     "本机未探测到后端 %s，跳过（可用: %s）" %
                     (",".join(skipped), ",".join(avail)))
-        return kept or ["auto"]
+        if kept:
+            return kept
+        if large:
+            accel = [b for b in avail if b in ("metal", "cuda")]
+            if accel:
+                return accel
+            raise SystemExit("大模型档不跑 CPU，但本机未探测到 metal/cuda 后端"
+                             "（可用: %s）" % ",".join(avail))
+        return ["auto"]
     return [d]
 
 
@@ -1330,11 +1368,11 @@ def print_matrix(cfg, backends, rep=None):
         "(%s)" % reason if reason else "")
     print("arch=%s  tier=%s  stages=%s" %
           (host_arch(), cfg["_tier"], ",".join(cfg["stages"])))
-    print("memory: ram=%s vram=%s usable=%s(%s)  threshold=%.0fGB  "
+    print("memory: ram=%s vram=%s usable=%s select=%s(%s)  threshold=%.0fGB  "
           "model_set=%s" %
           (fmt_gb(mem.get("ram_gb")), fmt_gb(mem.get("vram_gb")),
-           fmt_gb(mem.get("effective_gb")), mem.get("source") or "unknown",
-           thr, model_set))
+           fmt_gb(mem.get("effective_gb")), fmt_gb(mem.get("select_gb")),
+           mem.get("source") or "unknown", thr, model_set))
     print("models=%s" % ", ".join(
         "%s[hf=%s ms=%s quants=%s]" % (sp["name"], sp.get("hf_repo") or "-",
                                        sp.get("ms_repo") or "-",
