@@ -1,6 +1,7 @@
 # lhm 多模态推理（图片 / 音频 / 视频）
 
-> 状态：**管线与视觉塔均已落地，并经 Qwen3.5-4B 真实权重端到端验证**
+> 状态：**管线与视觉塔均已落地，并经 Qwen3.5-4B、Gemma4、Muse Glimmer 1.5
+> 真实权重验证**
 > （权重结构、视觉塔数值语义、注入文本栈的 prefill 链路，见
 > `docs/walkthrough/qwen35_vl_walkthrough.md`）。§5 保留视觉塔舍入与
 > 结构要点对照表，供后续接入其它 VL 权重时参考。
@@ -36,6 +37,9 @@
 │     拼接 → MLP）                                        │
 │   Gemma4 视觉塔 + 音频塔（ClippableLinear / 2D pos 表 / │
 │     3x3 pool / mel 特征 + 分块局部注意力）              │
+│   Muse Glimmer 1.5 视觉塔（patch embed + 加性 pos 表     │
+│     bilinear / 50 层 window+full 混合注意力 / axial 2D   │
+│     RoPE / pixel_shuffle + adapter + projection）        │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -148,7 +152,7 @@ HF `transformers` 端跑同图同 prompt 对拍视觉塔输出 embedding（1e-3 
 | WAV | PCM 8/16/24/32-bit、float、任意声道→mono、重采样 | |
 | GIF | 单帧/多帧（多帧按视频处理）、LZW、89a | 透明/优化 disposal 不处理 |
 | AVI/MJPEG | `00dc` 帧序列（每帧完整 JPEG） | 仅 MJPEG |
-| MP4/MOV | ISO BMFF（moov 内完整 stbl）+ avc1/avc3 视频轨，H.264 解码走 `thirdparty/openh264` | 不支持分片 MP4（moof）、HEVC 等非 H.264 编码；无音轨 |
+| MP4/MOV | ISO BMFF：常规 stbl 或分片 MP4（moof/traf/tfhd+trun，含 `default-base-is-moof`）；avc1/avc3 视频轨，H.264 解码走 `thirdparty/openh264` | 不支持 HEVC 等非 H.264 编码；无音轨 |
 | 帧目录 | 目录内 PPM/PNG/JPEG/BMP 按文件名排序 | |
 
 预处理器：`smart_resize`（Qwen-VL 语义：factor 对齐 + 像素预算
@@ -169,8 +173,11 @@ HF `transformers` 端跑同图同 prompt 对拍视觉塔输出 embedding（1e-3 
 
 ## 7. 测试
 
-- `ctest`：`media`（35 用例：各格式解码 vs Python 生成 fixture
-  （含 MP4/H.264）、畸形输入回归、inflate、base64、预处理）、
+- `ctest`：`media`（38 用例：各格式解码 vs Python 生成 fixture
+  （含 MP4/H.264 与分片 MP4 fMP4）、畸形输入回归、inflate、base64、
+  Lanczos/bilinear 缩放与预处理）、
   `qwen35_vl`（4 用例：能力接口、token 数、encode_media + 注入
   prefill、缺权重显式失败）。
 - 端到端（真实权重）：见 `docs/walkthrough/qwen35_vl_walkthrough.md`。
+  图片也已用 Muse Glimmer 1.5（`muse_glimmer`，q4_k_m 文本 + bf16 视觉塔）
+  真实权重端到端验证，见 `docs/walkthrough/muse_glimmer15_walkthrough.md` 第 7 节。

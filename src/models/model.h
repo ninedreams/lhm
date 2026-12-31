@@ -25,6 +25,20 @@ struct PrecomputedEmb {
     }
 };
 
+// 一段媒体在 prompt 中展开后的子 span：token_count 个 placeholder 连续
+// 出现在 text 中，其 embedding 行取自 encode_media 输出的
+// [row_offset, row_offset + token_count)。一般媒体只有一个子 span（整段
+// 连续占位符）；视频可拆成多段（每帧组一段，中间夹时间戳文本）。
+struct MediaEmbSpan {
+    std::string placeholder;
+    int         token_count = 0;
+    int         row_offset  = 0;
+};
+struct MediaPrompt {
+    std::string              text;    // 媒体段展开后的 prompt 文本
+    std::vector<MediaEmbSpan> spans;  // 需要注入 embedding 的占位子 span
+};
+
 // Per-layer KV cache slot (lives in the runtime, model fills it).
 struct ModelConfig {
     // architecture (must match a registered builder)
@@ -282,6 +296,12 @@ public:
         media::ContentPart::Kind) const {
         return {};
     }
+
+    // 媒体段在 prompt 中的完整展开：默认 = prefix + placeholder ×
+    // media_token_count + suffix（单个连续 span）。模型可覆盖以实现带
+    // 时间戳/分隔符等结构化展开（如 Muse Glimmer 1.5 视频）。
+    virtual bool build_media_prompt(const media::ContentPart& part,
+                                    MediaPrompt& out) const;
 
     // 媒体 -> hidden 维 embedding：模型内跑自己的多模态编码器
     //（L3 特有），输出 PrecomputedEmb（token_start 留给 Engine 填，

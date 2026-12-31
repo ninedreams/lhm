@@ -166,6 +166,11 @@ void resize_bilinear(const uint8_t* src, int sw, int sh, int dw, int dh,
 void resize_bicubic_antialias(const float* src, int sw, int sh, int C,
                               int dw, int dh, std::vector<float>& out);
 
+// Lanczos-3 + antialias 缩放（PIL/torchvision LANCZOS 语义，Muse Glimmer
+// 1.5 图像/视频预处理器）：输入/输出布局同 resize_bicubic_antialias。
+void resize_lanczos_antialias(const float* src, int sw, int sh, int C,
+                              int dw, int dh, std::vector<float>& out);
+
 // RGB -> CHW float32，按通道 mean/std 归一化（out 尺寸 3*dw*dh）。
 void normalize_chw(const uint8_t* rgb, int w, int h, const float mean[3],
                    const float stdv[3], std::vector<float>& out);

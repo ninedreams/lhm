@@ -16,8 +16,12 @@
 #include "kernels/kernel_caps.h"
 #include "models/ops/ops.h"
 #include "models/muse-glimmer/muse_glimmer15.h"
+#include "models/muse-glimmer/muse_glimmer_mm.h"
 
 namespace lhm {
+
+MuseGlimmer::MuseGlimmer() : mm_(std::make_unique<MM>()) {}
+MuseGlimmer::~MuseGlimmer() = default;
 
 // ---------------------------------------------------------------------------
 // 配置解析（lmf KV 键 = "model.<config.json key>"，text_config 已展平）
@@ -41,6 +45,9 @@ ModelConfig MuseGlimmer::parse_config(const LmfReader& lmf) const {
         layer_types_ = kv.as;
         break;
     }
+    // 多模态配置（vision.* / processor_config.json 资产）
+    if (!mm_) mm_ = std::make_unique<MM>();
+    mm_->parse_config(lmf, c.hidden_size);
     return c;
 }
 
@@ -135,11 +142,10 @@ bool MuseGlimmer::init(const ModelConfig& cfg, const std::string& backend) {
              "hidden={} heads={}/{} head_dim={} inter={} window={}",
              nL, n_full, nL - n_full, H, nh, nk, hd, c.intermediate_size,
              c.sliding_window);
+    // 多模态能力声明（-multimodal 且 lmf 带视觉塔时启用）
+    configure_media_caps();
     return true;
 }
-
-} // namespace lhm
-namespace lhm {
 
 // ---------------------------------------------------------------------------
 // 权重加载（tensor 名 = HF 展平名：model.language_model.* → model.*）
@@ -246,6 +252,17 @@ bool MuseGlimmer::load_weights(const LmfReader& lmf) {
                       L.inter);
             return false;
         }
+    }
+
+    // ---- 多模态视觉塔（-multimodal 且 lmf 带视觉塔时加载）--------------
+    configure_media_caps();
+    if (media_enabled_) {
+        if (!mm_ || !mm_->load_weights(lmf, *this)) {
+            LHM_ERROR("muse_glimmer: 多模态权重加载失败");
+            return false;
+        }
+        LHM_INFO("muse_glimmer: 多模态已启用 (vision={})",
+                 mm_->has_vision);
     }
 
     build_compute_graph();
@@ -555,7 +572,8 @@ bool MuseGlimmer::build_batch_graph(int m) {
 }
 
 bool MuseGlimmer::graph_forward_batch(const std::vector<int>& tokens, int t0,
-                                      int m, int pos) {
+                                      int m, int pos,
+                                      const float* const* emb_overrides) {
     if (!batch_exec_) return false;
     if (!build_batch_graph(m)) return false;
     const ModelConfig& c = cfg_;
@@ -563,9 +581,15 @@ bool MuseGlimmer::graph_forward_batch(const std::vector<int>& tokens, int t0,
     const int lhalf = c.head_dim / 2;
     float* xp = batch_graph_.pool().ptr(batch_x_slot_);
     if (!xp) return false;
-    for (int t = 0; t < m; ++t)
-        dequant_row(embed_, tokens[(size_t)t0 + t],
-                    xp + (size_t)t * (size_t)H);
+    for (int t = 0; t < m; ++t) {
+        float* dst = xp + (size_t)t * (size_t)H;
+        const float* ov = emb_overrides ? emb_overrides[t] : nullptr;
+        if (ov) {
+            std::memcpy(dst, ov, sizeof(float) * (size_t)H);
+        } else {
+            dequant_row(embed_, tokens[(size_t)t0 + t], dst);
+        }
+    }
     // 每 token 的滑动层 RoPE 表（[t][cos(lhalf)|sin(lhalf)]）
     for (int t = 0; t < m; ++t) {
         ensure_rope(pos + t);
@@ -594,7 +618,7 @@ void MuseGlimmer::ensure_rope(int pos) {
 }
 
 bool MuseGlimmer::graph_forward(int token, int pos, float* logits,
-                                float* fnorm_out) {
+                                float* fnorm_out, const float* emb_override) {
     const ModelConfig& c = cfg_;
     if (!graph_ready_ || !decode_exec_ || !body_exec_) return false;
     if (token < 0 || token >= c.vocab_size || pos < 0 || pos >= c.max_ctx)
@@ -604,7 +628,14 @@ bool MuseGlimmer::graph_forward(int token, int pos, float* logits,
     auto& exec = logits ? decode_exec_ : body_exec_;
     if (x_slot < 0) return false;
 
-    dequant_row(embed_, token, g.pool().ptr(x_slot));
+    float* x_ptr = g.pool().ptr(x_slot);
+    if (!x_ptr) return false;
+    if (emb_override) {
+        std::memcpy(x_ptr, emb_override,
+                    sizeof(float) * (size_t)c.hidden_size);
+    } else {
+        dequant_row(embed_, token, x_ptr);
+    }
     ensure_rope(pos);
 
     ExecContext ctx;
@@ -636,6 +667,9 @@ std::vector<float> MuseGlimmer::forward(const std::vector<int>& tokens,
     LHM_TRACE("muse_glimmer::forward: {} tokens @ pos {} (backend={})",
               tokens.size(), pos,
               host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
+    // 多模态注入状态复位（span 相对本次 tokens 下标）
+    reset_emb_cursor();
+    const bool has_emb = !pending_emb_.empty();
     // 批量 prefill：前缀 token 按组走批量层栈图（投影走 Gemm，Metal 可走
     // half-MMA 快速路径摊薄权重读取），末 token 仍走 decode 图算 logits。
     // 前缀 < 8 token 或位置越界时走原逐 token 路径；批量图建图失败整段
@@ -656,27 +690,38 @@ std::vector<float> MuseGlimmer::forward(const std::vector<int>& tokens,
             if (build_batch_graph(std::min(kBatchMax, prefix))) {
                 for (int t0 = 0; t0 < prefix; t0 += kBatchMax) {
                     const int m = std::min(kBatchMax, prefix - t0);
-                    if (!graph_forward_batch(tokens, t0, m, pos + t0)) {
+                    const float* ovs[kBatchMax];
+                    for (int i = 0; i < m; ++i)
+                        ovs[i] = has_emb ? emb_row_for(t0 + i) : nullptr;
+                    if (!graph_forward_batch(tokens, t0, m, pos + t0, ovs)) {
                         LHM_ERROR("muse_glimmer::forward: 批量 prefill 失败 "
                                   "@pos {}", pos + t0);
                         return {};
                     }
                 }
                 std::vector<float> out((size_t)c.vocab_size);
+                const float* ov = has_emb ? emb_row_for(n - 1) : nullptr;
                 if (!graph_forward(tokens.back(), pos + n - 1, out.data(),
-                                   nullptr)) {
+                                   nullptr, ov)) {
                     LHM_ERROR("muse_glimmer::forward: token {} @pos {} "
                               "图执行失败", tokens.back(), pos + n - 1);
                     return {};
                 }
+                if (has_emb && !input_embeddings_consumed("muse_glimmer"))
+                    return {};
                 return out;
             }
         }
     }
-    return forward_tokens(tokens, pos, "muse_glimmer",
-                          [&](int tok, int p, float* out) {
-                              return graph_forward(tok, p, out, nullptr);
-                          });
+    std::vector<float> logits = forward_tokens(
+        tokens, pos, "muse_glimmer", [&](int tok, int p, float* out) {
+            const float* ov =
+                has_emb ? emb_row_for(p - pos) : nullptr;
+            return graph_forward(tok, p, out, nullptr, ov);
+        });
+    if (logits.empty()) return logits;
+    if (has_emb && !input_embeddings_consumed("muse_glimmer")) return {};
+    return logits;
 }
 
 std::vector<float> MuseGlimmer::forward_all(const std::vector<int>& tokens,
@@ -725,6 +770,56 @@ bool MuseGlimmer::supports_speculative() const {
         !body_exec_->plan_ready())
         return false;
     return snapshot_safe_all(body_graph_, host_kind_);
+}
+
+// ---------------------------------------------------------------------------
+// 多模态能力与编码（能力声明表 + prefill 注入在 ModelBase；本类只声明
+// Muse Glimmer 的媒体能力并把编码委托给 MM）-------------------------------
+// ---------------------------------------------------------------------------
+void MuseGlimmer::configure_media_caps() {
+    // 能力开关：-multimodal 且 lmf 带视觉塔时启用
+    media_enabled_ = cfg_.multimodal && mm_ && mm_->has_vision;
+    if (!mm_) return;
+    using K = media::ContentPart::Kind;
+    declare_media(K::Image, mm_->has_vision, "<|patch|>",
+                  "<|image_start|>", "<|image_end|>");
+    // 视频 prompt 含逐组时间戳/分隔符，由 build_media_prompt 展开多 span；
+    // placeholder/prefix/suffix 仅作能力声明占位。
+    declare_media(K::Video, mm_->has_vision, "<|video|>",
+                  "<|vid_start|>", "<|vid_end|>");
+    declare_media(K::Audio, false, nullptr, nullptr, nullptr);
+    declare_max_media_parts(4);
+}
+
+int MuseGlimmer::media_token_count(const media::ContentPart& part) const {
+    if (!media_enabled_ || !mm_) return -1;
+    using K = media::ContentPart::Kind;
+    if (part.kind == K::Image)
+        return mm_->image_token_count(part.image());
+    if (part.kind == K::Video)
+        return mm_->video_token_count(part.video());
+    return -1;
+}
+
+bool MuseGlimmer::build_media_prompt(const media::ContentPart& part,
+                                     MediaPrompt& out) const {
+    if (!media_enabled_ || !mm_) return false;
+    using K = media::ContentPart::Kind;
+    if (part.kind == K::Video)
+        return mm_->build_video_prompt(part.video(), out);
+    // 图片：<|image_start|> + <|patch|>×N + <|image_end|>（单 span）
+    return Model::build_media_prompt(part, out);
+}
+
+bool MuseGlimmer::encode_media_part(const media::ContentPart& p,
+                                    std::vector<float>& out) {
+    if (!media_enabled_ || !mm_) return false;
+    using K = media::ContentPart::Kind;
+    if (p.kind == K::Image)
+        return mm_->encode_image(p.image(), out, *this);
+    if (p.kind == K::Video)
+        return mm_->encode_video(p.video(), out, *this);
+    return false;
 }
 
 // ---------------------------------------------------------------------------

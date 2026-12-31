@@ -49,8 +49,9 @@ namespace lhm {
 
 class MuseGlimmer final : public ModelBase {
 public:
-    MuseGlimmer() = default;
-    ~MuseGlimmer() override = default;
+    // 构造/析构在 .cpp 中定义（MM 为不完整类型）
+    MuseGlimmer();
+    ~MuseGlimmer() override;
 
     ModelConfig parse_config(const LmfReader& lmf) const override;
     bool init(const ModelConfig& cfg, const std::string& backend) override;
@@ -86,7 +87,23 @@ public:
     int64_t runtime_memory() const override;
     int64_t ctx_kv_bytes_per_token(const ModelConfig& c) const override;
 
+    // ---- 多模态（Muse Glimmer 1.5 视觉塔：图片 / 视频）----------------
+    // 视觉塔权重在 lmf 中以 vision_tower. / vision_adapter. /
+    // vision_projection. 命名保存；-multimodal（cfg.multimodal）为真且
+    // lmf 含视觉塔时加载，否则整体关闭（文本栈不受影响）。能力声明表与
+    // prefill 注入状态机由 ModelBase 统一提供，本类实现编码钩子与视频
+    // prompt 展开（时间戳 + 每帧组占位符）。
+    int media_token_count(const media::ContentPart& part) const override;
+    bool build_media_prompt(const media::ContentPart& part,
+                            MediaPrompt& out) const override;
+
+    // 多模态实现（视觉塔 / 预处理 / 视频 prompt），定义在 muse_glimmer_mm.h/.cpp
+    struct MM;
+
 private:
+    void configure_media_caps();
+    bool encode_media_part(const media::ContentPart& part,
+                           std::vector<float>& out) override;
     struct Layer {
         bool full_attn = false;
         int  hd = 0, nh = 0, nk = 0, kv_dim = 0, inter = 0;
@@ -111,7 +128,8 @@ private:
                     const float* rope_none_batch = nullptr,
                     bool fast_batch = false);
     void build_compute_graph();
-    bool graph_forward(int token, int pos, float* logits, float* fnorm_out);
+    bool graph_forward(int token, int pos, float* logits, float* fnorm_out,
+                       const float* emb_override = nullptr);
     void ensure_rope(int pos);
     // ---- 批量 prefill 图（图 IR 驱动的多 token 层栈）-------------------
     // 与 decode/body 图共用 emit_stack：按实际组大小 m 懒构建并冻结
@@ -120,7 +138,7 @@ private:
     bool build_batch_graph(int m);
     // 处理 tokens[t0, t0+m)（m ≤ kBatchMax）的层栈推进（不含末 token logits）。
     bool graph_forward_batch(const std::vector<int>& tokens, int t0, int m,
-                             int pos);
+                             int pos, const float* const* emb_overrides);
     bool batch_ready_ = false;
     int  batch_m_ = -1;
     int  batch_x_slot_ = -1;
@@ -151,6 +169,10 @@ private:
     RopeCache          rope_;
     std::vector<float> rope_cos_none_, rope_sin_none_;
 
+    // ---- 多模态（视觉塔）----------------------------------------------
+    // parse_config（const）中构建，故为 mutable；开关与注入状态在
+    // ModelBase（media_enabled_ / pending_emb_）。
+    mutable std::unique_ptr<MM> mm_;
 };
 
 } // namespace lhm

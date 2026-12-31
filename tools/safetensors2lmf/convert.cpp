@@ -426,6 +426,8 @@ std::string normalize_tensor_name(const std::string& raw) {
             name = dst + name.substr(pfx.size());
     };
     strip("model.vision_tower.", "vision_tower.");
+    strip("model.vision_adapter.", "vision_adapter.");
+    strip("model.vision_projection.", "vision_projection.");
     strip("model.audio_tower.", "audio_tower.");
     strip("model.embed_vision.", "embed_vision.");
     strip("model.embed_audio.", "embed_audio.");
@@ -762,6 +764,21 @@ void write_kv_metadata(lhm::LmfWriter& w, const json& config,
                 add_int(pfx + it.key(), it->get<int64_t>());
             } else if (it->is_string()) {
                 add_str(pfx + it.key(), it->get<std::string>());
+            } else if (it->is_array()) {
+                // 字符串数组（如 vision.layer_types）原样落盘为
+                // ARRAY_STRING；数值数组（image_mean 等）跳过（模型侧
+                // 从内嵌 processor_config.json 或默认值读取）。
+                bool all_str = !it->empty();
+                for (const auto& e : *it)
+                    if (!e.is_string()) { all_str = false; break; }
+                if (all_str) {
+                    lhm::LmfKV kv;
+                    kv.key = pfx + it.key();
+                    kv.type = lhm::LmfKVType::ARRAY_STRING;
+                    for (const auto& e : *it)
+                        kv.as.push_back(e.get<std::string>());
+                    w.add_kv(kv);
+                }
             } else if (it->is_object()) {
                 // 一级嵌套（如 vision 的 rope_parameters）展平到同前缀：
                 // vision.rope_parameters.rope_theta -> vision.rope_theta
@@ -950,18 +967,23 @@ size_t convert_tensors(lhm::LmfWriter& w,
             if (!seen.insert(e.name).second)
                 die("duplicate tensor name across shards: " + e.name);
 
-            // Gemma4 多模态（视觉塔/音频塔/投影层）保留并归一化落盘；
+            // 多模态权重保留并归一化落盘：
+            //   - gemma4：视觉塔 / 音频塔 / embed_*；
+            //   - muse_glimmer：vision_tower / vision_adapter /
+            //     vision_projection（Muse Glimmer 1.5 视觉塔）；
             // 其余既有模型仍跳过这些非文本作用域权重（各自模型侧未支持）。
             const bool gemma4_mm = (arch == "gemma4");
+            const bool muse_mm = (arch == "muse_glimmer");
             if (e.name.rfind("model.vision_adapter.", 0) == 0 ||
-                e.name.rfind("model.vision_projection.", 0) == 0)
+                e.name.rfind("model.vision_projection.", 0) == 0) {
+                if (!muse_mm) continue;
+            } else if (!gemma4_mm && !muse_mm &&
+                       (e.name.rfind("model.vision_tower.", 0) == 0 ||
+                        e.name.rfind("model.audio_tower.", 0) == 0 ||
+                        e.name.rfind("model.embed_vision.", 0) == 0 ||
+                        e.name.rfind("model.embed_audio.", 0) == 0)) {
                 continue;
-            if (!gemma4_mm &&
-                (e.name.rfind("model.vision_tower.", 0) == 0 ||
-                 e.name.rfind("model.audio_tower.", 0) == 0 ||
-                 e.name.rfind("model.embed_vision.", 0) == 0 ||
-                 e.name.rfind("model.embed_audio.", 0) == 0))
-                continue;
+            }
 
             std::string name = normalize_tensor_name(e.name);
 

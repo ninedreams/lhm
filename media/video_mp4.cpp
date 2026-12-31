@@ -1,14 +1,15 @@
 // MP4/MOV（ISO BMFF）容器最小解析 + H.264/AVC 解码（OpenH264）。
 //
 // 定位与边界：
-//   - 只解析「moov 内含完整 stbl」的常规 MP4/MOV（非分片 MP4 / moof）；
+//   - 解析常规 MP4/MOV（moov 内完整 stbl）以及分片 MP4（moof/traf/
+//     tfhd+trun 描述样本、mdat 存数据；moov 的 stbl 为空表）；
 //   - 只取 video 轨（hdlr handler_type == 'vide'）且编码为 avc1 / avc3
 //     （样本内 NAL 长度前缀由 avcC 的 lengthSizeMinusOne 决定）；
 //   - H.264 熵解码与重建交给 thirdparty/openh264（纯 C++ 回退路径编译，
 //     见根 CMakeLists 的 lhm_openh264 目标）；本文件负责解复用、
 //     Annex-B 组装、YUV420 -> RGB 转换与帧预算控制；
 //   - 缺少 thirdparty/openh264 时（LHM_HAVE_OPENH264 未定义）显式报错；
-//   - 非 avc1/avc3 视频编码、分片 MP4 等显式报错并说明原因。
+//   - 非 avc1/avc3 视频编码等显式报错并说明原因。
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -97,6 +98,7 @@ bool find_path(const uint8_t* data, Box start, const uint32_t* path, int n,
 
 struct Mp4VideoTrack {
     uint32_t timescale = 0;
+    uint32_t track_id = 1;
     int      width = 0, height = 0;
     int      nal_len_size = 4;
     std::vector<uint8_t> sps, pps;
@@ -236,6 +238,7 @@ bool parse_stbl_samples(const uint8_t* data, size_t file_size, const Box& stbl,
                 sample_sizes[i] = rd32be(data + b.begin + 12 + (size_t)i * 4);
         }
     }
+    if (sample_sizes.empty()) return true;   // 分片 MP4：样本在 moof 中
 
     // stco / co64：chunk 文件偏移
     std::vector<uint64_t> chunk_offsets;
@@ -371,8 +374,176 @@ bool parse_stbl_samples(const uint8_t* data, size_t file_size, const Box& stbl,
         return false;
     }
     if (count == 0) {
+        // 空 stbl：可能是分片 MP4（样本在 moof 里），由调用方尝试分片解析
+        return true;
+    }
+    return true;
+}
+
+// 分片 MP4（fMP4）：顺序扫描顶层 moof，解析匹配视频轨的 traf。
+// 支持 tfhd（base_data_offset / default-base-is-moof / 默认时长、大小、
+// flags）与 trun（data_offset、样本时长/大小/flags/cts）。样本偏移按
+// 文件内绝对字节记录，后续解码路径与常规 MP4 完全共用。
+bool parse_fragment_samples(const uint8_t* data, size_t n,
+                            Mp4VideoTrack& track, std::string* err) {
+    const size_t kMaxSamples = 1u << 22;
+    uint64_t total_duration = 0;
+    size_t   pos = 0;
+    Box      b;
+    while (pos < n) {
+        const size_t box_start = pos;
+        if (!next_box(data, n, pos, b)) break;
+        if (b.type != fourcc('m', 'o', 'o', 'f')) continue;
+
+        // moof 内的 traf
+        size_t tpos = b.begin;
+        Box    traf;
+        while (tpos < b.begin + b.size) {
+            if (!next_box(data, b.begin + b.size, tpos, traf)) break;
+            if (traf.type != fourcc('t', 'r', 'a', 'f')) continue;
+
+            Box tfhd;
+            if (!find_box(data, traf.begin, traf.begin + traf.size,
+                          fourcc('t', 'f', 'h', 'd'), tfhd) ||
+                tfhd.size < 8) {
+                continue;
+            }
+            const size_t   tend = tfhd.begin + tfhd.size;
+            const uint32_t hflags = rd32be(data + tfhd.begin) & 0xFFFFFFu;
+            const uint32_t tid    = rd32be(data + tfhd.begin + 4);
+            if (tid != track.track_id) continue;
+            size_t p = tfhd.begin + 8;
+            uint64_t base = box_start;
+            uint32_t def_dur = 0, def_size = 0;
+            if (hflags & 0x000001) {   // base-data-offset
+                if (p + 8 > tend) {
+                    if (err) *err = "mp4: tfhd truncated";
+                    return false;
+                }
+                base = rd64be(data + p);
+                p += 8;
+            }
+            if (hflags & 0x000002) {   // sample-description-index
+                if (p + 4 > tend) {
+                    if (err) *err = "mp4: tfhd truncated";
+                    return false;
+                }
+                p += 4;
+            }
+            if (hflags & 0x000008) {   // default-sample-duration
+                if (p + 4 > tend) {
+                    if (err) *err = "mp4: tfhd truncated";
+                    return false;
+                }
+                def_dur = rd32be(data + p);
+                p += 4;
+            }
+            if (hflags & 0x000010) {   // default-sample-size
+                if (p + 4 > tend) {
+                    if (err) *err = "mp4: tfhd truncated";
+                    return false;
+                }
+                def_size = rd32be(data + p);
+                p += 4;
+            }
+            if (hflags & 0x000020) {   // default-sample-flags
+                if (p + 4 > tend) {
+                    if (err) *err = "mp4: tfhd truncated";
+                    return false;
+                }
+                p += 4;
+            }
+
+            // traf 内的 trun（通常 1 个；多个时顺序连续存放样本）
+            uint64_t cursor = base;
+            size_t   rpos   = traf.begin;
+            Box      trun;
+            while (rpos < traf.begin + traf.size) {
+                if (!next_box(data, traf.begin + traf.size, rpos, trun))
+                    break;
+                if (trun.type != fourcc('t', 'r', 'u', 'n')) continue;
+                const size_t rend = trun.begin + trun.size;
+                if (trun.size < 8) {
+                    if (err) *err = "mp4: trun truncated";
+                    return false;
+                }
+                const uint32_t tflags = rd32be(data + trun.begin) & 0xFFFFFFu;
+                const uint32_t count  = rd32be(data + trun.begin + 4);
+                size_t q = trun.begin + 8;
+                bool has_off = false;
+                int32_t data_off = 0;
+                if (tflags & 0x000001) {
+                    if (q + 4 > rend) {
+                        if (err) *err = "mp4: trun truncated";
+                        return false;
+                    }
+                    data_off = (int32_t)rd32be(data + q);
+                    has_off  = true;
+                    q += 4;
+                }
+                if (tflags & 0x000004) {   // first-sample-flags
+                    if (q + 4 > rend) {
+                        if (err) *err = "mp4: trun truncated";
+                        return false;
+                    }
+                    q += 4;
+                }
+                const uint64_t per =
+                    ((tflags & 0x000100) ? 4u : 0u) +
+                    ((tflags & 0x000200) ? 4u : 0u) +
+                    ((tflags & 0x000400) ? 4u : 0u) +
+                    ((tflags & 0x000800) ? 4u : 0u);
+                if (count > kMaxSamples ||
+                    (uint64_t)count * per > (uint64_t)(rend - q)) {
+                    if (err) *err = "mp4: trun truncated or sample count out "
+                                    "of range";
+                    return false;
+                }
+                if (track.sizes.size() + count > kMaxSamples ||
+                    track.sizes.size() + count > n) {
+                    if (err) *err = "mp4: sample count out of range";
+                    return false;
+                }
+                if (has_off)
+                    cursor = (uint64_t)((int64_t)base + (int64_t)data_off);
+                const bool size_known =
+                    (tflags & 0x000200) || (hflags & 0x000010);
+                if (!size_known) {
+                    if (err) *err = "mp4: fragmented sample size missing";
+                    return false;
+                }
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t dur = def_dur;
+                    uint32_t sz  = def_size;
+                    if (tflags & 0x000100) {
+                        dur = rd32be(data + q);
+                        q += 4;
+                    }
+                    if (tflags & 0x000200) {
+                        sz = rd32be(data + q);
+                        q += 4;
+                    }
+                    if (tflags & 0x000400) q += 4;   // sample_flags
+                    if (tflags & 0x000800) q += 4;   // sample_cts
+                    if (cursor > n || (uint64_t)sz > n - cursor) {
+                        if (err) *err = "mp4: sample offset out of file bounds";
+                        return false;
+                    }
+                    track.sizes.push_back(sz);
+                    track.offsets.push_back(cursor);
+                    cursor += sz;
+                    total_duration += dur;
+                }
+            }
+        }
+    }
+    if (track.sizes.empty()) {
         if (err) *err = "mp4: no video samples";
         return false;
+    }
+    if (total_duration > 0 && track.timescale > 0) {
+        track.fps = (double)track.sizes.size() * (double)track.timescale /
+                    (double)total_duration;
     }
     return true;
 }
@@ -382,7 +553,7 @@ bool parse_mp4(const uint8_t* data, size_t n, Mp4VideoTrack& track,
                std::string* err) {
     Box moov;
     if (!find_box(data, 0, n, fourcc('m', 'o', 'o', 'v'), moov)) {
-        if (err) *err = "mp4: moov box missing (fragmented mp4 not supported)";
+        if (err) *err = "mp4: moov box missing";
         return false;
     }
     // 顺序遍历 moov 内的 trak
@@ -415,6 +586,15 @@ bool parse_mp4(const uint8_t* data, size_t n, Mp4VideoTrack& track,
             track.timescale = rd32be(data + mdhd.begin + 12);
         }
 
+        // tkhd：track_ID（分片 MP4 的 traf/tfhd 按它匹配轨道）
+        Box tkhd;
+        if (find_box(data, trak.begin, trak.begin + trak.size,
+                     fourcc('t', 'k', 'h', 'd'), tkhd)) {
+            const size_t idoff = data[tkhd.begin] == 1 ? 20 : 12;
+            if (tkhd.size >= idoff + 4)
+                track.track_id = rd32be(data + tkhd.begin + idoff);
+        }
+
         // stbl
         Box stbl;
         const uint32_t stbl_path[3] = {fourcc('m', 'd', 'i', 'a'),
@@ -430,6 +610,9 @@ bool parse_mp4(const uint8_t* data, size_t n, Mp4VideoTrack& track,
         }
         if (!parse_stsd(data, stsd, track, err)) return false;
         if (!parse_stbl_samples(data, n, stbl, track, err)) return false;
+        if (track.sizes.empty() &&
+            !parse_fragment_samples(data, n, track, err))
+            return false;
         return true;
     }
     if (err) *err = "mp4: no video track (avc1/avc3) found";

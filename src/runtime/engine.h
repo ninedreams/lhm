@@ -214,6 +214,7 @@ private:
         int         n_tok;
         std::string placeholder;
         int         part_index;
+        int         row_offset = 0;   // 在 encode_media(part) 输出中的起始行
     };
     // parts -> user 文本（媒体展开为 占位符 × media_token_count）。
     // 失败时写 last_error_ 并返回 false（不支持的类型 / 缺占位符）。
