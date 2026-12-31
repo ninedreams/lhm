@@ -383,6 +383,10 @@ void moe_ffn(const MoeParams& p, const float* x, float* out,
         if (p.full_fn(p.gemv_ctx, fp)) return;
     }
 
+    // 上面的全 GPU 路径失败（或无该路径）时，下面立刻会在 CPU 上读取 x /
+    // 写临时缓冲：先排空挂起的 Metal 批处理，保证输入已被 GPU 写好。
+    duma::flush_shared();
+
     // Gemma4：router 输入先过无权重 RMSNorm * 1/sqrt(H) * router.scale
     //（Qwen4 router_scale == nullptr，直接用 x）。
     // rtmp/probs 用 FBuf：注册 Metal 共享内存，router 投影可走后端 gemv。

@@ -365,6 +365,11 @@ struct ExtensionOp {
     std::string (*dump_attrs)(const void* params) = nullptr;
     // L3 提供的参数深拷贝：图节点自持参数，调用方可安全使用栈上临时值。
     std::shared_ptr<void> (*clone_params)(const void* params) = nullptr;
+    // Metal 批处理声明：true 表示该扩展算子在设备路径上只把内核编码进
+    // 当前 pending command buffer（或内部先 flush 再退回 CPU），图执行器
+    // 无需在执行前强制 flush 挂起的 GPU 工作。所有 CPU 回退分支都必须
+    // 自行 flush（例如 ops::moe_ffn 在 full_fn 失败后先 flush_shared）。
+    bool      metal_batchable = false;
 };
 
 // 节点稳定名：Extension 节点取 L3 注册名，其余取通用算子名。

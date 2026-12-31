@@ -570,3 +570,314 @@ TEST(KernelTable, PlanRebuildsOnGraphMutation) {
     EXPECT_EQ(plan.at(0).fn, swiglu->fn)
         << "结构变了仍复用旧 kernel：幂等键漏了版本号";
 }
+
+// 端到端批量 prefill（Metal）：量化 tiny 上长度 > kBatchMinPrefix 的 prompt
+// 走批量层栈图（half-MMA 批量 GEMM + 批量设备注意力/DeltaNet + Gemm/Extension
+// 不打断批处理），与 CPU 批量路径 logits 一致。
+TEST(BackendGolden, MetalBatchPrefillMatchesCpu) {
+    if (!metal::gemv_supported()) GTEST_SKIP() << "metal backend 不可用";
+    const std::string path = fixture_path();
+    if (!std::ifstream(path).good()) write_quant_tiny(path);
+    Loaded cpu = load(path, "cpu");
+    Loaded mtl = load(path, "metal");
+    ASSERT_TRUE(cpu.q != nullptr);
+    ASSERT_TRUE(mtl.q != nullptr);
+    ASSERT_TRUE(mtl.q->metal_gemv_active());
+    std::vector<int> prompt;
+    for (int i = 0; i < 12; ++i) prompt.push_back((i * 7 + 1) % kV);
+    cpu.q->reset_state();
+    const auto ref = cpu.model->forward(prompt, 0);
+    mtl.q->reset_state();
+    const auto got = mtl.model->forward(prompt, 0);
+    ASSERT_EQ(ref.size(), (size_t)kV);
+    expect_close(ref, got, 5e-3f);
+    cpu.lmf->close();
+    mtl.lmf->close();
+}
+
+// ---------------------------------------------------------------------------
+// P0 回归：Metal gemv 自适应线程组（大列宽 / 奇数行）、批量 prefill 设备
+// 注意力与批量 DeltaNet 必须与逐 token 路径一致。
+// ---------------------------------------------------------------------------
+TEST(BackendGolden, MetalGemvKernelLargeColsMatchesCpu) {
+    if (!metal::gemv_supported()) GTEST_SKIP() << "metal backend 不可用";
+    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    struct Shape { uint32_t rows, cols; };
+    for (Shape sh : {Shape{5, 2560}, Shape{3, 1024}, Shape{2, 512}}) {
+        const uint32_t rows = sh.rows, cols = sh.cols;
+        auto roundp = [&](size_t b) { return ((b + ps - 1) / ps) * ps; };
+        const size_t region = roundp(
+            (size_t)quant::nbytes(Type::Q8_K, (uint64_t)rows * cols));
+        const size_t xbytes = roundp((size_t)cols * 4);
+        const size_t ybytes = roundp((size_t)rows * 4);
+        const size_t total = 2 * region + xbytes + 2 * ybytes;
+        void* base = nullptr;
+        ASSERT_EQ(0, posix_memalign(&base, ps, total));
+        std::memset(base, 0, total);
+        uint8_t* w1buf = (uint8_t*)base;
+        uint8_t* w2buf = w1buf + region;
+        float* x = (float*)(w2buf + region);
+        float* y1 = (float*)((uint8_t*)x + xbytes);
+        float* y2 = (float*)((uint8_t*)y1 + ybytes);
+        ASSERT_TRUE(metal::register_shared(base, total)) << "共享内存注册失败";
+        for (uint32_t i = 0; i < cols; ++i) x[i] = rnd() * 2.f;
+        std::vector<float> src((size_t)rows * cols);
+        for (auto& v : src) v = rnd();
+        for (Type t : {Type::F16, Type::Q8_0, Type::Q4_0, Type::Q2_K,
+                       Type::Q3_K, Type::Q4_K, Type::Q5_K, Type::Q6_K,
+                       Type::Q8_K}) {
+            const size_t nb = (size_t)quant::nbytes(t, (uint64_t)rows * cols);
+            std::memset(w1buf, 0, region);
+            std::memset(w2buf, 0, region);
+            quant::quantize_f32(t, src.data(), cols * rows, w1buf);
+            // 第二个矩阵用源数据翻转，检验 gemv2 两路互不串扰。
+            std::vector<float> src2 = src;
+            for (auto& v : src2) v = -v;
+            quant::quantize_f32(t, src2.data(), cols * rows, w2buf);
+            std::vector<float> deq(cols * rows), deq2(cols * rows);
+            quant::dequant_f32(t, w1buf, cols * rows, deq.data());
+            quant::dequant_f32(t, w2buf, cols * rows, deq2.data());
+            const uint32_t dt = (uint32_t)t;
+            ASSERT_TRUE(metal::gemv_dtype(dt, w1buf, x, y1, rows, cols))
+                << quant::name(t) << " gemv kernel 未执行";
+            std::vector<float> g1(rows);
+            for (uint32_t r = 0; r < rows; ++r) g1[r] = y1[r];
+            ASSERT_TRUE(metal::gemv2_dtype(dt, w1buf, w2buf, x, y1, y2,
+                                           rows, cols))
+                << quant::name(t) << " gemv2 kernel 未执行";
+            for (uint32_t r = 0; r < rows; ++r) {
+                float ref1 = 0.f, ref2 = 0.f;
+                for (uint32_t i = 0; i < cols; ++i) {
+                    ref1 += deq[(size_t)r * cols + i] * x[i];
+                    ref2 += deq2[(size_t)r * cols + i] * x[i];
+                }
+                const float tol1 = 2e-2f * std::max(1.f, std::fabs(ref1));
+                const float tol2 = 2e-2f * std::max(1.f, std::fabs(ref2));
+                EXPECT_NEAR(ref1, g1[r], tol1)
+                    << quant::name(t) << " rows=" << rows << " cols=" << cols
+                    << " row " << r;
+                EXPECT_NEAR(ref1, y1[r], tol1);
+                EXPECT_NEAR(ref2, y2[r], tol2);
+            }
+        }
+        metal::unregister_shared(base);
+        std::free(base);
+    }
+}
+
+TEST(BackendGolden, MetalBatchedAttentionMatchesPerToken) {
+    if (!metal::gemv_supported()) GTEST_SKIP() << "metal backend 不可用";
+    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    struct Cfg {
+        bool q_gate, out_gate, plain_norm, v_norm;
+        int window;
+        float softcap;
+    };
+    const Cfg cfgs[] = {
+        {true, false, false, false, 0, 0.f},
+        {false, true, true, true, 3, 30.f},
+    };
+    struct Shape { int NH, NK; };
+    const Shape shapes[] = {{4, 2}, {5, 1}};
+    for (const Shape& shp : shapes)
+    for (const Cfg& cfg : cfgs) {
+        const int NH = shp.NH, NK = shp.NK, HD = 64, half = 32, n = 5;
+        const size_t qrow = (size_t)NH * HD * (cfg.q_gate ? 2u : 1u);
+        const size_t kvrow = (size_t)NK * HD;
+        const size_t orow = (size_t)NH * HD;
+        const size_t qbytes = (size_t)n * qrow * 4;
+        const size_t kvbytes = (size_t)n * kvrow * 4;
+        const size_t obytes = (size_t)n * orow * 4;
+        const size_t cache_bytes = (size_t)16 * NK * HD * sizeof(uint16_t);
+        const size_t rope_bytes = (size_t)n * 2 * half * 4;
+        size_t off = 0;
+        auto amt = [&](size_t bytes) {
+            size_t o = off;
+            off += ((bytes + ps - 1) / ps) * ps;
+            return o;
+        };
+        const size_t oq = amt(qbytes), ok = amt(kvbytes), ov = amt(kvbytes);
+        const size_t oob = amt(obytes), oos = amt(obytes);
+        const size_t og = amt(obytes);
+        const size_t okcb = amt(cache_bytes), ovcb = amt(cache_bytes);
+        const size_t okcs = amt(cache_bytes), ovcs = amt(cache_bytes);
+        const size_t oqn = amt((size_t)HD * 4), okn = amt((size_t)HD * 4);
+        const size_t orc = amt(rope_bytes), ors = amt(rope_bytes);
+        const size_t total = off;
+        void* base = nullptr;
+        ASSERT_EQ(0, posix_memalign(&base, ps, total));
+        std::memset(base, 0, total);
+        uint8_t* bp = (uint8_t*)base;
+        float* q = (float*)(bp + oq);
+        float* k = (float*)(bp + ok);
+        float* v = (float*)(bp + ov);
+        float* out_b = (float*)(bp + oob);
+        float* out_s = (float*)(bp + oos);
+        float* gate = (float*)(bp + og);
+        float* kc_b = (float*)(bp + okcb);
+        float* vc_b = (float*)(bp + ovcb);
+        float* kc_s = (float*)(bp + okcs);
+        float* vc_s = (float*)(bp + ovcs);
+        float* qn = (float*)(bp + oqn);
+        float* kn = (float*)(bp + okn);
+        float* rc = (float*)(bp + orc);
+        float* rs = (float*)(bp + ors);
+        ASSERT_TRUE(metal::register_shared(base, total));
+        for (size_t i = 0; i < (size_t)n * qrow; ++i) q[i] = rnd();
+        for (size_t i = 0; i < (size_t)n * kvrow; ++i) { k[i] = rnd(); v[i] = rnd(); }
+        for (size_t i = 0; i < (size_t)n * orow; ++i) gate[i] = rnd();
+        for (int i = 0; i < HD; ++i) { qn[i] = 1.f + 0.2f * rnd(); kn[i] = 1.f + 0.2f * rnd(); }
+        for (size_t i = 0; i < (size_t)n * 2 * half; ++i) { rc[i] = rnd() * 0.5f; rs[i] = rnd() * 0.5f; }
+
+        metal::AttnArgs a{};
+        a.qbuf = q; a.kbuf = k; a.vbuf = v;
+        a.out_gate = cfg.out_gate ? gate : nullptr;
+        a.out = out_b;
+        a.k_cache = kc_b; a.v_cache = vc_b;
+        a.q_norm_w = qn; a.k_norm_w = kn;
+        a.rope_cos = rc; a.rope_sin = rs;
+        a.NH = NH; a.NK = NK; a.HD = HD; a.half = half;
+        a.scale = 1.f / std::sqrt((float)HD); a.eps = 1e-5f;
+        a.softcap = cfg.softcap; a.window = cfg.window;
+        a.q_gate = cfg.q_gate ? 1 : 0;
+        a.plain_norm = cfg.plain_norm ? 1 : 0;
+        a.v_norm = cfg.v_norm ? 1 : 0;
+        a.write_kv = 1; a.ctx_pos = 0;
+        a.n = n;
+        a.q_row = qrow; a.kv_row = kvrow; a.o_row = orow; a.og_row = orow;
+        a.rope_stride = (size_t)2 * half;
+        ASSERT_TRUE(metal::attention_decode(a)) << "batched attention_decode 未执行";
+        metal::flush();
+
+        for (int t = 0; t < n; ++t) {
+            metal::AttnArgs s{};
+            s.qbuf = q + (size_t)t * qrow;
+            s.kbuf = k + (size_t)t * kvrow;
+            s.vbuf = v + (size_t)t * kvrow;
+            s.out_gate = cfg.out_gate ? gate + (size_t)t * orow : nullptr;
+            s.out = out_s + (size_t)t * orow;
+            s.k_cache = kc_s; s.v_cache = vc_s;
+            s.q_norm_w = qn; s.k_norm_w = kn;
+            s.rope_cos = rc + (size_t)t * 2 * half;
+            s.rope_sin = rs + (size_t)t * 2 * half;
+            s.NH = NH; s.NK = NK; s.HD = HD; s.half = half;
+            s.scale = a.scale; s.eps = a.eps; s.softcap = cfg.softcap;
+            s.window = cfg.window;
+            s.q_gate = a.q_gate; s.plain_norm = a.plain_norm;
+            s.v_norm = a.v_norm; s.write_kv = 1;
+            s.ctx_pos = t;
+            ASSERT_TRUE(metal::attention_decode(s)) << "single attention_decode 未执行 t=" << t;
+            metal::flush();
+        }
+        for (size_t i = 0; i < (size_t)n * orow; ++i) {
+            ASSERT_TRUE(std::isfinite(out_b[i]));
+            EXPECT_NEAR(out_b[i], out_s[i], 1e-5f) << "cfg=" << cfg.q_gate << " idx=" << i;
+        }
+        metal::unregister_shared(base);
+        std::free(base);
+    }
+}
+
+TEST(BackendGolden, MetalBatchedDeltaNetMatchesPerToken) {
+    if (!metal::gemv_supported()) GTEST_SKIP() << "metal backend 不可用";
+    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    struct Cfg { bool shared_ab, z_sigmoid; };
+    const Cfg cfgs[] = {{false, false}, {true, true}};
+    for (const Cfg& cfg : cfgs) {
+        const int nk = 2, nv = 4, dk = 16, dv = 16, kw = 4, n = 6;
+        const size_t C = (size_t)(2 * nk * dk + nv * dv);
+        const size_t zrow = (size_t)nv * dv;
+        const size_t abrow = cfg.shared_ab ? (size_t)2 * nv : (size_t)nv;
+        const size_t a_off = cfg.shared_ab ? (size_t)nv : 0u;
+        const size_t b_off = 0u;
+        size_t off = 0;
+        auto alloc = [&](size_t bytes) {
+            size_t o = off;
+            off += ((bytes + ps - 1) / ps) * ps;
+            return o;
+        };
+        const size_t oqkv_b = alloc((size_t)n * C * 4);
+        const size_t oqkv_s = alloc((size_t)n * C * 4);
+        const size_t oz = alloc((size_t)n * zrow * 4);
+        const size_t oab = alloc((size_t)n * abrow * 4);
+        const size_t oob = alloc((size_t)n * zrow * 4);
+        const size_t oos = alloc((size_t)n * zrow * 4);
+        const size_t ost_b = alloc((size_t)nv * dk * dv * 4);
+        const size_t ost_s = alloc((size_t)nv * dk * dv * 4);
+        const size_t ohist_b = alloc((size_t)(kw - 1) * C * 4);
+        const size_t ohist_s = alloc((size_t)(kw - 1) * C * 4);
+        const size_t ocw = alloc((size_t)C * kw * 4);
+        const size_t oal = alloc((size_t)nv * 4);
+        const size_t odb = alloc((size_t)nv * 4);
+        const size_t ogn = alloc((size_t)dv * 4);
+        const size_t total = off;
+        void* base = nullptr;
+        ASSERT_EQ(0, posix_memalign(&base, ps, total));
+        std::memset(base, 0, total);
+        uint8_t* bp = (uint8_t*)base;
+        float* qkv_b = (float*)(bp + oqkv_b);
+        float* qkv_s = (float*)(bp + oqkv_s);
+        float* z = (float*)(bp + oz);
+        float* ab = (float*)(bp + oab);
+        float* out_b = (float*)(bp + oob);
+        float* out_s = (float*)(bp + oos);
+        float* st_b = (float*)(bp + ost_b);
+        float* st_s = (float*)(bp + ost_s);
+        float* hist_b = (float*)(bp + ohist_b);
+        float* hist_s = (float*)(bp + ohist_s);
+        float* cw = (float*)(bp + ocw);
+        float* al = (float*)(bp + oal);
+        float* db = (float*)(bp + odb);
+        float* gn = (float*)(bp + ogn);
+        ASSERT_TRUE(metal::register_shared(base, total));
+        for (size_t i = 0; i < (size_t)n * C; ++i) qkv_b[i] = qkv_s[i] = rnd();
+        for (size_t i = 0; i < (size_t)n * zrow; ++i) z[i] = rnd();
+        for (size_t i = 0; i < (size_t)n * abrow; ++i) ab[i] = rnd();
+        for (size_t i = 0; i < (size_t)nv * dk * dv; ++i) st_b[i] = st_s[i] = 0.01f * rnd();
+        for (size_t i = 0; i < (size_t)(kw - 1) * C; ++i) hist_b[i] = hist_s[i] = rnd();
+        for (size_t i = 0; i < (size_t)C * kw; ++i) cw[i] = 0.5f * rnd();
+        for (int i = 0; i < nv; ++i) { al[i] = rnd(); db[i] = rnd(); }
+        for (int i = 0; i < dv; ++i) gn[i] = 1.f + 0.2f * rnd();
+
+        metal::DeltaNetArgs a{};
+        a.qkv_in = qkv_b; a.z = z; a.a = ab; a.b = ab; a.out = out_b;
+        a.dn_state = st_b; a.dn_conv_hist = hist_b;
+        a.conv_w = cw; a.a_log = al; a.dt_bias = db; a.gnorm = gn;
+        a.nk = nk; a.nv = nv; a.dk = dk; a.dv = dv; a.kw = kw;
+        a.eps = 1e-5f; a.a_off = (int)a_off; a.b_off = (int)b_off;
+        a.z_sigmoid = cfg.z_sigmoid ? 1 : 0;
+        a.n = n;
+        a.qkv_row = C; a.z_row = zrow; a.a_row = abrow; a.b_row = abrow;
+        ASSERT_TRUE(metal::deltanet_step(a)) << "batched deltanet_step 未执行";
+        metal::flush();
+
+        for (int t = 0; t < n; ++t) {
+            metal::DeltaNetArgs s{};
+            s.qkv_in = qkv_s + (size_t)t * C;
+            s.z = z + (size_t)t * zrow;
+            s.a = ab + (size_t)t * abrow;
+            s.b = ab + (size_t)t * abrow;
+            s.out = out_s + (size_t)t * zrow;
+            s.dn_state = st_s; s.dn_conv_hist = hist_s;
+            s.conv_w = cw; s.a_log = al; s.dt_bias = db; s.gnorm = gn;
+            s.nk = nk; s.nv = nv; s.dk = dk; s.dv = dv; s.kw = kw;
+            s.eps = 1e-5f; s.a_off = (int)a_off; s.b_off = (int)b_off;
+            s.z_sigmoid = cfg.z_sigmoid ? 1 : 0;
+            ASSERT_TRUE(metal::deltanet_step(s)) << "single deltanet_step 未执行 t=" << t;
+            metal::flush();
+        }
+        for (size_t i = 0; i < (size_t)n * zrow; ++i) {
+            ASSERT_TRUE(std::isfinite(out_b[i]));
+            EXPECT_NEAR(out_b[i], out_s[i], 1e-5f)
+                << "shared_ab=" << cfg.shared_ab << " out idx=" << i;
+        }
+        for (size_t i = 0; i < (size_t)nv * dk * dv; ++i)
+            EXPECT_NEAR(st_b[i], st_s[i], 1e-5f)
+                << "shared_ab=" << cfg.shared_ab << " state idx=" << i;
+        for (size_t i = 0; i < (size_t)(kw - 1) * C; ++i)
+            EXPECT_NEAR(hist_b[i], hist_s[i], 1e-5f)
+                << "shared_ab=" << cfg.shared_ab << " hist idx=" << i;
+        metal::unregister_shared(base);
+        std::free(base);
+    }
+}
