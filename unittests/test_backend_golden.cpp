@@ -539,7 +539,7 @@ TEST(KernelTable, PlanFreezesNodesInOrder) {
 }
 
 // 幂等键必须包含图结构版本：只比节点数会把"节点数不变但换算子"的图
-// 当成同一张图，沿用旧 KernelEntry 静默跑错内核（审查 P1-③）。
+// 当成同一张图，沿用旧 KernelEntry 静默跑错内核。
 TEST(KernelTable, PlanRebuildsOnGraphMutation) {
     const auto* norm = duma::KernelTable::instance().get(
         lhm::kernels::op_id(OpType::RMSNorm), duma::BackendKind::Cpu);

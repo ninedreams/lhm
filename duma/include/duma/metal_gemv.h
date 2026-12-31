@@ -60,6 +60,13 @@ bool gemv2_dtype(uint32_t dtype, const uint8_t* w1, const uint8_t* w2,
                  const float* x, float* y1, float* y2,
                  uint32_t rows, uint32_t cols);
 
+// 批量 GEMM（prefill / batch LMHead）：Y (n, rows) = X (n, cols) @ W^T。
+// X/Y 行主序（x[t] = X + t * cols，y[t] = Y + t * rows）；w/x/y 须位于
+// 已注册共享内存内。仅支持 Q4_K(12) / Q6_K(14) / Q8_K(15) 且 cols % 256 == 0；
+// 不支持/未注册时返回 false（调用方回退 CPU gemm）。
+bool gemm_dtype(uint32_t dtype, const uint8_t* w, const float* X, float* Y,
+                uint32_t rows, uint32_t cols, uint32_t n);
+
 // ---- 轻量逐元素/归一化算子（与 gemv 同队列，并入同一批处理）----------
 // 返回 false 表示不支持/指针未就绪，调用方回退 CPU 路径。
 // rmsnorm：y[r] = x[r] * rsqrt(mean(x^2)+eps) * (plus_one ? 1+w : w)，
@@ -70,6 +77,8 @@ bool rmsnorm(const float* x, const float* w, float* y, uint32_t rows,
 bool residual_add(float* dst, const float* src, uint32_t n);
 // swiglu：gu[i] = silu(gate[i]) * up[i]，gu 布局 [gate(0:I)|up(I:2I)]
 bool swiglu(float* gu, uint32_t inter);
+// swiglu_gu：gate/up 分离布局的批量版，out[i] = silu(gate[i]) * up[i]
+bool swiglu_gu(const float* gate, const float* up, float* out, uint32_t n);
 // scale：x[i] *= s（原地）
 bool scale(float* x, uint32_t n, float s);
 // geglu：out[i] = gelu_tanh(a[i]) * b[off_b + i]

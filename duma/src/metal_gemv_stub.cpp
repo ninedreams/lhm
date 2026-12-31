@@ -37,6 +37,11 @@ bool gemv2_dtype(uint32_t, const uint8_t*, const uint8_t*, const float*,
     return false;
 }
 
+bool gemm_dtype(uint32_t, const uint8_t*, const float*, float*,
+                uint32_t, uint32_t, uint32_t) {
+    return false;
+}
+
 void flush() {}
 void begin_batch() {}
 void end_batch() {}
@@ -47,6 +52,7 @@ bool rmsnorm(const float*, const float*, float*, uint32_t, uint32_t, float,
 }
 bool residual_add(float*, const float*, uint32_t) { return false; }
 bool swiglu(float*, uint32_t) { return false; }
+bool swiglu_gu(const float*, const float*, float*, uint32_t) { return false; }
 bool scale(float*, uint32_t, float) { return false; }
 bool geglu(float*, const float*, const float*, uint32_t, uint32_t) {
     return false;

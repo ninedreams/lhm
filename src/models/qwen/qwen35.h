@@ -26,6 +26,10 @@
 
 namespace lhm {
 
+namespace kernels {
+struct BatchPrefillOp;   // L2 批量 prefill 执行上下文（不透明）
+}  // namespace kernels
+
 // kernels::Host：注册式 kernel 只通过这一组能力访问模型
 // 的权重投影与线程池，不再在模型层写 OpType 分派。
 // 非 final：Qwen3.5-VL（视觉塔）等变体继承本类复用全部文本栈
@@ -162,6 +166,20 @@ private:
     // 容量时只改写节点 attrs 的 n。
     GemmTailHelper gemm_tail_;
     bool gemm_tail(const float* X, int n, float* Y);
+    // ---- 批量 prefill（P2：half MMA 批量 GEMM 摊薄权重读取）--------------
+    // 仅当后端支持且各层权重全为 Q4_K/Q6_K/Q8_K（cols % 256 == 0）、维度
+    // 满足内核校验时启用（判据与设备实现均在 L2 kernels::batch_prefill_*）；
+    // 否则 batch_ready_ 保持 false，forward 走原逐 token 图路径（CPU 语义
+    // 不变）。
+    static constexpr int kBatchMax = 32;   // 每组 token 上限（= GEMM BN tile）
+    bool init_batch_metal();
+    // 处理 tokens[t0, t0+m)（m ≤ kBatchMax）：推进 KV cache / deltanet 状态。
+    // emb_overrides 可为空；非空时 ov[t] 非 nullptr 表示该 token 用注入向量。
+    bool forward_batch_metal(const std::vector<int>& tokens, int t0, int m,
+                             int pos, const float* const* emb_overrides);
+    bool batch_ready_ = false;
+    // L2 批量 prefill 执行上下文（不透明类型；设备 scratch 由 L2 持有）
+    kernels::BatchPrefillOp* batch_op_ = nullptr;
     // ---- 计算图执行 --------------------------------------------------
     // 执行器按后端选择同一张图：
     //   HostGraphExecutor —— host 执行器（CPU 内核；Metal 统一内存下
@@ -211,8 +229,7 @@ private:
 
     // 内嵌 chat_template.jinja 是否带 reasoning_effort 指令（Qwen3.8 官方
     // 模板：thinking 开启时 system 段追加 reasoning effort 说明，默认
-    // xhigh）。旧 lmf（Qwen3.5-4B）无该 asset 或模板不含该变量时保持
-    // 原有 Qwen3.5 提示词不变。
+    // xhigh）。
     bool reasoning_effort_prompt_ = false;
 
     // ---- L0 设备持久状态 ------------------------------------------------

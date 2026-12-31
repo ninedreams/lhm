@@ -29,6 +29,7 @@
 #include <cstring>
 #include <thread>
 
+#include "kernels/fused_backend.h"
 #include "kernels/graph_exec.h"
 #include "kernels/kernel_call.h"
 #include "kernels/kernel_caps.h"
@@ -47,7 +48,10 @@ std::string sk(const char* prefix, int idx) {
 } // namespace
 
 Qwen35::Qwen35() = default;
-Qwen35::~Qwen35() = default;   // graph_exec_ 在此可见完整类型
+Qwen35::~Qwen35() {            // graph_exec_ 在此可见完整类型
+    kernels::batch_prefill_destroy(batch_op_);
+    batch_op_ = nullptr;
+}
 
 // ---------------------------------------------------------------------------
 // config 解析（Qwen3.5 特有键；通用键见 Model::parse_config 默认实现）
@@ -153,6 +157,8 @@ int64_t Qwen35::runtime_memory() const {
         }
     }
     bytes += f32bytes(final_norm_);
+    // 批量 prefill scratch（L2 持有，未启用时为 0）
+    bytes += kernels::batch_prefill_scratch_bytes(batch_op_);
     // RoPE cos/sin 缓存（按位置复用）
     bytes += (int64_t)rope_.bytes();
     // 计算图激活槽位（页对齐堆缓冲）：decode 单 token 图 + prefill/
@@ -734,6 +740,8 @@ bool Qwen35::load_weights(const LmfReader& lmf) {
         if (!freeze_executor_plans()) return false;
     }
     if (host_kind_ == duma::BackendKind::Metal && graph_ready_) {
+        // P2：批量 prefill 路径初始化（失败不致命，forward 自动走逐 token 图）
+        (void)init_batch_metal();
         // Metal 统一内存：先把 lmf 顺序预读到页缓存（受物理内存余量
         // 保护），再做一次 warmup forward 编译 Metal pipeline 并触页，
         // 把首次读盘/建管线的冷启动成本从首 prompt prefill 前移到
@@ -904,6 +912,94 @@ bool Qwen35::gemm_tail(const float* X, int n, float* Y) {
     return gemm_tail_.run(X, n, Y);
 }
 
+// ---------------------------------------------------------------------------
+// 批量 prefill（P2：half MMA 批量 GEMM + 按组推进整层栈）
+//
+// 数值语义与逐 token 图（emit_stack）一致；设备内核、scratch 与命令批
+// 处理全部封装在 L2（kernels::batch_prefill_*），模型层只构造一次层描述。
+// ---------------------------------------------------------------------------
+bool Qwen35::init_batch_metal() {
+    kernels::batch_prefill_destroy(batch_op_);
+    batch_op_ = nullptr;
+    batch_ready_ = false;
+    if (host_kind_ != duma::BackendKind::Metal || layers_.empty()) return false;
+    const ModelConfig& c = cfg_;
+    std::vector<kernels::BatchLayerDesc> descs(layers_.size());
+    auto wref = [](const WMat& m) {
+        return kernels::BatchGemmWeight{m.data, m.rows, m.cols, m.dtype};
+    };
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        Layer& L = layers_[i];
+        kernels::BatchLayerDesc& d = descs[i];
+        d.full_attn    = L.full_attn;
+        d.q_proj       = wref(L.fa.q_proj);
+        d.k_proj       = wref(L.fa.k_proj);
+        d.v_proj       = wref(L.fa.v_proj);
+        d.o_proj       = wref(L.fa.o_proj);
+        d.q_norm       = L.fa.q_norm.data();
+        d.k_norm       = L.fa.k_norm.data();
+        d.k_cache      = L.fa.k_cache.data();
+        d.v_cache      = L.fa.v_cache.data();
+        d.in_qkv       = wref(L.dn.in_qkv);
+        d.in_z         = wref(L.dn.in_z);
+        d.in_a         = wref(L.dn.in_a);
+        d.in_b         = wref(L.dn.in_b);
+        d.out_proj     = wref(L.dn.out_proj);
+        d.conv_w       = L.dn.conv_w.data();
+        d.gnorm        = L.dn.gnorm.data();
+        d.a_log        = L.dn.a_log.data();
+        d.dt_bias      = L.dn.dt_bias.data();
+        d.dn_state     = L.dn.state.data();
+        d.dn_conv_hist = L.dn.conv_hist.data();
+        d.gate_proj    = wref(L.gate_proj);
+        d.up_proj      = wref(L.up_proj);
+        d.down_proj    = wref(L.down_proj);
+        d.input_ln     = L.input_ln.data();
+        d.post_ln      = L.post_ln.data();
+    }
+    kernels::BatchPrefillDesc pd;
+    pd.hidden_size       = c.hidden_size;
+    pd.intermediate_size = c.intermediate_size;
+    pd.n_heads           = c.n_heads;
+    pd.n_kv_heads        = c.n_kv_heads;
+    pd.head_dim          = c.head_dim;
+    pd.lin_num_v_heads   = c.lin_num_v_heads;
+    pd.lin_num_k_heads   = c.lin_num_k_heads;
+    pd.lin_key_dim       = c.lin_key_dim;
+    pd.lin_value_dim     = c.lin_value_dim;
+    pd.lin_conv_kernel   = c.lin_conv_kernel;
+    pd.rms_eps           = c.rms_eps;
+    pd.rot_factor        = c.rot_factor;
+    pd.rope_theta        = c.rope_theta;
+    pd.lin_gate_sigmoid  = c.lin_gate_sigmoid;
+    pd.layers            = descs.data();
+    pd.n_layers          = (int)descs.size();
+    pd.final_norm        = final_norm_.data();
+    batch_op_ = kernels::batch_prefill_create(pd);
+    if (!batch_op_) return false;
+    batch_ready_ = true;
+    LHM_INFO("qwen35: metal 批量 prefill 启用（half MMA GEMM，组大小 {}）",
+             kBatchMax);
+    return true;
+}
+
+bool Qwen35::forward_batch_metal(const std::vector<int>& tokens, int t0,
+                                 int m, int pos, const float* const* ov) {
+    if (!batch_op_) return false;
+    const int H = cfg_.hidden_size;
+    float* xp = kernels::batch_prefill_input(batch_op_);
+    if (!xp) return false;
+    // 输入：embedding 行（CPU 反量化 / 多模态注入覆盖写入输入缓冲）
+    for (int t = 0; t < m; ++t) {
+        float* dst = xp + (size_t)t * H;
+        if (ov && ov[t])
+            std::memcpy(dst, ov[t], sizeof(float) * (size_t)H);
+        else
+            dequant_row(embed_, tokens[(size_t)t0 + t], dst);
+    }
+    return kernels::batch_prefill_run(batch_op_, m, pos);
+}
+
 // 按图执行一次单 token decode（CUDA 设备执行器）：
 //   embedding H2D → rope/pos H2D → 逐节点（或整图 CUDA Graph）→ logits D2H。
 // 持久状态（KV cache / deltanet state/conv_hist）全驻显存，主机副本不再
@@ -989,6 +1085,46 @@ std::vector<float> Qwen35::forward(const std::vector<int>& tokens,
     // 多模态注入状态复位（span 相对本次 tokens 下标）
     reset_emb_cursor();
     const bool has_emb = !pending_emb_.empty();
+    // Metal 批量 prefill：前缀 token 按组走批量 GEMM 层栈（摊薄权重
+    // 读取），末 token 仍走 decode 图算 logits。越界/未启用时走原路径。
+    // 前缀 < 8 token 时不启用：短 prefill 收益有限，且 half MMA 的 fp16
+    // 舍入（~1e-3 logits 级）不达 golden 的严格数值契约（短序列保持原
+    // fp32 图路径的逐位一致语义）。
+    constexpr size_t kBatchMinPrefix = 8;
+    if (batch_ready_ && tokens.size() > kBatchMinPrefix && !state_.ready()) {
+        const int n = (int)tokens.size();
+        bool in_range = true;
+        for (int i = 0; i < n; ++i) {
+            const int tok = tokens[(size_t)i];
+            if (tok < 0 || tok >= c.vocab_size || pos + i >= c.max_ctx) {
+                in_range = false;
+                break;
+            }
+        }
+        if (in_range) {
+            const int prefix = n - 1;
+            for (int t0 = 0; t0 < prefix; t0 += kBatchMax) {
+                const int m = std::min(kBatchMax, prefix - t0);
+                const float* ovs[kBatchMax];
+                for (int i = 0; i < m; ++i)
+                    ovs[i] = has_emb ? emb_row_for(t0 + i) : nullptr;
+                if (!forward_batch_metal(tokens, t0, m, pos + t0, ovs)) {
+                    LHM_ERROR("qwen35::forward: 批量 prefill 失败 @pos {}",
+                              pos + t0);
+                    return {};
+                }
+            }
+            std::vector<float> out((size_t)c.vocab_size);
+            const float* ov = has_emb ? emb_row_for(n - 1) : nullptr;
+            if (!graph_forward(tokens.back(), pos + n - 1, out.data(), ov)) {
+                LHM_ERROR("qwen35::forward: token {} @pos {} 图执行失败",
+                          tokens.back(), pos + n - 1);
+                return {};
+            }
+            if (has_emb && !input_embeddings_consumed("qwen35")) return {};
+            return out;
+        }
+    }
     // prefill 图（host）：多 token prefill 时前缀 token 走无 LMHead 的
     // 层堆栈图（只推进 KV/递推状态），只有最后一个 token 过 decode 图
     // 算 logits——消除 prefill 期逐 token 的 vocab 级 LMHead 开销。
