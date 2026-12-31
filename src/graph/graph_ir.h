@@ -119,11 +119,14 @@ struct StateRef {
 // per-op 类型化 attrs：替掉原 35 字段大联合 OpParams
 // ---------------------------------------------------------------------------
 struct NormAttrs {          // RMSNorm
-    int         n      = 0;
+    int         n      = 0;      // 每行宽度（权重长度）
     float       eps    = 1e-5f;
     const float* weight = nullptr;
     // true: out = x*rms*(1+w)（Gemma 系权重布局）；false: out = x*rms*w
     bool        plus_one = true;
+    // 行数（批量 prefill：每 token 一行，共享同一权重做归一化）。
+    // 默认 1 保持单 token 语义；总元素数 = rows * n。
+    int         rows   = 1;
 };
 struct ElemAttrs {          // ResidualAdd / SwiGLU
     int n = 0;
@@ -140,6 +143,9 @@ struct MatAttrs {           // Gemv / Gemv2 / Gemm / LMHead
     // LMHead / Gemm：logits 先乘该系数（Muse Glimmer output_multiplier），
     // 再做 softcap；默认 1 表示无缩放（既有模型语义不变）
     float logit_scale = 1.f;
+    // Gemm 允许走后端批量快速路径（Metal half-MMA 批量 GEMM：数值近似，
+    // 非逐位一致）。默认 false 保持既有逐位契约（批量 LMHead 尾图等）。
+    bool  fast_batch = false;
 };
 struct AttnAttrs {          // AttentionDecode
     int NH = 0, NK = 0, HD = 0, half = 0;
@@ -163,6 +169,10 @@ struct AttnAttrs {          // AttentionDecode
     // true: 额外输入槽 inputs[3] 是逐元素输出门（NH*HD，head-major），
     // attention 输出 o *= sigmoid(gate)（Muse Glimmer gated attention）
     bool  out_gate   = false;
+    // 一次推进的 token 数（批量 prefill）。>1 时输入/输出槽按 token 行连续
+    // 布局，内核依序按 pos+t 处理每个 token 并写 KV（因果掩码即由序推进）。
+    // 节点专属 rope 表（rope_cos）在 n>1 时为每 token 连续布局（stride 2*half）。
+    int   n          = 1;
 };
 struct DeltaAttrs {         // DeltaNetStep
     int nk = 0, nv = 0, dk = 0, dv = 0, kw = 0;
@@ -178,10 +188,19 @@ struct DeltaAttrs {         // DeltaNetStep
     int  a_off = 0, b_off = 0;
     // z 门激活：false = silu（Qwen3.5），true = sigmoid（Qwen4）
     bool z_sigmoid = false;
+    // 一次推进的 token 数（批量 prefill）。>1 时各输入/输出槽按 token 行连续
+    // 布局，内核依序推进每个 token 的递推状态与 conv 历史（顺序语义不变）。
+    int n = 1;
 };
 struct GluAttrs {           // GeGLU：out[i] = gelu_tanh(a[i]) * b[off_b+i]
-    int64_t n     = 0;
+    int64_t n     = 0;      // 每行宽度
     int64_t off_b = 0;      // 第二输入槽内的元素偏移（Gemma4 PLE 取 u 切片）
+    // 批量形态（Gemma4 PLE 逐 token 切片）：rows 行，行 r 输出写在
+    // out[r*n .. (r+1)*n)，a 取 a[r*a_stride .. +n)，b 取
+    // b[r*b_stride + off_b .. +n)；默认 rows=1 / stride 0 即旧单行语义。
+    int     rows     = 1;
+    int64_t a_stride = 0;   // 0 = n（紧密行）
+    int64_t b_stride = 0;   // 0 = 各行共用同一 b 偏移（不随行推进）
 };
 struct ScaleAttrs {         // Scale：x[i] *= s（in-place）
     int   n = 0;

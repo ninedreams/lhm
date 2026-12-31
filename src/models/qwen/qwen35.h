@@ -26,10 +26,6 @@
 
 namespace lhm {
 
-namespace kernels {
-struct BatchPrefillOp;   // L2 批量 prefill 执行上下文（不透明）
-}  // namespace kernels
-
 // kernels::Host：注册式 kernel 只通过这一组能力访问模型
 // 的权重投影与线程池，不再在模型层写 OpType 分派。
 // 非 final：Qwen3.5-VL（视觉塔）等变体继承本类复用全部文本栈
@@ -150,8 +146,17 @@ private:
     // KV/递推状态；末 token 的 logits 由 decode 图（单 token），多
     // token 的 (B,H) fnorm 行由 Gemm 批量尾图一次投影成 (B,vocab)。
     // host 执行（CUDA 持久状态驻显存时不参与，走 decode 图逐 token）。
+    // bn：一次推进的 token 数（批量 prefill 图）。bn==1 时与 decode/
+    // verify 图的单 token 语义完全一致（Gemv/Gemv2）；bn>1 时槽位按 token
+    // 行连续、投影改用 Gemm、attention/deltanet 节点 attrs.n=bn 依序推进。
+    // rope_batch：bn>1 时每 token 连续的 cos|sin 表（stride 2*half），由模型
+    // 在每次执行前按 pos..pos+bn-1 填充；fast_batch：Gemm 允许后端批量
+    // 快速路径（Metal half-MMA，数值近似）。图 IR/内核与模型无关，其它模型
+    // 的 emit 可复用同一套批量能力。
     void emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
-                    int& x_slot, int& fnorm_slot, int& logits_slot);
+                    int& x_slot, int& fnorm_slot, int& logits_slot,
+                    int bn = 1, const float* rope_batch = nullptr,
+                    bool fast_batch = false);
     void build_verify_graph();
     bool verify_ready_       = false;  // prefill/verify 图已构建且可执行
     int  verify_x_slot_      = -1;     // 图输入槽（embedding 输出）
@@ -166,20 +171,26 @@ private:
     // 容量时只改写节点 attrs 的 n。
     GemmTailHelper gemm_tail_;
     bool gemm_tail(const float* X, int n, float* Y);
-    // ---- 批量 prefill（P2：half MMA 批量 GEMM 摊薄权重读取）--------------
-    // 仅当后端支持且各层权重全为 Q4_K/Q6_K/Q8_K（cols % 256 == 0）、维度
-    // 满足内核校验时启用（判据与设备实现均在 L2 kernels::batch_prefill_*）；
-    // 否则 batch_ready_ 保持 false，forward 走原逐 token 图路径（CPU 语义
-    // 不变）。
+    // ---- 批量 prefill 图（P2：图 IR 驱动的多 token 层栈）------------------
+    // 与 verify 图共用 emit_stack，按 token 批量（bn=kBatchMax）构建：槽位
+    // 按 token 行连续，投影走 Gemm（Metal 可走 half-MMA 快速路径，数值近似），
+    // attention/deltanet 节点 attrs.n=bn 依序推进。host 执行器执行
+    // （CUDA 持久状态驻显存时不启用，走 decode 图逐 token）。批量能力在
+    // 图 IR + host 内核层实现，与具体模型无关（Gemma4/Muse 可复用同一路径）。
     static constexpr int kBatchMax = 32;   // 每组 token 上限（= GEMM BN tile）
-    bool init_batch_metal();
-    // 处理 tokens[t0, t0+m)（m ≤ kBatchMax）：推进 KV cache / deltanet 状态。
-    // emb_overrides 可为空；非空时 ov[t] 非 nullptr 表示该 token 用注入向量。
-    bool forward_batch_metal(const std::vector<int>& tokens, int t0, int m,
+    // 按实际组大小 m 构建/缓存批量图（节点 attrs.n=m、槽位按 m 行缩放）；
+    // m 变化时重建并重新冻结计划。返回是否可执行。
+    bool build_batch_graph(int m);
+    // 处理 tokens[t0, t0+m)（m ≤ kBatchMax）的层栈推进（不含末 token logits）。
+    bool graph_forward_batch(const std::vector<int>& tokens, int t0, int m,
                              int pos, const float* const* emb_overrides);
     bool batch_ready_ = false;
-    // L2 批量 prefill 执行上下文（不透明类型；设备 scratch 由 L2 持有）
-    kernels::BatchPrefillOp* batch_op_ = nullptr;
+    int  batch_m_         = -1;   // 当前批量图对应的组大小（缓存键）
+    int  batch_x_slot_    = -1;   // 批量图输入槽（m 行 H）
+    int  batch_fnorm_slot_ = -1;  // 批量图 final RMSNorm 输出槽
+    ComputeGraph batch_graph_;    // 批量层栈图（bn=kBatchMax，无 LMHead）
+    std::vector<float> batch_rope_;   // 批量 RoPE 表：kBatchMax × 2 × half
+    std::unique_ptr<kernels::HostGraphExecutor> batch_exec_;  // 批量图 host 执行器
     // ---- 计算图执行 --------------------------------------------------
     // 执行器按后端选择同一张图：
     //   HostGraphExecutor —— host 执行器（CPU 内核；Metal 统一内存下

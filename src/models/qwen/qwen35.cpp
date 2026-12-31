@@ -29,7 +29,7 @@
 #include <cstring>
 #include <thread>
 
-#include "kernels/fused_backend.h"
+#include "duma/reference_ops.h"
 #include "kernels/graph_exec.h"
 #include "kernels/kernel_call.h"
 #include "kernels/kernel_caps.h"
@@ -48,10 +48,7 @@ std::string sk(const char* prefix, int idx) {
 } // namespace
 
 Qwen35::Qwen35() = default;
-Qwen35::~Qwen35() {            // graph_exec_ 在此可见完整类型
-    kernels::batch_prefill_destroy(batch_op_);
-    batch_op_ = nullptr;
-}
+Qwen35::~Qwen35() = default;   // graph_exec_ 在此可见完整类型
 
 // ---------------------------------------------------------------------------
 // config 解析（Qwen3.5 特有键；通用键见 Model::parse_config 默认实现）
@@ -157,15 +154,16 @@ int64_t Qwen35::runtime_memory() const {
         }
     }
     bytes += f32bytes(final_norm_);
-    // 批量 prefill scratch（L2 持有，未启用时为 0）
-    bytes += kernels::batch_prefill_scratch_bytes(batch_op_);
-    // RoPE cos/sin 缓存（按位置复用）
+    // RoPE cos/sin 缓存（按位置复用）+ 批量 RoPE 表
     bytes += (int64_t)rope_.bytes();
+    bytes += f32bytes(batch_rope_);
     // 计算图激活槽位（页对齐堆缓冲）：decode 单 token 图 + prefill/
-    // verify 批量图 + Gemm 批量尾图（懒构建，未建时为 0）
+    // verify 批量图 + 批量 prefill 图 + Gemm 批量尾图（懒构建，未建时为 0）
     bytes += (int64_t)decode_graph_.pool().total_elems() *
              (int64_t)sizeof(float);
     bytes += (int64_t)verify_graph_.pool().total_elems() *
+             (int64_t)sizeof(float);
+    bytes += (int64_t)batch_graph_.pool().total_elems() *
              (int64_t)sizeof(float);
     bytes += (int64_t)gemm_tail_.graph().pool().total_elems() *
              (int64_t)sizeof(float);
@@ -323,7 +321,8 @@ void Qwen35::build_compute_graph() {
 // 不绑设备视图）。
 // ---------------------------------------------------------------------------
 void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
-                        int& x_slot, int& fnorm_slot, int& logits_slot) {
+                        int& x_slot, int& fnorm_slot, int& logits_slot,
+                        int bn, const float* rope_batch, bool fast_batch) {
     const ModelConfig& c = cfg_;
     const int H  = c.hidden_size;
     const int I  = c.intermediate_size;
@@ -338,6 +337,9 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
     const int C  = 2 * c.lin_num_k_heads * dk + nv * dv;
     const int rot_dim = std::max(8, (int)(HD * c.rot_factor)) & ~7;
     const int half    = std::min(rot_dim / 2, HD / 2);
+    // 一次推进的 token 数：bn==1 走单 token 语义（Gemv/Gemv2），bn>1 走
+    // 批量（槽位按 token 行连续、投影走 Gemm）。
+    const int nt = bn > 0 ? bn : 1;
 
     // 设备侧镜像（L0 状态管理器就绪时）：槽位分配设备副本，节点参数绑定
     // 设备小张量 / 持久状态指针。布局由 duma::StateManager 的命名视图给出，
@@ -361,9 +363,21 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
     auto mat = [](const WeightRef& w, const WeightRef* w2 = nullptr) {
         return MatAttrs{&w, w2, (uint32_t)w.rows, (uint32_t)w.cols, 0};
     };
+    auto mat_batch = [&](const WeightRef& w) {
+        MatAttrs m{&w, nullptr, (uint32_t)w.rows, (uint32_t)w.cols, nt};
+        m.fast_batch = fast_batch;
+        return m;
+    };
+    // 权重投影：单 token 走 Gemv（与 decode/verify 图逐位一致），批量走 Gemm。
+    auto emit_proj = [&](const WeightRef& w, int in_slot, int out_slot) {
+        if (nt == 1)
+            emit(OpType::Gemv, {in_slot}, {out_slot}, mat(w));
+        else
+            emit(OpType::Gemm, {in_slot}, {out_slot}, mat_batch(w));
+    };
 
-    // 输入：embedding 输出 (H,)，是图的外部输入槽。
-    int x = b.alloc(H);
+    // 输入：embedding 输出 (H*nt,)，是图的外部输入槽。
+    int x = b.alloc((size_t)H * nt);
     b.mark_external_input(x);
     x_slot = x;
 
@@ -372,29 +386,36 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
         auto& L = layers_[li];
 
         // ---- Attention / DeltaNet ----
-        int norm = b.alloc(H);
+        int norm = b.alloc((size_t)H * nt);
         {
             kernels::DeviceView v;
             if (dev) v.norm_w = state_.f32(sk("norm.input.", (int)li));
-            emit(OpType::RMSNorm, {x}, {norm},
-                 NormAttrs{H, (float)c.rms_eps, L.input_ln.data()}, {}, v);
+            NormAttrs na;
+            na.n = H; na.eps = (float)c.rms_eps;
+            na.weight = L.input_ln.data(); na.rows = nt;
+            emit(OpType::RMSNorm, {x}, {norm}, na, {}, v);
         }
 
         int out;
         if (L.full_attn) {
             auto& A = L.fa;
-            int q = b.alloc(NH * 2 * HD);
-            int k = b.alloc(NK * HD);
-            int v = b.alloc(NK * HD);
-            int attn_o = b.alloc(NH * HD);
-            out = b.alloc(H);
+            int q = b.alloc((size_t)NH * 2 * HD * nt);
+            int k = b.alloc((size_t)NK * HD * nt);
+            int v = b.alloc((size_t)NK * HD * nt);
+            int attn_o = b.alloc((size_t)NH * HD * nt);
+            out = b.alloc((size_t)H * nt);
 
-            emit(OpType::Gemv, {norm}, {q}, mat(A.q_proj));
-            emit(OpType::Gemv, {norm}, {k}, mat(A.k_proj));
-            emit(OpType::Gemv, {norm}, {v}, mat(A.v_proj));
+            emit_proj(A.q_proj, norm, q);
+            emit_proj(A.k_proj, norm, k);
+            emit_proj(A.v_proj, norm, v);
             {
                 AttnAttrs ap;
                 ap.NH = NH; ap.NK = NK; ap.HD = HD; ap.half = half;
+                ap.n = nt;
+                if (rope_batch) {
+                    ap.rope_cos = rope_batch;
+                    ap.rope_sin = rope_batch + half;  // 每 token stride 2*half
+                }
                 ap.scale = 1.f / std::sqrt((float)HD);
                 ap.eps   = (float)c.rms_eps;
                 ap.q_norm_w = A.q_norm.data();
@@ -414,25 +435,26 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
                      StateRef{(uint32_t)fa_idx, StateKind::KVCache,
                               (int64_t)c.max_ctx * NK * HD}, dv);
             }
-            emit(OpType::Gemv, {attn_o}, {out}, mat(A.o_proj));
+            emit_proj(A.o_proj, attn_o, out);
             ++fa_idx;
         } else {
             auto& D = L.dn;
-            int qkv = b.alloc(C);
-            int z   = b.alloc(nv * dv);
-            int a   = b.alloc(nv);
-            int bb  = b.alloc(nv);
-            int dn_out = b.alloc(nv * dv);
-            out = b.alloc(H);
+            int qkv = b.alloc((size_t)C * nt);
+            int z   = b.alloc((size_t)nv * dv * nt);
+            int a   = b.alloc((size_t)nv * nt);
+            int bb  = b.alloc((size_t)nv * nt);
+            int dn_out = b.alloc((size_t)nv * dv * nt);
+            out = b.alloc((size_t)H * nt);
 
-            emit(OpType::Gemv, {norm}, {qkv}, mat(D.in_qkv));
-            emit(OpType::Gemv, {norm}, {z}, mat(D.in_z));
-            emit(OpType::Gemv, {norm}, {a}, mat(D.in_a));
-            emit(OpType::Gemv, {norm}, {bb}, mat(D.in_b));
+            emit_proj(D.in_qkv, norm, qkv);
+            emit_proj(D.in_z, norm, z);
+            emit_proj(D.in_a, norm, a);
+            emit_proj(D.in_b, norm, bb);
             {
                 DeltaAttrs dp;
                 dp.nk = c.lin_num_k_heads; dp.nv = nv; dp.dk = dk;
                 dp.dv = dv; dp.kw = KW;
+                dp.n = nt;
                 dp.eps = (float)c.rms_eps;
                 dp.z_sigmoid = c.lin_gate_sigmoid;  // output_gate_type
                 dp.conv_w = D.conv_w.data();
@@ -456,38 +478,54 @@ void Qwen35::emit_stack(GraphBuilder& b, bool with_lmhead, bool record_dev,
                      StateRef{(uint32_t)dn_idx, StateKind::DeltaState,
                               (int64_t)nv * dk * dv_dim}, dv);
             }
-            emit(OpType::Gemv, {dn_out}, {out}, mat(D.out_proj));
+            emit_proj(D.out_proj, dn_out, out);
             ++dn_idx;
         }
 
         // residual
-        emit(OpType::ResidualAdd, {x, out}, {x}, ElemAttrs{H});
+        emit(OpType::ResidualAdd, {x, out}, {x}, ElemAttrs{H * nt});
 
         // ---- SwiGLU MLP ----
-        int norm2 = b.alloc(H);
-        int gu    = b.alloc(2 * I);
-        int out2  = b.alloc(H);
-
+        int norm2 = b.alloc((size_t)H * nt);
         {
             kernels::DeviceView v;
             if (dev) v.norm_w = state_.f32(sk("norm.post.", (int)li));
-            emit(OpType::RMSNorm, {x}, {norm2},
-                 NormAttrs{H, (float)c.rms_eps, L.post_ln.data()}, {}, v);
+            NormAttrs na;
+            na.n = H; na.eps = (float)c.rms_eps;
+            na.weight = L.post_ln.data(); na.rows = nt;
+            emit(OpType::RMSNorm, {x}, {norm2}, na, {}, v);
         }
-        emit(OpType::Gemv2, {norm2}, {gu}, mat(L.gate_proj, &L.up_proj));
-        emit(OpType::SwiGLU, {gu}, {gu}, ElemAttrs{I});
-        emit(OpType::Gemv, {gu}, {out2}, mat(L.down_proj));
-        emit(OpType::ResidualAdd, {x, out2}, {x}, ElemAttrs{H});
+        if (nt == 1) {
+            // 单 token：融合 Gemv2 + 单槽 SiLU 乘积（与旧图逐位一致）
+            int gu    = b.alloc(2 * I);
+            int out2  = b.alloc(H);
+            emit(OpType::Gemv2, {norm2}, {gu}, mat(L.gate_proj, &L.up_proj));
+            emit(OpType::SwiGLU, {gu}, {gu}, ElemAttrs{I});
+            emit(OpType::Gemv, {gu}, {out2}, mat(L.down_proj));
+            emit(OpType::ResidualAdd, {x, out2}, {x}, ElemAttrs{H});
+        } else {
+            // 批量：两个 Gemm（gate/up 分槽）+ 两输入 SwiGLU
+            int g    = b.alloc((size_t)I * nt);
+            int u    = b.alloc((size_t)I * nt);
+            int out2 = b.alloc((size_t)H * nt);
+            emit(OpType::Gemm, {norm2}, {g}, mat_batch(L.gate_proj));
+            emit(OpType::Gemm, {norm2}, {u}, mat_batch(L.up_proj));
+            emit(OpType::SwiGLU, {g, u}, {g}, ElemAttrs{I * nt});
+            emit(OpType::Gemm, {g}, {out2}, mat_batch(L.down_proj));
+            emit(OpType::ResidualAdd, {x, out2}, {x}, ElemAttrs{H * nt});
+        }
     }
 
 
     // final norm（+ decode 图的 lm_head）
-    int fnorm = b.alloc(H);
+    int fnorm = b.alloc((size_t)H * nt);
     {
         kernels::DeviceView v;
         if (dev) v.norm_w = state_.f32("norm.final");
-        emit(OpType::RMSNorm, {x}, {fnorm},
-             NormAttrs{H, (float)c.rms_eps, final_norm_.data()}, {}, v);
+        NormAttrs na;
+        na.n = H; na.eps = (float)c.rms_eps;
+        na.weight = final_norm_.data(); na.rows = nt;
+        emit(OpType::RMSNorm, {x}, {fnorm}, na, {}, v);
     }
     if (with_lmhead) {
         const int logits = b.alloc(c.vocab_size);
@@ -523,6 +561,48 @@ void Qwen35::build_verify_graph() {
     LHM_INFO("verify_graph: finalize ok ({} 节点 / {} 槽，prefill/verify "
              "无逐 token LMHead，尾部 logits 走 Gemm 批量尾图)",
              g.num_nodes(), g.pool().num_slots());
+}
+
+// 批量 prefill 图（多 token 层栈）：与 verify 图共用 emit_stack，按
+// bn=kBatchMax 构建（槽位按 token 行连续、投影走 Gemm[可 Metal half-MMA]、
+// attention/deltanet 节点 attrs.n=bn 依序推进）。批量能力在图 IR + host
+// 内核层实现，与模型无关；host 执行器执行（CUDA 持久状态驻显存时不启用）。
+bool Qwen35::build_batch_graph(int m) {
+    if (m <= 0 || m > kBatchMax || !batch_exec_) return false;
+    if (batch_ready_ && batch_m_ == m) return true;
+    batch_ready_ = false;
+    batch_x_slot_ = -1;
+    batch_fnorm_slot_ = -1;
+    batch_m_ = -1;
+    const ModelConfig& c = cfg_;
+    const int HD = c.head_dim;
+    const int rot_dim = std::max(8, (int)(HD * c.rot_factor)) & ~7;
+    const int half = std::min(rot_dim / 2, HD / 2);
+    if (half <= 0) return false;
+    batch_rope_.assign((size_t)m * 2 * (size_t)half, 0.f);
+    ComputeGraph& g = batch_graph_;
+    g.clear();
+    GraphBuilder b(g);
+    int x = -1, fnorm = -1, logits = -1;
+    emit_stack(b, /*with_lmhead=*/false, /*record_dev=*/false,
+               x, fnorm, logits, m, batch_rope_.data(),
+               /*fast_batch=*/true);
+    if (!b.finalize(false)) {
+        LHM_ERROR("batch_graph: finalize 失败 (m={}): {}", m, b.error());
+        return false;
+    }
+    if (!batch_exec_->freeze_plan(g, nullptr)) {
+        LHM_WARN("batch_graph: kernel 计划冻结失败 (m={})，"
+                 "批量 prefill 走逐 token 路径", m);
+        return false;
+    }
+    batch_x_slot_ = x;
+    batch_fnorm_slot_ = fnorm;
+    batch_m_ = m;
+    batch_ready_ = g.num_nodes() > 0;
+    LHM_INFO("batch_graph: 批量 prefill 图就绪 (m={}, {} 节点 / {} 槽)",
+             m, g.num_nodes(), g.pool().num_slots());
+    return batch_ready_;
 }
 
 // L0 设备持久状态初始化：模型层只把逐层 host 源数据填成
@@ -729,6 +809,9 @@ bool Qwen35::load_weights(const LmfReader& lmf) {
         // 状态驻显存时 verify_ready_ 为 false，投机走 decode 图逐 token）
         verify_exec_ = std::make_unique<kernels::HostGraphExecutor>(
                 std::cref(*this), host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+        // 批量 prefill 图共用 host 执行器（与 verify 图同后端选择）
+        batch_exec_ = std::make_unique<kernels::HostGraphExecutor>(
+                std::cref(*this), host_kind_, cfg_.max_ctx, &graph_dev_failed_);
         gemm_tail_.configure(lm_head_, cfg_.hidden_size, cfg_.vocab_size,
                              0.f, 1.f,
                              std::make_unique<kernels::HostGraphExecutor>(
@@ -740,8 +823,6 @@ bool Qwen35::load_weights(const LmfReader& lmf) {
         if (!freeze_executor_plans()) return false;
     }
     if (host_kind_ == duma::BackendKind::Metal && graph_ready_) {
-        // P2：批量 prefill 路径初始化（失败不致命，forward 自动走逐 token 图）
-        (void)init_batch_metal();
         // Metal 统一内存：先把 lmf 顺序预读到页缓存（受物理内存余量
         // 保护），再做一次 warmup forward 编译 Metal pipeline 并触页，
         // 把首次读盘/建管线的冷启动成本从首 prompt prefill 前移到
@@ -828,6 +909,7 @@ bool Qwen35::freeze_executor_plans() {
                  "prefill/verify 走 decode 图逐 token 路径");
         verify_ready_ = false;
     }
+    // 批量 prefill 图按实际组大小 m 懒构建/冻结（见 build_batch_graph）。
     return !graph_exec_ || graph_exec_->freeze_plan(decode_graph_, &dev_views_);
 }
 
@@ -913,83 +995,22 @@ bool Qwen35::gemm_tail(const float* X, int n, float* Y) {
 }
 
 // ---------------------------------------------------------------------------
-// 批量 prefill（P2：half MMA 批量 GEMM + 按组推进整层栈）
+// 批量 prefill 图执行（P2：图 IR 驱动的多 token 层栈）
 //
-// 数值语义与逐 token 图（emit_stack）一致；设备内核、scratch 与命令批
-// 处理全部封装在 L2（kernels::batch_prefill_*），模型层只构造一次层描述。
+// 与逐 token 图（emit_stack，bn=1）共用同一份层布局；bn=kBatchMax 时
+// 槽位按 token 行连续、投影走 Gemm（Metal 可走 half-MMA 快速路径）、
+// attention/deltanet 节点 attrs.n=bn 依序推进。批量能力在图 IR + host
+// 内核层实现，模型层只负责填输入与逐 token RoPE 表。
 // ---------------------------------------------------------------------------
-bool Qwen35::init_batch_metal() {
-    kernels::batch_prefill_destroy(batch_op_);
-    batch_op_ = nullptr;
-    batch_ready_ = false;
-    if (host_kind_ != duma::BackendKind::Metal || layers_.empty()) return false;
-    const ModelConfig& c = cfg_;
-    std::vector<kernels::BatchLayerDesc> descs(layers_.size());
-    auto wref = [](const WMat& m) {
-        return kernels::BatchGemmWeight{m.data, m.rows, m.cols, m.dtype};
-    };
-    for (size_t i = 0; i < layers_.size(); ++i) {
-        Layer& L = layers_[i];
-        kernels::BatchLayerDesc& d = descs[i];
-        d.full_attn    = L.full_attn;
-        d.q_proj       = wref(L.fa.q_proj);
-        d.k_proj       = wref(L.fa.k_proj);
-        d.v_proj       = wref(L.fa.v_proj);
-        d.o_proj       = wref(L.fa.o_proj);
-        d.q_norm       = L.fa.q_norm.data();
-        d.k_norm       = L.fa.k_norm.data();
-        d.k_cache      = L.fa.k_cache.data();
-        d.v_cache      = L.fa.v_cache.data();
-        d.in_qkv       = wref(L.dn.in_qkv);
-        d.in_z         = wref(L.dn.in_z);
-        d.in_a         = wref(L.dn.in_a);
-        d.in_b         = wref(L.dn.in_b);
-        d.out_proj     = wref(L.dn.out_proj);
-        d.conv_w       = L.dn.conv_w.data();
-        d.gnorm        = L.dn.gnorm.data();
-        d.a_log        = L.dn.a_log.data();
-        d.dt_bias      = L.dn.dt_bias.data();
-        d.dn_state     = L.dn.state.data();
-        d.dn_conv_hist = L.dn.conv_hist.data();
-        d.gate_proj    = wref(L.gate_proj);
-        d.up_proj      = wref(L.up_proj);
-        d.down_proj    = wref(L.down_proj);
-        d.input_ln     = L.input_ln.data();
-        d.post_ln      = L.post_ln.data();
-    }
-    kernels::BatchPrefillDesc pd;
-    pd.hidden_size       = c.hidden_size;
-    pd.intermediate_size = c.intermediate_size;
-    pd.n_heads           = c.n_heads;
-    pd.n_kv_heads        = c.n_kv_heads;
-    pd.head_dim          = c.head_dim;
-    pd.lin_num_v_heads   = c.lin_num_v_heads;
-    pd.lin_num_k_heads   = c.lin_num_k_heads;
-    pd.lin_key_dim       = c.lin_key_dim;
-    pd.lin_value_dim     = c.lin_value_dim;
-    pd.lin_conv_kernel   = c.lin_conv_kernel;
-    pd.rms_eps           = c.rms_eps;
-    pd.rot_factor        = c.rot_factor;
-    pd.rope_theta        = c.rope_theta;
-    pd.lin_gate_sigmoid  = c.lin_gate_sigmoid;
-    pd.layers            = descs.data();
-    pd.n_layers          = (int)descs.size();
-    pd.final_norm        = final_norm_.data();
-    batch_op_ = kernels::batch_prefill_create(pd);
-    if (!batch_op_) return false;
-    batch_ready_ = true;
-    LHM_INFO("qwen35: metal 批量 prefill 启用（half MMA GEMM，组大小 {}）",
-             kBatchMax);
-    return true;
-}
-
-bool Qwen35::forward_batch_metal(const std::vector<int>& tokens, int t0,
+bool Qwen35::graph_forward_batch(const std::vector<int>& tokens, int t0,
                                  int m, int pos, const float* const* ov) {
-    if (!batch_op_) return false;
-    const int H = cfg_.hidden_size;
-    float* xp = kernels::batch_prefill_input(batch_op_);
+    if (!batch_exec_) return false;
+    if (!build_batch_graph(m)) return false;
+    const ModelConfig& c = cfg_;
+    const int H = c.hidden_size;
+    // 输入：embedding 行（CPU 反量化 / 多模态注入覆盖写入批量图输入槽）
+    float* xp = batch_graph_.pool().ptr(batch_x_slot_);
     if (!xp) return false;
-    // 输入：embedding 行（CPU 反量化 / 多模态注入覆盖写入输入缓冲）
     for (int t = 0; t < m; ++t) {
         float* dst = xp + (size_t)t * H;
         if (ov && ov[t])
@@ -997,7 +1018,20 @@ bool Qwen35::forward_batch_metal(const std::vector<int>& tokens, int t0,
         else
             dequant_row(embed_, tokens[(size_t)t0 + t], dst);
     }
-    return kernels::batch_prefill_run(batch_op_, m, pos);
+    // 每 token 的 RoPE 表（batch_rope_ 布局 [t][cos(half)|sin(half)]）
+    const int HD = c.head_dim;
+    const int rot_dim = std::max(8, (int)(HD * c.rot_factor)) & ~7;
+    const int half = std::min(rot_dim / 2, HD / 2);
+    for (int t = 0; t < m; ++t) {
+        float* rc = batch_rope_.data() + (size_t)t * 2 * (size_t)half;
+        float* rs = rc + half;
+        for (int j = 0; j < half; ++j)
+            duma::ref::rope_angles((float)(pos + t), j, rot_dim,
+                                   (float)c.rope_theta, rc[j], rs[j]);
+    }
+    ExecContext ctx;
+    ctx.pos = pos;
+    return batch_graph_.execute(*batch_exec_, ctx);
 }
 
 // 按图执行一次单 token decode（CUDA 设备执行器）：
@@ -1085,13 +1119,14 @@ std::vector<float> Qwen35::forward(const std::vector<int>& tokens,
     // 多模态注入状态复位（span 相对本次 tokens 下标）
     reset_emb_cursor();
     const bool has_emb = !pending_emb_.empty();
-    // Metal 批量 prefill：前缀 token 按组走批量 GEMM 层栈（摊薄权重
-    // 读取），末 token 仍走 decode 图算 logits。越界/未启用时走原路径。
-    // 前缀 < 8 token 时不启用：短 prefill 收益有限，且 half MMA 的 fp16
-    // 舍入（~1e-3 logits 级）不达 golden 的严格数值契约（短序列保持原
-    // fp32 图路径的逐位一致语义）。
+    // 批量 prefill：前缀 token 按组走批量层栈图（投影走 Gemm，Metal 可走
+    // half-MMA 快速路径摊薄权重读取），末 token 仍走 decode 图算 logits。
+    // 越界/未启用时走原路径。前缀 < 8 token 时不启用：短 prefill 收益有限，
+    // 且 half MMA 的 fp16 舍入（~1e-3 logits 级）不达 golden 的严格数值
+    // 契约（短序列保持原 fp32 图路径的逐位一致语义）。批量图按实际组大小
+    // m 懒构建（graph_forward_batch 内），故此处以 batch_exec_ 是否存在判据。
     constexpr size_t kBatchMinPrefix = 8;
-    if (batch_ready_ && tokens.size() > kBatchMinPrefix && !state_.ready()) {
+    if (batch_exec_ && tokens.size() > kBatchMinPrefix && !state_.ready()) {
         const int n = (int)tokens.size();
         bool in_range = true;
         for (int i = 0; i < n; ++i) {
@@ -1103,26 +1138,31 @@ std::vector<float> Qwen35::forward(const std::vector<int>& tokens,
         }
         if (in_range) {
             const int prefix = n - 1;
-            for (int t0 = 0; t0 < prefix; t0 += kBatchMax) {
-                const int m = std::min(kBatchMax, prefix - t0);
-                const float* ovs[kBatchMax];
-                for (int i = 0; i < m; ++i)
-                    ovs[i] = has_emb ? emb_row_for(t0 + i) : nullptr;
-                if (!forward_batch_metal(tokens, t0, m, pos + t0, ovs)) {
-                    LHM_ERROR("qwen35::forward: 批量 prefill 失败 @pos {}",
-                              pos + t0);
+            // 先按首组大小尝试建批量图；建图失败（不支持/计划冻结失败）
+            // 时整段回退逐 token 路径，不推进任何状态。
+            if (build_batch_graph(std::min(kBatchMax, prefix))) {
+                for (int t0 = 0; t0 < prefix; t0 += kBatchMax) {
+                    const int m = std::min(kBatchMax, prefix - t0);
+                    const float* ovs[kBatchMax];
+                    for (int i = 0; i < m; ++i)
+                        ovs[i] = has_emb ? emb_row_for(t0 + i) : nullptr;
+                    if (!graph_forward_batch(tokens, t0, m, pos + t0, ovs)) {
+                        LHM_ERROR("qwen35::forward: 批量 prefill 失败 @pos {}",
+                                  pos + t0);
+                        return {};
+                    }
+                }
+                std::vector<float> out((size_t)c.vocab_size);
+                const float* ov = has_emb ? emb_row_for(n - 1) : nullptr;
+                if (!graph_forward(tokens.back(), pos + n - 1, out.data(),
+                                   ov)) {
+                    LHM_ERROR("qwen35::forward: token {} @pos {} 图执行失败",
+                              tokens.back(), pos + n - 1);
                     return {};
                 }
+                if (has_emb && !input_embeddings_consumed("qwen35")) return {};
+                return out;
             }
-            std::vector<float> out((size_t)c.vocab_size);
-            const float* ov = has_emb ? emb_row_for(n - 1) : nullptr;
-            if (!graph_forward(tokens.back(), pos + n - 1, out.data(), ov)) {
-                LHM_ERROR("qwen35::forward: token {} @pos {} 图执行失败",
-                          tokens.back(), pos + n - 1);
-                return {};
-            }
-            if (has_emb && !input_embeddings_consumed("qwen35")) return {};
-            return out;
         }
     }
     // prefill 图（host）：多 token prefill 时前缀 token 走无 LMHead 的
