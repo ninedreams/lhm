@@ -1107,6 +1107,13 @@ std::vector<float> Qwen35::forward_all(const std::vector<int>& tokens,
     const ModelConfig& c = cfg_;
     const int n = (int)tokens.size();
     std::vector<float> logits;
+    // 基线快照必须在任何 token 推进之前记录：本函数所有失败路径
+    // （token 越界 / 图执行失败 / 尾图失败）都返回空，引擎据此调用
+    // restore_state(0) 回退。若延迟到参数校验之后才 snapshot，越界
+    // 提前 return 时 snaps[0] 仍是上一轮的旧基线，回退反而会把当前
+    // 正确状态污染成历史状态。前置后所有 return 路径的基线一致。
+    if (spec_steps_ < n) spec_steps_ = n;
+    save_state();
     if (n <= 0 || n_last <= 0 || n_last > n) return logits;
     LHM_DEBUG("qwen35::forward_all: verify {} tokens @ pos {} (n_last={})",
               n, pos, n_last);
@@ -1115,9 +1122,6 @@ std::vector<float> Qwen35::forward_all(const std::vector<int>& tokens,
         if (p >= c.max_ctx || tokens[t] < 0 || tokens[t] >= c.vocab_size)
             return logits;
     }
-    // 状态快照容量增长后记录基线（restore_state(0) 回退到此）
-    if (spec_steps_ < n) spec_steps_ = n;
-    save_state();
 
     // 每个 token 推进后快照 deltanet 状态，供 restore_state(accepted)
     // 回退（full-attn KV cache 按位置覆写无需回退）。
