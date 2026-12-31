@@ -21,6 +21,37 @@ std::string basename_of(const std::string& path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+// 目标模型适配器：把 L3 Model 接到 L2 spec::Target（投机模块只认这个
+// 接口，不认识 Model / 架构名）。模型的可选投机钩子（MTP 头 / DFlash
+// 后端 / 特征出口）经 Model::spec_hooks() 透传。
+class ModelTarget final : public spec::Target {
+public:
+    explicit ModelTarget(Model* m)
+        : model_(m), hooks_(m ? m->spec_hooks() : nullptr) {}
+
+    int vocab_size() const override { return model_->vocab_size(); }
+    bool supports_speculative() const override {
+        return model_->supports_speculative();
+    }
+    std::vector<float> forward(const std::vector<int>& tokens,
+                               int pos) override {
+        return model_->forward(tokens, pos);
+    }
+    std::vector<float> forward_all(const std::vector<int>& tokens, int pos,
+                                   int n_last) override {
+        return model_->forward_all(tokens, pos, n_last);
+    }
+    void save_state() override { model_->save_state(); }
+    void restore_state(int accepted) override {
+        model_->restore_state(accepted);
+    }
+    spec::ModelHooks* hooks() override { return hooks_; }
+
+private:
+    Model*            model_;
+    spec::ModelHooks* hooks_;
+};
+
 // 对最近 repeat_last_n 个已生成 token 施加重复惩罚（
 // logit>0 除以 p、logit<=0 乘以 p；同一 token 只惩罚一次）。抑制小模型/
 // 量化模型长文生成的重复退化，使其能正常产出 im_end 停止符而非复读到
@@ -258,8 +289,70 @@ bool Engine::load(const Params& p) {
     sampler_ = Sampler(p.sample);
     speculative_   = p.speculative;
     spec_draft_len_ = std::max(1, p.spec_draft_len);
+    spec_type_ = p.spec_type;
     pos_ = 0;
+    if (!init_speculative_()) return false;
     apply_think_();
+    return true;
+}
+
+// 创建并校验 L2 草稿器（见 engine.h 说明）。auto 模式按模型钩子优先
+// 选择更丰富的算法（DFlash2 > DFlash > MTP > ngram），钩子缺失/初始化
+// 失败时回退 ngram；显式指定算法则失败即整体加载失败（不静默降级）。
+bool Engine::init_speculative_() {
+    drafter_.reset();
+    spec_decoder_.reset();
+    spec_cfg_ = spec::Config{};
+    spec_cfg_.draft_len = spec_draft_len_;
+    if (!speculative_) {
+        LHM_INFO("engine: speculative decoding disabled");
+        return true;
+    }
+
+    const std::string& req = spec_type_;
+    const bool explicit_type = !req.empty() && req != "auto";
+    spec::Method method = spec::Method::Ngram;
+    if (explicit_type) {
+        if (!spec::parse_method(req, method)) {
+            LHM_ERROR("engine: unknown spec_type '{}' "
+                      "(want auto|ngram|mtp|dflash|dflash2)", req);
+            return false;
+        }
+    } else {
+        spec::ModelHooks* hooks = model_->spec_hooks();
+        if (hooks && hooks->dflash2_backend())
+            method = spec::Method::DFlash2;
+        else if (hooks && hooks->dflash_backend())
+            method = spec::Method::DFlash;
+        else if (hooks && hooks->mtp_n_heads() > 0)
+            method = spec::Method::Mtp;
+        else
+            method = spec::Method::Ngram;
+    }
+
+    ModelTarget target(model_.get());
+    std::string err;
+    spec_cfg_.method = method;
+    drafter_ = spec::create_drafter(method);
+    bool ok = drafter_ && drafter_->init(target, spec_cfg_, err);
+    if (!ok && !explicit_type && method != spec::Method::Ngram) {
+        LHM_WARN("engine: speculative '{}' unavailable ({}), fallback to ngram",
+                 spec::method_name(method), err);
+        method = spec::Method::Ngram;
+        spec_cfg_.method = method;
+        err.clear();
+        drafter_ = spec::create_drafter(method);
+        ok = drafter_ && drafter_->init(target, spec_cfg_, err);
+    }
+    if (!ok) {
+        LHM_ERROR("engine: speculative type '{}' unavailable: {}",
+                  req, err.empty() ? "unknown error" : err);
+        drafter_.reset();
+        return false;
+    }
+    spec_decoder_ = std::make_unique<spec::SpeculativeDecoder>(spec_cfg_);
+    LHM_INFO("engine: speculative draft={} draft_len={}",
+             drafter_->name(), spec_draft_len_);
     return true;
 }
 
@@ -308,29 +401,6 @@ void Engine::reset() {
     // 递推状态（deltanet 等）不按位置寻址，必须显式清零；否则上一轮
     // 残留 state 污染下一轮（server 多轮请求输出逐轮劣化的根因）。
     if (model_) model_->reset_state();
-}
-
-// 深 n-gram prompt-lookup：仅当历史中存在以 ctx 尾部 gram 个 token
-// 结尾的更早出现（gram >= 3，重复性内容才会命中）时才起草，取其
-// 历史续写作候选。未命中返回 0（零 forward 代价，与普通解码等价）。
-static int lookup_draft(const std::vector<int>& ctx, int max_cand,
-                        std::vector<int>& cands) {
-    cands.clear();
-    const int n = (int)ctx.size();
-    if (n < 8 || max_cand <= 0) return 0;
-    const int max_gram = std::min(8, n - 1);
-    for (int gram = max_gram; gram >= 3; --gram) {
-        for (int i = n - gram - 1; i >= 0; --i) {  // 更早出现（排除尾部自身）
-            bool ok = true;
-            for (int g = 0; g < gram && ok; ++g)
-                ok = (ctx[i + g] == ctx[n - gram + g]);
-            if (!ok) continue;
-            for (int j = 0; j < max_cand && i + gram + j < n; ++j)
-                cands.push_back(ctx[i + gram + j]);
-            return (int)cands.size();
-        }
-    }
-    return 0;
 }
 
 std::vector<int> Engine::generate(
@@ -401,36 +471,29 @@ std::vector<int> Engine::generate(
         LHM_DEBUG("prompt ({}):{}", prompt.size(), ids);
     }
 
-    const int  V      = (int)logits.size();
     const SampleParams& sp = sampler_.params();
     const bool greedy = sp.temperature <= 0.f;
     // 重复惩罚启用时，greedy 不再是模型原始 logits 的 argmax，投机解码
     // 的 argmax 验证前提被破坏，故此时关闭投机，走普通逐 token 解码。
     const bool rep_on = sp.repeat_penalty > 1.0f && sp.repeat_last_n > 0;
     // 投机解码仅 greedy 生效（argmax 验证无损），且要求模型声明支持
-    // forward_all 批量验证 + 状态快照回退（位置/状态语义正确）
+    // forward_all 批量验证 + 状态快照回退；算法与循环在 L2 speculative。
     const bool spec_on = speculative_ && greedy && spec_draft_len_ >= 1
-                         && !rep_on && model_->supports_speculative();
+                         && !rep_on && model_->supports_speculative()
+                         && drafter_ && spec_decoder_;
     // spec 生效标记进分统计（/health 透传；CI/回归据此断言投机真实跑过）
     last_stats_.spec_active = spec_on;
     LHM_TRACE("spec: active={} (greedy={} rep_on={} supported={} "
-              "draft_len={})",
+              "draft_len={} type={})",
               spec_on, greedy, rep_on, model_->supports_speculative(),
-              spec_draft_len_);
-    auto argmax_of = [&](const float* lg) {
-        int best = 0;
-        for (int v = 1; v < V; ++v)
-            if (lg[v] > lg[best]) best = v;
-        return best;
-    };
+              spec_draft_len_, drafter_ ? drafter_->name() : "none");
     auto is_stop = [&](int t) {
         return t == tok_.eot_id() || t == tok_.im_end_id();
     };
 
-    std::vector<int> ctx_ids(prompt);   // lookup 源：prompt + 已生成
+    std::vector<int> ctx_ids(prompt);   // repeat 惩罚历史：prompt + 已生成
     // prompt 段长度：repeat 惩罚只作用于其后追加的已生成 token
     const size_t     prompt_n = ctx_ids.size();
-    std::vector<int> cands;
     last_stats_.spec_turns    = 0;
     last_stats_.spec_accepted = 0;
     const auto gen_t0 = std::chrono::steady_clock::now();
@@ -441,6 +504,32 @@ std::vector<int> Engine::generate(
         last_stats_.gen_tokens = (int)out.size();
     };
 
+    // ---- 投机路径（L2 src/speculative：draft/verify/accept/bonus）----
+    if (spec_on) {
+        ModelTarget target(model_.get());
+        spec::GenerateArgs args;
+        args.prompt = prompt;
+        args.first_logits = logits;
+        args.pos = pos_;
+        args.max_new = max_new;
+        args.max_ctx = cfg_.max_ctx;
+        args.stop_ids = {tok_.eot_id(), tok_.im_end_id()};
+        args.on_token = on_token;
+        spec_cfg_.draft_len = spec_draft_len_;
+        spec_decoder_->set_config(spec_cfg_);
+        spec::GenerateResult r =
+            spec_decoder_->generate(target, *drafter_, args);
+        out = std::move(r.tokens);
+        pos_ = r.pos;
+        last_stats_.spec_turns = r.stats.turns;
+        last_stats_.spec_accepted = r.stats.accepted;
+        if (!r.error.empty()) last_error_ = r.error;
+        finish_stats();
+        last_stats_.length_limited = r.length_limited;
+        return out;
+    }
+
+    // ---- 普通逐 token 解码（无投机）----
     for (int i = 0; i < max_new && pos_ < cfg_.max_ctx;) {
         int next;
         if (rep_on) {
@@ -468,114 +557,12 @@ std::vector<int> Engine::generate(
             LHM_ERROR("generate: {}", last_error_);
             break;
         }
-
-        // ---- 起草（draft）：深 n-gram prompt-lookup ----
-        int k = 0;
-        if (spec_on && spec_cooldown_ <= 0) {
-            const int room = std::min(spec_draft_len_, cfg_.max_ctx - pos_);
-            if (room > 0) k = lookup_draft(ctx_ids, room, cands);
-        } else if (spec_cooldown_ > 0) {
-            --spec_cooldown_;
-        }
-        LHM_TRACE("spec: draft k={} (cooldown={})", k, spec_cooldown_);
-        if (k == 0) continue;
-
-        // ---- 验证（verify）：候选一次 forward_all 批量过 ----
-        // la[t] = 已见 [.., next, cands[0..t]] 的分布（(k, V) 行主序）
-        std::vector<float> la = model_->forward_all(cands, pos_, k);
-        if ((int)la.size() != k * V) {
-            // 防御：forward_all 已在这些候选 token 上推进递推状态 /
-            // KV（有状态模型如 Qwen35 的 DeltaNet 一进函数就推进），
-            // 失败返回空时必须回退到 verify 前的基线，否则下一轮
-            // forward 用旧 pos_ 配上已前进的脏状态 → 静默错乱。
-            // 基线由模型侧保证在所有 return 路径前已 snapshot。
-            // pos_ / logits / ctx_ids 在此分支均未前进，无需回退。
-            model_->restore_state(0);
-            continue;
-        }
-
-        ++last_stats_.spec_turns;
-        int acc = 0;   // 接受的 draft 数
-        while (acc < k) {
-            // cands[acc] 的验证分布：acc==0 用 logits（已见 next），
-            // 其余用 la[acc-1]（已见 next + cands[0..acc-1]）
-            const float* d = (acc == 0) ? logits.data()
-                                        : la.data() + (size_t)(acc - 1) * V;
-            if (argmax_of(d) != cands[acc]) break;
-            ++acc;
-        }
-
-        last_stats_.spec_accepted += acc;
-        LHM_TRACE("spec: verify k={} accepted={}", k, acc);
-        if (acc == 0) {
-            if (++spec_fail_streak_ >= 4) {
-                spec_fail_streak_ = 0;
-                spec_cooldown_    = 64;   // 深匹配连续失败：长冷却
-                LHM_DEBUG("spec: 深匹配连续失败进入冷却（{} 轮）",
-                          spec_cooldown_);
-            }
-        } else {
-            spec_fail_streak_ = 0;
-        }
-
-        // 接受的候选 token（cands[0..acc-1]）。
-        // 只有真正写入 out 的才消费 KV/递推状态：停止符或达到 max_new
-        // 时立刻整轮收敛 —— 不能先 pos_ += acc 再 break（旧实现会把停机
-        // 符吞掉、越过它继续生成，产生"该停不停"的续写）。
-        int  emitted  = 0;
-        bool terminal = false;
-        for (int t = 0; t < acc; ++t) {
-            const int ct = cands[t];
-            if (is_stop(ct) || (int)out.size() >= max_new) {
-                terminal = true;
-                break;
-            }
-            out.push_back(ct);
-            if (on_token) on_token(ct);
-            ctx_ids.push_back(ct);
-            ++i;
-            ++emitted;
-        }
-        // deltanet 递推状态回退到实际消费的步数（快照 step 0 已含 next；
-        // full-attn KV cache 按位置覆写无需回退）
-        model_->restore_state(emitted);
-        pos_ += emitted;
-        if (terminal) break;   // 停止符 / length：结束本轮，不再生成 bonus
-        // bonus：acc==k 顺延 la[k-1] 的 argmax；否则为拒绝处的纠正
-        const float* d_bonus =
-            (acc == k) ? la.data() + (size_t)(k - 1) * V
-                       : ((acc == 0) ? logits.data()
-                                     : la.data() + (size_t)(acc - 1) * V);
-        const int bonus = argmax_of(d_bonus);
-        if (is_stop(bonus) || (int)out.size() >= max_new
-            || pos_ >= cfg_.max_ctx) {
-            continue;
-        }
-        out.push_back(bonus);
-        if (on_token) on_token(bonus);
-        ctx_ids.push_back(bonus);
-        logits = model_->forward({bonus}, pos_);
-        ++pos_;
-        ++i;
     }
     finish_stats();
     // 停止原因：打满 max_new 或撞到上下文上限 = length，否则是命中
-    // 停止符（EOT/im_end）= stop。HTTP 层直接透传，调用方无需再用
-    // "token 数是否等于上限 + 结尾是否标点" 之类启发式猜测。
+    // 停止符（EOT/im_end）= stop。
     last_stats_.length_limited =
         (int)out.size() >= max_new || pos_ >= cfg_.max_ctx;
-    // 投机摘要（补回上一轮重写时遗漏的统计日志）
-    if (log::should_trace() && last_stats_.spec_active) {
-        LHM_TRACE("spec: finished turns={} accepted={} ({:.0f}%)",
-                  last_stats_.spec_turns, last_stats_.spec_accepted,
-                  100.0 * (double)last_stats_.spec_accepted
-                      / std::max<int64_t>(1, last_stats_.spec_turns));
-    }
-    if (last_stats_.spec_turns > 0)
-        LHM_INFO("speculative: {} turns, {} drafted accepted ({:.0f}%)",
-                 last_stats_.spec_turns, last_stats_.spec_accepted,
-                 100.0 * (double)last_stats_.spec_accepted
-                     / std::max<int64_t>(1, last_stats_.spec_turns));
     return out;
 }
 

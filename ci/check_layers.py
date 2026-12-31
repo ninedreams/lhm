@@ -59,6 +59,13 @@ RULES = [
         "mode": "ratchet",
     },
     {
+        "id": "spec_no_upward_includes",
+        "desc": "L2 speculative 不得反向 include 上层（models/runtime/client/server）",
+        "globs": ["src/speculative/**/*.cpp", "src/speculative/**/*.h"],
+        "pattern": r'#include\s*[<"](?:models/|runtime/|client/|server/)',
+        "mode": "hard",
+    },
+    {
         "id": "model_no_op_switch",
         "desc": "模型层不应承担 OpType 分派（收敛到 KernelTable 后应归零）",
         "globs": ["src/models/**/*.cpp", "src/models/**/*.h"],

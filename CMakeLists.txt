@@ -257,13 +257,29 @@ target_include_directories(lhm_models PUBLIC
 target_link_libraries(lhm_models PUBLIC lhm_common lhm_media)
 target_compile_options(lhm_models PRIVATE -Wall -Wextra)
 
+# speculative（L2 通用投机解码：n-gram / MTP / DFlash / DFlash2）------------
+# 与 runtime 同属 L2；只依赖 common + 抽象 Target/ModelHooks，不 include
+# models/runtime（由 ci/check_layers.py 的 spec_no_upward_includes 守护）。
+add_library(lhm_speculative OBJECT
+    src/speculative/decoder.cpp
+    src/speculative/ngram_drafter.cpp
+    src/speculative/mtp_drafter.cpp
+    src/speculative/dflash_drafter.cpp
+    src/speculative/dflash2_drafter.cpp
+    src/speculative/registry.cpp)
+target_include_directories(lhm_speculative PUBLIC
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR})
+target_link_libraries(lhm_speculative PUBLIC lhm_common)
+target_compile_options(lhm_speculative PRIVATE -Wall -Wextra)
+
 # runtime ------------------------------------------------------------------
 add_library(lhm_runtime OBJECT src/runtime/engine.cpp)
 target_include_directories(lhm_runtime PUBLIC
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/duma/include)
-target_link_libraries(lhm_runtime PUBLIC lhm_common)
+target_link_libraries(lhm_runtime PUBLIC lhm_common lhm_speculative)
 target_compile_options(lhm_runtime PRIVATE -Wall -Wextra)
 
 # http server ---------------------------------------------------------------
@@ -278,6 +294,7 @@ add_executable(lhm-server src/server/main.cpp
     $<TARGET_OBJECTS:lhm_http>
     $<TARGET_OBJECTS:lhm_media>
     $<TARGET_OBJECTS:lhm_runtime>
+    $<TARGET_OBJECTS:lhm_speculative>
     $<TARGET_OBJECTS:lhm_models>
     $<TARGET_OBJECTS:lhm_graph>
     $<TARGET_OBJECTS:lhm_quant>
@@ -299,6 +316,7 @@ add_executable(lhm-cli src/client/main.cpp
     src/client/line_editor.cpp
     $<TARGET_OBJECTS:lhm_media>
     $<TARGET_OBJECTS:lhm_runtime>
+    $<TARGET_OBJECTS:lhm_speculative>
     $<TARGET_OBJECTS:lhm_models>
     $<TARGET_OBJECTS:lhm_graph>
     $<TARGET_OBJECTS:lhm_quant>
@@ -390,6 +408,7 @@ if(LHM_BUILD_DEBUG_TOOLS)
     # lhm-dbg-greedy：真实模型逐 token greedy 调试（伪 EOS / NaN 定位）
     add_executable(lhm-dbg-greedy tools/dbg_greedy.cpp
         $<TARGET_OBJECTS:lhm_runtime>
+    $<TARGET_OBJECTS:lhm_speculative>
         $<TARGET_OBJECTS:lhm_models>
         $<TARGET_OBJECTS:lhm_media>
         $<TARGET_OBJECTS:lhm_graph>
@@ -407,6 +426,7 @@ if(LHM_BUILD_DEBUG_TOOLS)
     # 接口，不依赖模型内部实现）
     add_executable(lhm-dbg-logits tools/dbg_logits.cpp
         $<TARGET_OBJECTS:lhm_runtime>
+    $<TARGET_OBJECTS:lhm_speculative>
         $<TARGET_OBJECTS:lhm_models>
         $<TARGET_OBJECTS:lhm_media>
         $<TARGET_OBJECTS:lhm_graph>

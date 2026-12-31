@@ -11,6 +11,7 @@
 #include "lmf/lmf.h"
 #include "models/model.h"
 #include "sampling/sampler.h"
+#include "speculative/decoder.h"
 #include "tokenizer/tokenizer.h"
 
 namespace lhm {
@@ -52,12 +53,16 @@ public:
         // 返回 false，媒体请求显式报错）。
         bool multimodal = false;
 
-        // ---- 投机解码（speculative decoding）----
-        // 开启时：prompt-lookup 起草候选（从上下文 n-gram 续写），
-        // forward_all 逐 token 图执行验证（含状态快照回退），
-        // greedy（temperature <= 0）才生效，采样路径不受影响。
+        // ---- 投机解码（speculative decoding，L2 src/speculative）----
+        // 开启时：由模型钩子与 spec_type 选择草稿算法（见 spec::Method），
+        // 验证走 forward_all 批量图 + 状态快照回退；greedy（temperature
+        // <= 0）才生效，采样路径不受影响。
         bool speculative   = true;
         int  spec_draft_len = 5;   // 每轮 draft 候选上限
+        // 草稿算法：auto（默认：按模型钩子自动选择，当前无钩子时 ngram）/
+        // ngram / mtp / dflash / dflash2。显式指定但模型未提供对应钩子
+        // 时加载失败（不静默降级）。
+        std::string spec_type = "auto";
 
         SampleParams sample;
     };
@@ -234,13 +239,20 @@ private:
     // 不支持的模型忽略并告警
     void apply_think_();
 
+    // 创建/校验 L2 草稿器（load 末尾调用，选中算法由 Params::spec_type
+    // 决定；显式指定但模型钩子不可用时返回 false）。
+    bool init_speculative_();
+
     // 投机解码运行态（分统计进 GenStats：spec_active / spec_turns /
-    // spec_accepted，随 last_stats_ 暴露给 CLI/Server/CI）
+    // spec_accepted，随 last_stats_ 暴露给 CLI/Server/CI）。算法与循环
+    // 全部在 L2 `src/speculative/`，Engine 只持 config / drafter / decoder。
     GenStats last_stats_;
     bool speculative_  = true;
     int  spec_draft_len_ = 5;
-    int  spec_fail_streak_ = 0;   // 连续零接受轮数（自适应冷却）
-    int  spec_cooldown_    = 0;   // 冷却剩余轮数（连续失败后暂停投机）
+    std::string spec_type_ = "auto";
+    spec::Config                       spec_cfg_;
+    std::unique_ptr<spec::Drafter>     drafter_;
+    std::unique_ptr<spec::SpeculativeDecoder> spec_decoder_;
 };
 
 } // namespace lhm

@@ -5,6 +5,7 @@
 - **duma**：张量计算后端库，Backend 抽象 + CPU / Apple Metal / CUDA 实现（编译期开关，启动期选定）。
 - **lmf**：自定义模型容器格式，`lhm-safetensors2lmf` 转换、`lhm-quantize` 量化、`lmf_inspect` 排障。
 - **lhm-cli / lhm-server**：交互式 CLI 与 OpenAI 兼容 HTTP 服务（含 SSE 流式）。
+- **speculative**（L2 投机解码）：`src/speculative/`，与模型实现分离的 draft/verify 框架：`ngram` / `mtp` / `dflash` / `dflash2` 四种草稿器，模型只需实现 `forward_all` 与可选 `spec_hooks()`。
 - **media**（多模态）：自研媒体解码库（PNG / JPEG / GIF / BMP / WAV / MP3 / MJPEG / MP4-MOV(H.264，解码走 thirdparty/openh264)）+ 多模态推理管线（L1 解码 → L2 通用管线 → L3 模型媒体塔）。CLI `/image` 等命令、server OpenAI content 数组、web 附件上传。
 
 ## 支持的模型
