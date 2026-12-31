@@ -85,6 +85,7 @@ add_executable(test_graph_ir test_graph_ir.cpp
     $<TARGET_OBJECTS:lhm_graph>)
 target_include_directories(test_graph_ir PRIVATE
     ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/duma/include)
 target_link_libraries(test_graph_ir PRIVATE duma ${LHM_CUDA_LINK} gtest_main)
 add_test(NAME graph_ir COMMAND test_graph_ir)

@@ -1,6 +1,6 @@
 // 通用 host 图执行器（Cpu / Metal 共用）。
 //
-// 从 Qwen35 内的私有 GraphExecutor 抽出：执行器只依赖 kernels::Host
+// 执行器只依赖 kernels::Host
 // （模型提供的 host 侧能力）+ 冻结的 kernel 计划，与具体模型无关。
 // 三个已图化模型（Qwen3.5 / Gemma4 / Qwen4）共用同一份实现，避免每个
 // 模型各写一遍 dispatch/日志/失败标记逻辑。

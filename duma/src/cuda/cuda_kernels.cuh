@@ -218,7 +218,7 @@ static __global__ void k_transpose_2d(const float* __restrict__ in,
 
 // ---- 量化 gemv（cuda_gemv 用）----------------------------------------------
 //
-// K-quant 位流读取：LSB-first，与 src/quant/quant.cpp 解码端一致。
+// K-quant 位流读取：LSB-first，与 quant/quant.cpp 解码端一致。
 // 每线程处理一个 sub-block（16 元素），warp 归约得行点积。
 
 // y[row] = W[row,:] @ x。W 行主序 K-quant（super-block 256）。

@@ -1,8 +1,8 @@
 ## 修改模块（多选）
 
-- [ ] L0 算子 / 后端层（`duma/`、`src/quant/`）
-- [ ] L1 计算图 IR 层（`src/graph/`、`media/` 解码）
-- [ ] L2 执行 / 运行时层（`src/runtime/`、`src/kernels/`、`src/sampling/`）
+- [ ] L0 算子 / 后端层（`duma/`、`quant/`）
+- [ ] L1 计算图 IR 层（`graph/`、`media/` 解码）
+- [ ] L2 执行 / 运行时层（`src/runtime/`、`src/kernels/`、`src/sampling/` 、`src/speculative`）
 - [ ] L3 模型层（`src/models/`、`src/lmf/`、`src/tokenizer/`）
 - [ ] L4 应用 / 工具层（`src/client/`、`src/server/`、`web/`、`tools/`）
 - [ ] Others：<!-- 请说明 -->

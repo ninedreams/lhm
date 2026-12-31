@@ -120,7 +120,7 @@ name_len u32 | name | ndims u32 | dims[ndims] i64 | dtype u32 | size u64 | offse
 
 ## 块量化 dtype（集中量化标准）
 
-块量化标准定义在 `src/quant/quant.{h,cpp}`（全项目唯一实现，工具写、模型读同源）。
+块量化标准定义在 `quant/quant.{h,cpp}`（全项目唯一实现，工具写、模型读同源）。
 
 **基础块量化**（block=32，ggml 兼容）：
 
@@ -130,7 +130,7 @@ name_len u32 | name | ndims u32 | dims[ndims] i64 | dtype u32 | size u64 | offse
 | Q4_0 (9) | `fp16 scale d (amax/-8) + u8 nibble[16]`（低 4 位=偶下标） | 18 |
 
 **K-quant**（super-block=256 = 16 sub-block x 16 元素，自研编码，
-完整数学定义见 `src/quant/quant.h` 头注释）：
+完整数学定义见 `quant/quant.h` 头注释）：
 
 | dtype | 块布局 | 字节/块 | 误差界 |
 |-------|--------|---------|--------|

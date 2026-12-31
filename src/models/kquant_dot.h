@@ -6,7 +6,7 @@
 //   Q4_K：f_j = d*sc_j/7.5，val = (nib - 7.5) * f_j
 //   Q6_K：f_j = d*sc_j/31.5，val = (q - 31.5) * f_j
 //
-// 块布局（与 src/quant/quant.cpp 的 KHead 编码一致）：
+// 块布局（与 quant/quant.cpp 的 KHead 编码一致）：
 //   Q4_K：KHead{fp16 d, 8B scales} + 128B 位流（每字节 2 元素，256 元素）
 //   Q6_K：KHead{fp16 d, 8B scales} + 192B 位流（每 sub-block 96bit = 12B）
 //

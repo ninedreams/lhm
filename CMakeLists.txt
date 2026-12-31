@@ -206,7 +206,7 @@ target_link_libraries(lhm_sampler PUBLIC lhm_common)
 target_compile_options(lhm_sampler PRIVATE -Wall -Wextra)
 
 # quant（集中量化标准：Q8_0/Q4_0 块量化 + F16）------------------------------
-add_library(lhm_quant OBJECT src/quant/quant.cpp)
+add_library(lhm_quant OBJECT quant/quant.cpp)
 target_include_directories(lhm_quant PUBLIC
     ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(lhm_quant PUBLIC lhm_common)
@@ -220,9 +220,10 @@ if(LHM_HAS_SPDLOG)
 endif()
 
 # graph IR（L1，通用可校验图；不得 include 具体设备 API）----------------------
-add_library(lhm_graph OBJECT src/graph/graph_ir.cpp src/graph/lowering.cpp)
+add_library(lhm_graph OBJECT graph/graph_ir.cpp graph/lowering.cpp)
 target_include_directories(lhm_graph PUBLIC
     ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/duma/include)
 target_link_libraries(lhm_graph PUBLIC duma lhm_common)
 target_compile_options(lhm_graph PRIVATE -Wall -Wextra)

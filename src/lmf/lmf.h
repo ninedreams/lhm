@@ -137,7 +137,7 @@ private:
 };
 
 // dtype 代码：F32=0 F16=1 I32=2 I64=3 U8=4 BF16=5，
-// 块量化（集中量化标准，见 src/quant/quant.h）：Q8_0=8，Q4_0=9，
+// 块量化（集中量化标准，见 quant/quant.h）：Q8_0=8，Q4_0=9，
 // K-quant=10..15，FP8（块缩放 E4M3FN）=16。
 constexpr uint32_t kLmfDtypeBF16 = 5;
 constexpr uint32_t kLmfDtypeQ8_0 = 8;

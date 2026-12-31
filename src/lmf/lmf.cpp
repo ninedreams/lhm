@@ -51,7 +51,7 @@ uint32_t lmf_dtype_size(uint32_t dtype) {
     }
 }
 
-// 块量化布局（与 src/quant/quant.cpp 的集中标准一致）：
+// 块量化布局（与 quant/quant.cpp 的集中标准一致）：
 //   Q8_0: 34 字节/32 元素    Q4_0: 18 字节/32 元素   FP8: 34 字节/32 元素
 uint64_t lmf_tensor_nbytes(uint32_t dtype, uint64_t numel) {
     constexpr uint64_t kBlock = 32;

@@ -3,7 +3,7 @@
 // 用法：
 //   lhm-quantize <in.lmf> <out.lmf> [-q q8_0|q4_0] [-min-elems N]
 //
-// 按 src/quant/quant.h 的集中量化标准，把 f32/f16 权重张量量化为
+// 按 quant/quant.h 的集中量化标准，把 f32/f16 权重张量量化为
 // Q8_0（约 3.6x）或 Q4_0（约 6.7x）。小于 -min-elems 的张量
 // （norm/gate 等小张量）保持原 dtype 不动，精度损失不划算。
 #include <cstdio>
