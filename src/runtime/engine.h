@@ -105,6 +105,13 @@ public:
         return model_ && model_->supports_media(kind);
     }
 
+    // 模型侧单请求媒体段数上限（透传 Model::max_media_parts）。
+    // <=0 表示模型未声明，调用方按自己的上限（如 server flag）决定；
+    // server 取 min(flag, 本值)。
+    int max_media_parts() const {
+        return model_ ? model_->max_media_parts() : 0;
+    }
+
     // Reset KV cache (start a fresh conversation turn).
     void reset();
 

@@ -248,6 +248,13 @@ public:
         return false;
     }
 
+    // max_media_parts()：单请求媒体段数量上限（多模态模型基础配置变量）。
+    // 模型自身编码/位置编码能容纳的最大媒体段数（图片+音频+视频合计）。
+    // <=0 表示模型侧未声明，由调用方（server flag / CLI）按自己的上限控制；
+    // server 取 min(flag, 模型侧上限)：模型侧更小以模型侧为准，否则以
+    // flag 为准。
+    virtual int max_media_parts() const { return 0; }
+
     // 媒体段在 prompt 里占多少个 token（模型自己给出：图片按
     // patch 网格、视频乘帧数等）。返回 <0 表示该模型不支持这种媒体
     //（Engine 据此显式报错「arch 'xxx' does not support xx input」）。

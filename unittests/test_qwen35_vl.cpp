@@ -197,6 +197,8 @@ TEST(Qwen35VL, RegistryAndCapability) {
     EXPECT_TRUE(model->supports_media(media::ContentPart::Kind::Image));
     EXPECT_TRUE(model->supports_media(media::ContentPart::Kind::Video));
     EXPECT_FALSE(model->supports_media(media::ContentPart::Kind::Audio));
+    // 模型侧单请求媒体段数上限（Qwen-VL 约定 ≤ 4）
+    EXPECT_EQ(model->max_media_parts(), 4);
     // 占位符（tokenizer.json 需有同名 special token）
     EXPECT_EQ(model->media_placeholder(media::ContentPart::Kind::Image),
               "<|image_pad|>");
@@ -303,6 +305,8 @@ TEST(Qwen35VL, MultimodalDisabledTextOnly) {
     EXPECT_FALSE(model->supports_media(media::ContentPart::Kind::Image));
     EXPECT_FALSE(model->supports_media(media::ContentPart::Kind::Video));
     EXPECT_FALSE(model->supports_media(media::ContentPart::Kind::Audio));
+    // 多模态关闭时模型侧上限为 0（未声明，由服务端 flag 决定）
+    EXPECT_EQ(model->max_media_parts(), 0);
     EXPECT_EQ(model->media_token_count(make_image_part()), -1);
     std::vector<std::vector<float>> vecs;
     EXPECT_FALSE(model->encode_media({make_image_part()}, vecs));
