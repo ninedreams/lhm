@@ -764,7 +764,9 @@ void Qwen4::apply_layer_types(const LmfReader& lmf) {
 //   - logits 回拷
 // ---------------------------------------------------------------------------
 void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
-                       int& ple_emb_slot, int& out_slot, int& logits_slot) {
+                       int& ple_emb_slot, int& out_slot, int& logits_slot,
+                       int bn, const float* rope_batch,
+                       const float* idx_rope_batch, bool fast_batch) {
     const ModelConfig& c = cfg_;
     const int H  = c.hidden_size;
     const int hc = c.hc_mult;
@@ -774,6 +776,9 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
     const int dk = c.lin_key_dim, dv = c.lin_value_dim;
     const int C     = 2 * nk * dk + nv * dv;      // qkv 通道数
     const float eps = (float)c.rms_eps;
+    // 一次推进的 token 数：bn==1 走单 token 语义（Gemv/Gemv2），bn>1 走
+    // 批量（槽位按 token 行连续、投影走 Gemm）。
+    const int nt = bn > 0 ? bn : 1;
 
     auto emit = [&](OpType op, std::vector<int> in, std::vector<int> out,
                     Attrs a, StateRef st = {}) {
@@ -787,9 +792,38 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
     auto mat = [](const WeightRef& w, const WeightRef* w2 = nullptr) {
         return MatAttrs{&w, w2, (uint32_t)w.rows, (uint32_t)w.cols, 0};
     };
+    auto mat_batch = [&](const WeightRef& w) {
+        MatAttrs m{&w, nullptr, (uint32_t)w.rows, (uint32_t)w.cols, nt};
+        m.fast_batch = fast_batch;
+        return m;
+    };
+    // 权重投影：单 token 走 Gemv（与 decode/body 图逐位一致），批量走 Gemm。
+    auto emit_proj = [&](const WeightRef& w, int in_slot, int out_slot) {
+        if (nt == 1)
+            emit(OpType::Gemv, {in_slot}, {out_slot}, mat(w));
+        else
+            emit(OpType::Gemm, {in_slot}, {out_slot}, mat_batch(w));
+    };
+    // 带 row_perm 的分段投影（Qwen4 交织 qkvz）：批量同样走 Gemm，host
+    // 端按 token 行委托 perm gemv（逐位一致）。
+    auto emit_proj_perm = [&](const WeightRef& w, const int32_t* perm,
+                              uint32_t rows, int in_slot, int out_slot) {
+        if (nt == 1) {
+            MatAttrs m = mat(w);
+            m.rows = rows;
+            m.row_perm = perm;
+            emit(OpType::Gemv, {in_slot}, {out_slot}, m);
+        } else {
+            MatAttrs m{&w, nullptr, rows, (uint32_t)w.cols, nt};
+            m.row_perm = perm;
+            m.fast_batch = fast_batch;
+            emit(OpType::Gemm, {in_slot}, {out_slot}, m);
+        }
+    };
     auto hc_attrs = [&](const HyperConn& x) {
         ext::HcParams a;
         a.hidden = H; a.hc = hc; a.low_rank = c.hc_low_rank; a.eps = eps;
+        a.rows   = nt;
         a.norm_w = x.norm.data();
         a.down   = &x.down;
         a.up     = &x.up;
@@ -802,8 +836,8 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
         emit_ext(op, std::move(in), std::move(out), &p);
     };
 
-    // ---- 残差流主槽（hc 个并行流，外部输入）----------------------------
-    int res = b.alloc((size_t)CH);
+    // ---- 残差流主槽（hc 个并行流，外部输入；批量时按 token 行连续）------
+    int res = b.alloc((size_t)CH * nt);
     b.mark_external_input(res);
     res_slot = res;
 
@@ -813,7 +847,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
         const int n_heads = (ple_ngram_ - 1) * ple_per_gram_;
         const int head_dim = (int)ple_embd_.cols;
         if (n_heads > 0 && head_dim > 0) {
-            ple_emb = b.alloc((size_t)n_heads * head_dim);
+            ple_emb = b.alloc((size_t)n_heads * head_dim * nt);
             b.mark_external_input(ple_emb);
         }
     }
@@ -832,6 +866,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             pp.n_heads  = (ple_ngram_ - 1) * ple_per_gram_;
             pp.hist_len = (pp.kw - 1) * pp.dil;
             pp.eps      = eps;
+            pp.rows     = nt;
             pp.key      = &L.ple.key;
             pp.value    = &L.ple.value;
             pp.norm_key   = L.ple.norm_key.data();
@@ -845,22 +880,22 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
         }
 
         // ---- token mixer -----------------------------------------------
-        int mixed = b.alloc((size_t)H);
-        int inj   = b.alloc((size_t)hc);
+        int mixed = b.alloc((size_t)H * nt);
+        int inj   = b.alloc((size_t)hc * nt);
         emit_hc(ext::kExtHcMix, {res}, {mixed, inj}, L.hc_attn);
 
-        int block = b.alloc((size_t)H);
+        int block = b.alloc((size_t)H * nt);
         if (L.full_attn) {
             FullAttn& A = L.fa;
             const int rot_dim = std::max(8, (int)(HD * c.rot_factor)) & ~7;
             const int half    = std::min(rot_dim / 2, HD / 2);
-            int q = b.alloc((size_t)NH * 2 * HD);
-            int k = b.alloc((size_t)NK * HD);
-            int v = b.alloc((size_t)NK * HD);
-            emit(OpType::Gemv, {mixed}, {q}, mat(A.q_proj));
-            emit(OpType::Gemv, {mixed}, {k}, mat(A.k_proj));
-            emit(OpType::Gemv, {mixed}, {v}, mat(A.v_proj));
-            int attn_o = b.alloc((size_t)NH * HD);
+            int q = b.alloc((size_t)NH * 2 * HD * nt);
+            int k = b.alloc((size_t)NK * HD * nt);
+            int v = b.alloc((size_t)NK * HD * nt);
+            emit_proj(A.q_proj, mixed, q);
+            emit_proj(A.k_proj, mixed, k);
+            emit_proj(A.v_proj, mixed, v);
+            int attn_o = b.alloc((size_t)NH * HD * nt);
             const bool qsa = A.compress_ratio > 1 && A.index_qk_proj.rows != 0 &&
                              c.indexer_top_k > 0;
             const StateRef st{(uint32_t)li, StateKind::KVCache,
@@ -868,20 +903,33 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             if (qsa) {
                 ext::QsaParams qp;
                 qp.NH = NH; qp.NK = NK; qp.HD = HD; qp.half = half;
+                qp.rows = nt;
                 qp.scale = 1.f / std::sqrt((float)HD);
                 qp.eps   = eps;
                 qp.q_norm_w = A.q_norm.data();
                 qp.k_norm_w = A.k_norm.data();
                 qp.k_cache  = A.k_cache.data();
                 qp.v_cache  = A.v_cache.data();
-                qp.rope_cos = rope_.cos();
-                qp.rope_sin = rope_.sin();
+                if (nt == 1) {
+                    qp.rope_cos = rope_.cos();
+                    qp.rope_sin = rope_.sin();
+                } else {
+                    // 批量：每 token 连续表（stride 2*half：cos|sin）
+                    qp.rope_cos = rope_batch;
+                    qp.rope_sin = rope_batch + half;
+                }
                 qp.index_qk_proj = &A.index_qk_proj;
                 qp.index_q_norm  = A.index_q_norm.data();
                 qp.index_k_norm  = A.index_k_norm.data();
                 qp.idx_k_cache   = A.idx_k_cache.data();
-                // indexer rope 表逐 token 刷新，经运行期 RopePair 提供
-                qp.dynamic_idx_rope = &idx_rope_pair_;
+                if (nt == 1) {
+                    // indexer rope 表逐 token 刷新，经运行期 RopePair 提供
+                    qp.dynamic_idx_rope = &idx_rope_pair_;
+                } else {
+                    const int ihalf = c.indexer_head_dim / 2;
+                    qp.idx_rope_cos = idx_rope_batch;
+                    qp.idx_rope_sin = idx_rope_batch + ihalf;
+                }
                 qp.nih = c.indexer_n_heads;
                 qp.idm = c.indexer_head_dim;
                 qp.top_k = c.indexer_top_k;
@@ -891,38 +939,40 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             } else {
                 AttnAttrs ap;
                 ap.NH = NH; ap.NK = NK; ap.HD = HD; ap.half = half;
+                ap.n = nt;
                 ap.scale = 1.f / std::sqrt((float)HD);
                 ap.eps   = eps;
                 ap.q_norm_w = A.q_norm.data();
                 ap.k_norm_w = A.k_norm.data();
                 ap.k_cache  = A.k_cache.data();
                 ap.v_cache  = A.v_cache.data();
-                ap.rope_cos = rope_.cos();
-                ap.rope_sin = rope_.sin();
+                if (nt == 1) {
+                    ap.rope_cos = rope_.cos();
+                    ap.rope_sin = rope_.sin();
+                } else {
+                    // 批量：每 token 连续表（stride 2*half：cos|sin）
+                    ap.rope_cos = rope_batch;
+                    ap.rope_sin = rope_batch + half;
+                }
                 ap.q_gate = true;      // 每 head [q|gate]
                 ap.plain_norm = false; // Q/K norm 为 (1+w)
                 ap.v_norm = false;
                 ap.write_kv = true;
                 emit(OpType::AttentionDecode, {q, k, v}, {attn_o}, ap, st);
             }
-            emit(OpType::Gemv, {attn_o}, {block}, mat(A.o_proj));
+            emit_proj(A.o_proj, attn_o, block);
         } else {
             DeltaNet& D = L.dn;
-            int qkv = b.alloc((size_t)C);
-            int z   = b.alloc((size_t)nv * dv);
+            int qkv = b.alloc((size_t)C * nt);
+            int z   = b.alloc((size_t)nv * dv * nt);
             if (D.interleaved) {
                 // 交织 qkvz：perm 逐通道行号间接寻址（qkv 段 / z 段分开投影）
-                MatAttrs m = mat(D.qkvz);
-                m.rows = (uint32_t)C;
-                m.row_perm = D.perm.data();
-                emit(OpType::Gemv, {mixed}, {qkv}, m);
-                MatAttrs mz = mat(D.qkvz);
-                mz.rows = (uint32_t)(nv * dv);
-                mz.row_perm = D.perm.data() + C;
-                emit(OpType::Gemv, {mixed}, {z}, mz);
+                emit_proj_perm(D.qkvz, D.perm.data(), (uint32_t)C, mixed, qkv);
+                emit_proj_perm(D.qkvz, D.perm.data() + C,
+                               (uint32_t)(nv * dv), mixed, z);
             } else {
-                emit(OpType::Gemv, {mixed}, {qkv}, mat(D.qkv));
-                emit(OpType::Gemv, {mixed}, {z}, mat(D.z));
+                emit_proj(D.qkv, mixed, qkv);
+                emit_proj(D.z, mixed, z);
             }
             // beta / alpha：[beta|alpha] 可同槽（a_off=nv）或分离两槽
             int bslot = -1, aslot = -1;
@@ -931,6 +981,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             dp.kw = c.lin_conv_kernel;
             dp.dn_layer_idx = li;
             dp.eps = eps;
+            dp.n = nt;
             dp.conv_w  = D.conv_w.data();
             dp.a_log   = D.a_log.data();
             dp.dt_bias = D.dt_bias.data();
@@ -939,31 +990,31 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             dp.dn_conv_hist = D.conv_hist.data();
             dp.z_sigmoid    = true;    // Qwen4：z 门是 sigmoid
             if (D.ba.rows != 0) {
-                bslot = b.alloc((size_t)2 * nv);
-                emit(OpType::Gemv, {mixed}, {bslot}, mat(D.ba));
+                bslot = b.alloc((size_t)2 * nv * nt);
+                emit_proj(D.ba, mixed, bslot);
                 aslot = bslot;
                 dp.b_off = 0;
                 dp.a_off = nv;
             } else {
-                bslot = b.alloc((size_t)nv);
-                aslot = b.alloc((size_t)nv);
-                emit(OpType::Gemv, {mixed}, {bslot}, mat(D.b_sep));
-                emit(OpType::Gemv, {mixed}, {aslot}, mat(D.a_sep));
+                bslot = b.alloc((size_t)nv * nt);
+                aslot = b.alloc((size_t)nv * nt);
+                emit_proj(D.b_sep, mixed, bslot);
+                emit_proj(D.a_sep, mixed, aslot);
             }
-            int dn_o = b.alloc((size_t)nv * dv);
+            int dn_o = b.alloc((size_t)nv * dv * nt);
             emit(OpType::DeltaNetStep, {qkv, z, bslot, aslot}, {dn_o}, dp,
                  StateRef{(uint32_t)li, StateKind::DeltaState,
                           (int64_t)nv * dk * dv});
-            emit(OpType::Gemv, {dn_o}, {block}, mat(D.out_proj));
+            emit_proj(D.out_proj, dn_o, block);
         }
         emit_hc(ext::kExtHcCombine, {res, block, inj}, {res}, L.hc_attn);
 
         // ---- FFN（MoE / dense）-----------------------------------------
-        int mixed2 = b.alloc((size_t)H);
-        int inj2   = b.alloc((size_t)hc);
+        int mixed2 = b.alloc((size_t)H * nt);
+        int inj2   = b.alloc((size_t)hc * nt);
         emit_hc(ext::kExtHcMix, {res}, {mixed2, inj2}, L.hc_ffn);
 
-        int block2 = b.alloc((size_t)H);
+        int block2 = b.alloc((size_t)H * nt);
         if (c.n_experts > 0) {
             Moe& M = L.moe_w;
             ext::MoeParams mp;
@@ -972,6 +1023,7 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
                                          : M.gate_exps.rows / c.n_experts;
             mp.hidden = H;
             mp.inter  = (int)ffn;
+            mp.rows   = nt;
             mp.n_experts = c.n_experts;
             mp.top_k     = std::min(c.n_experts_per_tok, c.n_experts);
             mp.router    = &M.router;
@@ -987,17 +1039,28 @@ void Qwen4::emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
             emit_ext(ext::kExtMoeFfn, {mixed2}, {block2}, &mp);
         } else {
             const int64_t I = L.ffn.gate.rows;
-            int gu = b.alloc((size_t)2 * I);
-            emit(OpType::Gemv2, {mixed2}, {gu}, mat(L.ffn.gate, &L.ffn.up));
-            emit(OpType::SwiGLU, {gu}, {gu}, ElemAttrs{(int)I});
-            emit(OpType::Gemv, {gu}, {block2}, mat(L.ffn.down));
+            if (nt == 1) {
+                int gu = b.alloc((size_t)2 * I);
+                emit(OpType::Gemv2, {mixed2}, {gu},
+                     mat(L.ffn.gate, &L.ffn.up));
+                emit(OpType::SwiGLU, {gu}, {gu}, ElemAttrs{(int)I});
+                emit(OpType::Gemv, {gu}, {block2}, mat(L.ffn.down));
+            } else {
+                // 批量：两个 Gemm（gate/up 分槽）+ 两输入 SwiGLU
+                int g  = b.alloc((size_t)I * nt);
+                int up = b.alloc((size_t)I * nt);
+                emit_proj(L.ffn.gate, mixed2, g);
+                emit_proj(L.ffn.up, mixed2, up);
+                emit(OpType::SwiGLU, {g, up}, {g}, ElemAttrs{(int)(I * nt)});
+                emit_proj(L.ffn.down, g, block2);
+            }
         }
         emit_hc(ext::kExtHcCombine, {res, block2, inj2}, {res}, L.hc_ffn);
     }
 
     // ---- head mixer（= 输出 norm）--------------------------------------
-    int head = b.alloc((size_t)H);
-    int inj_h = b.alloc((size_t)hc);   // head mixer 无 inject（残差置 1）
+    int head = b.alloc((size_t)H * nt);
+    int inj_h = b.alloc((size_t)hc * nt);   // head mixer 无 inject（残差置 1）
     emit_hc(ext::kExtHcMix, {res}, {head, inj_h}, hc_head_);
     out_slot = head;
     logits_slot = -1;
@@ -1053,6 +1116,9 @@ void Qwen4::build_compute_graph() {
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
     decode_exec_ = std::make_unique<kernels::HostGraphExecutor>(
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+    // 批量 prefill 图共用 host 执行器（按组大小懒建，见 build_batch_graph）
+    batch_exec_ = std::make_unique<kernels::HostGraphExecutor>(
+        *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
     if (!body_exec_->freeze_plan(body_graph_) ||
         !decode_exec_->freeze_plan(decode_graph_)) {
         LHM_ERROR("qwen4: kernel 计划冻结失败（后端 {}）", (int)host_kind_);
@@ -1060,6 +1126,123 @@ void Qwen4::build_compute_graph() {
         return;
     }
     graph_ready_ = decode_graph_.num_nodes() > 0;
+}
+
+// ---------------------------------------------------------------------------
+// 批量 prefill 图（图 IR 驱动的多 token 层栈）
+//
+// 与 body 图共用 emit_stack（bn=m）：槽位按 token 行连续（残差流块
+// [t][hc][H]）、投影走 Gemm（Metal 可走 half-MMA 快速路径）、
+// AttentionDecode/QsaAttn/DeltaNetStep attrs.n=m 依序推进并写 KV cache、
+// Hc/PLE/MoE 扩展算子 rows=m 逐 token 执行。host 执行器执行。
+// ---------------------------------------------------------------------------
+bool Qwen4::build_batch_graph(int m) {
+    if (m <= 0 || m > kBatchMax || !batch_exec_) return false;
+    if (batch_ready_ && batch_m_ == m) return true;
+    batch_ready_ = false;
+    batch_res_slot_ = -1;
+    batch_ple_slot_ = -1;
+    batch_out_slot_ = -1;
+    batch_m_ = -1;
+    const ModelConfig& c = cfg_;
+    const int hd = c.head_dim;
+    const int rot_dim = std::max(8, (int)(hd * c.rot_factor)) & ~7;
+    const int half = std::min(rot_dim / 2, hd / 2);
+    if (half <= 0) return false;
+    const int idm = c.indexer_head_dim;
+    // 批量 RoPE 表：执行前按 pos..pos+m-1 刷新内容（指针稳定）。
+    batch_rope_.assign((size_t)m * 2 * (size_t)half, 0.f);
+    batch_idx_rope_.assign(idm > 0 ? (size_t)m * 2 * (size_t)(idm / 2) : 0,
+                           0.f);
+    ComputeGraph& g = batch_graph_;
+    g.clear();
+    GraphBuilder b(g);
+    int res = -1, emb = -1, out = -1, lg = -1;
+    emit_stack(b, /*with_lmhead=*/false, res, emb, out, lg, m,
+               batch_rope_.data(),
+               batch_idx_rope_.empty() ? nullptr : batch_idx_rope_.data(),
+               /*fast_batch=*/true);
+    if (!b.finalize(false)) {
+        LHM_ERROR("qwen4: batch_graph finalize 失败 (m={}): {}", m,
+                  b.error());
+        return false;
+    }
+    if (!batch_exec_->freeze_plan(g, nullptr)) {
+        LHM_WARN("qwen4: batch_graph kernel 计划冻结失败 (m={})，"
+                 "批量 prefill 走逐 token 路径", m);
+        return false;
+    }
+    batch_res_slot_ = res;
+    batch_ple_slot_ = emb;
+    batch_out_slot_ = out;
+    batch_m_ = m;
+    batch_ready_ = g.num_nodes() > 0;
+    LHM_INFO("qwen4: batch_graph 批量 prefill 图就绪 (m={}, {} 节点 / {} 槽)",
+             m, g.num_nodes(), g.pool().num_slots());
+    return batch_ready_;
+}
+
+bool Qwen4::graph_forward_batch(const std::vector<int>& tokens, int t0,
+                                int m, int pos) {
+    if (!batch_exec_) return false;
+    if (!build_batch_graph(m)) return false;
+    const ModelConfig& c = cfg_;
+    const int H  = c.hidden_size;
+    const int hc = c.hc_mult;
+    const size_t CH = (size_t)H * (size_t)hc;
+    const int hd = c.head_dim;
+    const int rot_dim = std::max(8, (int)(hd * c.rot_factor)) & ~7;
+    const int half = std::min(rot_dim / 2, hd / 2);
+    const int idm = c.indexer_head_dim;
+    const int ihalf = idm / 2;
+    float* res = batch_graph_.pool().ptr(batch_res_slot_);
+    if (!res) return false;
+    float* ple = batch_ple_slot_ >= 0
+                     ? batch_graph_.pool().ptr(batch_ple_slot_) : nullptr;
+    const int n_heads = (ple_ngram_ - 1) * ple_per_gram_;
+    const int head_dim = (int)ple_embd_.cols;
+    const size_t embrow = (size_t)n_heads * (size_t)head_dim;
+    std::vector<float> row((size_t)H);
+    for (int t = 0; t < m; ++t) {
+        const int tok = tokens[(size_t)t0 + t];
+        // token 历史按位置记录（PLE n-gram 哈希与后续 decode 共用）
+        if (pos + t < (int)tok_hist_.size())
+            tok_hist_[(size_t)(pos + t)] = tok;
+        // 输入槽：embedding 行广播到 hc 个残差流（块 [t][hc][H]）
+        dequant_row(embed_, tok, row.data());
+        float* rp = res + (size_t)t * CH;
+        for (int s2 = 0; s2 < hc; ++s2)
+            std::memcpy(rp + (size_t)s2 * (size_t)H, row.data(),
+                        sizeof(float) * (size_t)H);
+        if (ple)
+            fill_ple_emb(tok, pos + t, ple + (size_t)t * embrow);
+        // 每 token 的主 RoPE / indexer RoPE 表（[t][cos|sin]）
+        float* rb = batch_rope_.data() + (size_t)t * 2 * (size_t)half;
+        for (int j = 0; j < half; ++j)
+            duma::ref::rope_angles((float)(pos + t), j, rot_dim,
+                                   (float)c.rope_theta, rb[(size_t)j],
+                                   rb[(size_t)half + (size_t)j]);
+        if (ihalf > 0) {
+            float* ib = batch_idx_rope_.data() +
+                        (size_t)t * 2 * (size_t)ihalf;
+            for (int j = 0; j < ihalf; ++j)
+                duma::ref::rope_angles((float)(pos + t), j, idm,
+                                       (float)c.rope_theta, ib[(size_t)j],
+                                       ib[(size_t)ihalf + (size_t)j]);
+        }
+    }
+    ExecContext ctx;
+    ctx.pos      = pos;
+    ctx.rope_cos = rope_.cos();
+    ctx.rope_sin = rope_.sin();
+    graph_dev_failed_ = false;
+    if (!batch_graph_.execute(*batch_exec_, ctx)) return false;
+    if (graph_dev_failed_) {
+        graph_dev_failed_ = false;
+        LHM_ERROR("qwen4: 批量图 kernel 执行失败（后端 {}）", (int)host_kind_);
+        return false;
+    }
+    return true;
 }
 
 // PLE n-gram 哈希行 gather（llama.cpp llm_graph_input_qwen4exp_ple 语义）：
@@ -1163,6 +1346,44 @@ bool Qwen4::graph_forward(int token, int pos, float* logits, float* out) {
 std::vector<float> Qwen4::forward(const std::vector<int>& tokens, int pos) {
     // 唯一执行路径：前缀 token 走 body 图（只推进状态），最后一个
     // token 走 decode 图算 logits。
+    const ModelConfig& c = cfg_;
+    // 批量 prefill：前缀 token 按组走批量层栈图（投影走 Gemm，Metal 可走
+    // half-MMA 快速路径摊薄权重读取），末 token 仍走 decode 图算 logits。
+    // 前缀 < 8 token / 位置越界时走原逐 token 路径；批量图建图失败整段
+    // 回退逐 token，不推进任何状态。
+    constexpr size_t kBatchMinPrefix = 8;
+    if (batch_exec_ && pos >= 0 && tokens.size() > kBatchMinPrefix) {
+        const int n = (int)tokens.size();
+        bool in_range = true;
+        for (int i = 0; i < n; ++i) {
+            const int tok = tokens[(size_t)i];
+            if (tok < 0 || tok >= c.vocab_size || pos + i >= c.max_ctx) {
+                in_range = false;
+                break;
+            }
+        }
+        if (in_range) {
+            const int prefix = n - 1;
+            if (build_batch_graph(std::min(kBatchMax, prefix))) {
+                for (int t0 = 0; t0 < prefix; t0 += kBatchMax) {
+                    const int m = std::min(kBatchMax, prefix - t0);
+                    if (!graph_forward_batch(tokens, t0, m, pos + t0)) {
+                        LHM_ERROR("qwen4::forward: 批量 prefill 失败 @pos {}",
+                                  pos + t0);
+                        return {};
+                    }
+                }
+                std::vector<float> out((size_t)c.vocab_size);
+                if (!graph_forward(tokens.back(), pos + n - 1, out.data(),
+                                   nullptr)) {
+                    LHM_ERROR("qwen4::forward: token {} @pos {} 图执行失败",
+                              tokens.back(), pos + n - 1);
+                    return {};
+                }
+                return out;
+            }
+        }
+    }
     return forward_tokens(tokens, pos, "qwen4",
                           [&](int tok, int p, float* out) {
                               return graph_forward(tok, p, out, nullptr);
@@ -1231,11 +1452,13 @@ int64_t Qwen4::runtime_memory() const {
         total += bytes(L.hc_attn.norm) + bytes(L.hc_ffn.norm);
     }
     total += bytes(hc_head_.norm);
-    // 激活缓冲由计算图 MemoryPlane 承担：按两张图的槽位总量计入。
+    // 激活缓冲由计算图 MemoryPlane 承担：按各图的槽位总量计入。
     const auto graph_bytes = [](const ComputeGraph& g) -> int64_t {
         return (int64_t)g.pool().total_elems() * (int64_t)sizeof(float);
     };
-    total += graph_bytes(body_graph_) + graph_bytes(decode_graph_);
+    total += graph_bytes(body_graph_) + graph_bytes(decode_graph_) +
+             graph_bytes(batch_graph_) + bytes(batch_rope_) +
+             bytes(batch_idx_rope_);
     return total;
 }
 

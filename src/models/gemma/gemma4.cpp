@@ -674,8 +674,9 @@ int64_t Gemma4::runtime_memory() const {
         return (int64_t)g.pool().total_elems() * (int64_t)sizeof(float);
     };
     bytes += graph_bytes(decode_graph_) + graph_bytes(body_graph_) +
-             graph_bytes(tail_.graph());
+             graph_bytes(batch_graph_) + graph_bytes(tail_.graph());
     bytes += (int64_t)rope_f_.bytes() + (int64_t)rope_s_.bytes();
+    bytes += f32bytes(batch_rope_f_) + f32bytes(batch_rope_s_);
     return bytes;
 }
 
@@ -731,7 +732,9 @@ void Gemma4::ensure_rope(int pos) {
 void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                         int& u_slot, int& pe_slot, int& fnorm_slot,
                         int& logits_slot, bool record_dev,
-                        std::vector<kernels::DeviceView>* views) {
+                        std::vector<kernels::DeviceView>* views, int bn,
+                        const float* rope_f_batch,
+                        const float* rope_s_batch, bool fast_batch) {
     const ModelConfig& c = cfg_;
     const int H    = c.hidden_size;
     const int nL   = c.n_layers;
@@ -741,6 +744,9 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
     // 设备侧镜像（L0 状态管理器就绪时）：节点参数绑定设备上的 norm /
     // QK norm / KV cache / 节点专属 RoPE 表指针；视图随执行计划冻结。
     const bool dev = state_.ready();
+    // 一次推进的 token 数：nt==1 走单 token 语义（Gemv/Gemv2），nt>1 走
+    // 批量（槽位按 token 行连续、投影走 Gemm、扩展算子 rows=nt）。
+    const int nt = bn > 0 ? bn : 1;
 
     auto emit = [&](OpType op, std::vector<int> in, std::vector<int> out,
                     Attrs a, StateRef st = {},
@@ -767,29 +773,43 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
     auto mat = [](const WeightRef& w, const WeightRef* w2 = nullptr) {
         return MatAttrs{&w, w2, (uint32_t)w.rows, (uint32_t)w.cols, 0};
     };
+    auto mat_batch = [&](const WeightRef& w) {
+        MatAttrs m{&w, nullptr, (uint32_t)w.rows, (uint32_t)w.cols, nt};
+        m.fast_batch = fast_batch;
+        return m;
+    };
+    // 权重投影：单 token 走 Gemv（与 decode/body 图逐位一致），批量走 Gemm。
+    auto emit_proj = [&](const WeightRef& w, int in_slot, int out_slot) {
+        if (nt == 1)
+            emit(OpType::Gemv, {in_slot}, {out_slot}, mat(w));
+        else
+            emit(OpType::Gemm, {in_slot}, {out_slot}, mat_batch(w));
+    };
     // plain（无 +1）RMSNorm：Gemma4 的权重布局与 Gemma1-3 不同
     auto norm_attrs = [&](const std::vector<float>& w, int n) {
         NormAttrs a;
         a.n = n; a.eps = eps; a.weight = w.data(); a.plus_one = false;
+        a.rows = nt;
         return a;
     };
 
-    // ---- 输入槽：embedding 行（外部输入）-------------------------------
-    int x = b.alloc(H);
+    // ---- 输入槽：embedding 行（外部输入，nt 行连续）--------------------
+    int x = b.alloc((size_t)H * nt);
     b.mark_external_input(x);
     x_slot = x;
     // Gemma normalizer：输入向量整体乘 sqrt(hidden)（图内完成）
-    emit(OpType::Scale, {x}, {x}, ScaleAttrs{H, embed_scale_});
+    emit(OpType::Scale, {x}, {x}, ScaleAttrs{H * nt, embed_scale_});
 
     // ---- PLE 预计算 ----------------------------------------------------
     int u = -1, pe = -1;
     if (ple_dim_ > 0) {
         const int ple_total = nL * ple_dim_;
-        pe = b.alloc((size_t)ple_total);
+        pe = b.alloc((size_t)ple_total * nt);
         b.mark_external_input(pe);
-        u = b.alloc((size_t)ple_total);
+        u = b.alloc((size_t)ple_total * nt);
         ext::PlePrepParams pp;
         pp.hidden = H; pp.ple_dim = ple_dim_; pp.n_layers = nL;
+        pp.rows = nt;
         pp.eps = eps;
         pp.pe_scale    = ple_embed_scale_;
         pp.inv_sqrt_h  = 1.f / embed_scale_;
@@ -816,37 +836,38 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         const int lhalf  = hd / 2;
 
         // ---- attention --------------------------------------------------
-        int h = b.alloc(H);
+        int h = b.alloc((size_t)H * nt);
         {
             kernels::DeviceView v;
             if (dev) v.norm_w = state_.f32(sk("norm.in.", li));
             emit(OpType::RMSNorm, {x}, {h}, norm_attrs(L.input_ln, H), {}, v);
         }
 
-        int q = b.alloc((size_t)nh * hd);
-        emit(OpType::Gemv, {h}, {q}, mat(L.q_proj));
+        int q = b.alloc((size_t)nh * hd * nt);
+        emit_proj(L.q_proj, h, q);
         int k = -1, v = -1;
         if (L.has_kv) {
-            k = b.alloc((size_t)kv_dim);
-            emit(OpType::Gemv, {h}, {k}, mat(L.k_proj));
+            k = b.alloc((size_t)kv_dim * nt);
+            emit_proj(L.k_proj, h, k);
             if (L.k_eq_v) {
                 // attention_k_eq_v：无 v_proj，V 输入直接复用 K 投影槽
                 //（kernel 内 K 走带权 k_norm+RoPE，V 走无权重 RMSNorm）
                 v = k;
             } else {
-                v = b.alloc((size_t)kv_dim);
-                emit(OpType::Gemv, {h}, {v}, mat(L.v_proj));
+                v = b.alloc((size_t)kv_dim * nt);
+                emit_proj(L.v_proj, h, v);
             }
             kv_slots[(size_t)li] = {k, v};
         } else {
             k = kv_slots[(size_t)L.kv_src].first;
             v = kv_slots[(size_t)L.kv_src].second;
         }
-        int attn_o = b.alloc((size_t)nh * hd);
+        int attn_o = b.alloc((size_t)nh * hd * nt);
         {
             Layer& src = L.has_kv ? L : layers_[(size_t)L.kv_src];
             AttnAttrs ap;
             ap.NH = nh; ap.NK = nk; ap.HD = hd; ap.half = lhalf;
+            ap.n = nt;
             // Gemma4：打分不缩放（Q/K norm 隐式处理）
             ap.scale = 1.f;
             ap.eps   = eps;
@@ -856,8 +877,15 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             ap.v_cache  = src.v_cache.data();
             // 节点专属 RoPE 表：full 用全局频率（partial rotary），
             // sliding 用 rope_local_theta；表按位置刷新，指针稳定。
-            ap.rope_cos = L.full_attn ? rope_f_.cos() : rope_s_.cos();
-            ap.rope_sin = L.full_attn ? rope_f_.sin() : rope_s_.sin();
+            // 批量（nt>1）：节点表按 token 连续（stride 2*half：cos|sin）。
+            if (nt == 1) {
+                ap.rope_cos = L.full_attn ? rope_f_.cos() : rope_s_.cos();
+                ap.rope_sin = L.full_attn ? rope_f_.sin() : rope_s_.sin();
+            } else {
+                const float* base = L.full_attn ? rope_f_batch : rope_s_batch;
+                ap.rope_cos = base;
+                ap.rope_sin = base ? base + lhalf : nullptr;
+            }
             ap.window  = L.full_attn ? 0 : c.sliding_window;
             ap.softcap = attn_cap;
             ap.q_gate  = false;    // Gemma4 无输出 gate
@@ -889,35 +917,51 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             }
             emit(OpType::AttentionDecode, {q, k, v}, {attn_o}, ap, st, dv);
         }
-        int ob = b.alloc(H);
-        emit(OpType::Gemv, {attn_o}, {ob}, mat(L.o_proj));
+        int ob = b.alloc((size_t)H * nt);
+        emit_proj(L.o_proj, attn_o, ob);
         {
             kernels::DeviceView v;
             if (dev) v.norm_w = state_.f32(sk("norm.post_attn.", li));
             emit(OpType::RMSNorm, {ob}, {ob}, norm_attrs(L.post_attn_ln, H),
                  {}, v);
         }
-        emit(OpType::ResidualAdd, {x, ob}, {x}, ElemAttrs{H});
+        emit(OpType::ResidualAdd, {x, ob}, {x}, ElemAttrs{H * nt});
 
         // ---- FFN：dense GeGLU / MoE 块（shared MLP + top-k 专家）--------
         if (L.has_moe) {
             // shared dense 分支：pre_ff_ln → GeGLU MLP → post_ff_ln_1
-            int h2 = b.alloc(H);
+            int h2 = b.alloc((size_t)H * nt);
             emit(OpType::RMSNorm, {x}, {h2}, norm_attrs(L.pre_ff_ln, H));
-            int gu = b.alloc((size_t)2 * I);
-            emit(OpType::Gemv2, {h2}, {gu}, mat(L.gate_proj, &L.up_proj));
-            emit(OpType::GeGLU, {gu, gu}, {gu}, GluAttrs{I, I});
-            int ob2 = b.alloc(H);
-            emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
+            int ob2 = -1;
+            if (nt == 1) {
+                int gu = b.alloc((size_t)2 * I);
+                emit(OpType::Gemv2, {h2}, {gu}, mat(L.gate_proj, &L.up_proj));
+                emit(OpType::GeGLU, {gu, gu}, {gu}, GluAttrs{I, I});
+                ob2 = b.alloc((size_t)H * nt);
+                emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
+            } else {
+                // 批量：gate/up 分槽 Gemm + 两输入 GeGLU（同宽 I 行连续）
+                int g  = b.alloc((size_t)I * nt);
+                int up = b.alloc((size_t)I * nt);
+                emit(OpType::Gemm, {h2}, {g}, mat_batch(L.gate_proj));
+                emit(OpType::Gemm, {h2}, {up}, mat_batch(L.up_proj));
+                GluAttrs ga;
+                ga.n = (int64_t)I * nt;
+                ga.off_b = 0;
+                emit(OpType::GeGLU, {g, up}, {g}, ga);
+                ob2 = b.alloc((size_t)H * nt);
+                emit(OpType::Gemm, {g}, {ob2}, mat_batch(L.down_proj));
+            }
             emit(OpType::RMSNorm, {ob2}, {ob2},
                  norm_attrs(L.post_ff_ln_1, H));
 
             // MoE 分支：router 作用在 attn_out(x) 上；专家输入在 kernel 内
             // 过 pre_ff_ln_2（plain w RMSNorm），专家激活 gelu_tanh
-            int ob3 = b.alloc(H);
+            int ob3 = b.alloc((size_t)H * nt);
             ext::MoeParams mp;
             mp.hidden    = H;
             mp.inter     = L.moe_inter;
+            mp.rows      = nt;
             mp.n_experts = c.n_experts;
             mp.top_k     = std::min(c.n_experts_per_tok, c.n_experts);
             mp.router    = &L.router_proj;
@@ -934,57 +978,83 @@ void Gemma4::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                  norm_attrs(L.post_ff_ln_2, H));
 
             // 两支求和 → post_ff_ln → 残差
-            emit(OpType::ResidualAdd, {ob2, ob3}, {ob2}, ElemAttrs{H});
+            emit(OpType::ResidualAdd, {ob2, ob3}, {ob2}, ElemAttrs{H * nt});
             emit(OpType::RMSNorm, {ob2}, {ob2},
                  norm_attrs(L.post_ff_ln, H));
-            emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H});
+            emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H * nt});
         } else {
-            int h2 = b.alloc(H);
+            int h2 = b.alloc((size_t)H * nt);
             {
                 kernels::DeviceView v;
                 if (dev) v.norm_w = state_.f32(sk("norm.pre_ff.", li));
                 emit(OpType::RMSNorm, {x}, {h2}, norm_attrs(L.pre_ff_ln, H),
                      {}, v);
             }
-            int gu = b.alloc((size_t)2 * I);
-            emit(OpType::Gemv2, {h2}, {gu}, mat(L.gate_proj, &L.up_proj));
-            // 原地：gate 段 = gelu(gate) * up（up 在槽内偏移 I 处）
-            emit(OpType::GeGLU, {gu, gu}, {gu}, GluAttrs{I, I});
-            int ob2 = b.alloc(H);
-            emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
+            int ob2 = -1;
+            if (nt == 1) {
+                int gu = b.alloc((size_t)2 * I);
+                emit(OpType::Gemv2, {h2}, {gu}, mat(L.gate_proj, &L.up_proj));
+                // 原地：gate 段 = gelu(gate) * up（up 在槽内偏移 I 处）
+                emit(OpType::GeGLU, {gu, gu}, {gu}, GluAttrs{I, I});
+                ob2 = b.alloc((size_t)H * nt);
+                emit(OpType::Gemv, {gu}, {ob2}, mat(L.down_proj));
+            } else {
+                // 批量：gate/up 分槽 Gemm + 两输入 GeGLU（同宽 I 行连续）
+                int g  = b.alloc((size_t)I * nt);
+                int up = b.alloc((size_t)I * nt);
+                emit(OpType::Gemm, {h2}, {g}, mat_batch(L.gate_proj));
+                emit(OpType::Gemm, {h2}, {up}, mat_batch(L.up_proj));
+                GluAttrs ga;
+                ga.n = (int64_t)I * nt;
+                ga.off_b = 0;
+                emit(OpType::GeGLU, {g, up}, {g}, ga);
+                ob2 = b.alloc((size_t)H * nt);
+                emit(OpType::Gemm, {g}, {ob2}, mat_batch(L.down_proj));
+            }
             {
                 kernels::DeviceView v;
                 if (dev) v.norm_w = state_.f32(sk("norm.post_ff.", li));
                 emit(OpType::RMSNorm, {ob2}, {ob2},
                      norm_attrs(L.post_ff_ln, H), {}, v);
             }
-            emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H});
+            emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H * nt});
         }
 
         // ---- PLE（per-layer embedding）----------------------------------
         if (ple_dim_ > 0) {
-            int g = b.alloc((size_t)ple_dim_);
-            emit(OpType::Gemv, {x}, {g}, mat(L.ple_gate));
-            // 原地：gate = gelu(gate) * u[本层切片]
-            emit(OpType::GeGLU, {g, u}, {g},
-                 GluAttrs{ple_dim_, (int64_t)li * ple_dim_});
-            int ob3 = b.alloc(H);
-            emit(OpType::Gemv, {g}, {ob3}, mat(L.ple_proj));
+            int g = b.alloc((size_t)ple_dim_ * nt);
+            emit_proj(L.ple_gate, x, g);
+            // 原地：gate = gelu(gate) * u[本层切片]；批量时按 token 行推进
+            //（行 r 取 u 的第 r 个 token 块的本层切片，b_stride=ple_total）。
+            if (nt == 1) {
+                emit(OpType::GeGLU, {g, u}, {g},
+                     GluAttrs{ple_dim_, (int64_t)li * ple_dim_});
+            } else {
+                GluAttrs ga;
+                ga.n = ple_dim_;
+                ga.off_b = (int64_t)li * ple_dim_;
+                ga.rows = nt;
+                ga.a_stride = ple_dim_;
+                ga.b_stride = (int64_t)nL * ple_dim_;
+                emit(OpType::GeGLU, {g, u}, {g}, ga);
+            }
+            int ob3 = b.alloc((size_t)H * nt);
+            emit_proj(L.ple_proj, g, ob3);
             {
                 kernels::DeviceView v;
                 if (dev) v.norm_w = state_.f32(sk("norm.post_ple.", li));
                 emit(OpType::RMSNorm, {ob3}, {ob3},
                      norm_attrs(L.post_ple_norm, H), {}, v);
             }
-            emit(OpType::ResidualAdd, {x, ob3}, {x}, ElemAttrs{H});
+            emit(OpType::ResidualAdd, {x, ob3}, {x}, ElemAttrs{H * nt});
         }
 
         // ---- layer scalar -----------------------------------------------
-        emit(OpType::Scale, {x}, {x}, ScaleAttrs{H, L.layer_scalar});
+        emit(OpType::Scale, {x}, {x}, ScaleAttrs{H * nt, L.layer_scalar});
     }
 
     // ---- final norm（+ LMHead）------------------------------------------
-    int fnorm = b.alloc(H);
+    int fnorm = b.alloc((size_t)H * nt);
     {
         kernels::DeviceView v;
         if (dev) v.norm_w = state_.f32("norm.final");
@@ -1064,6 +1134,9 @@ void Gemma4::build_compute_graph() {
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
     body_exec_ = std::make_unique<kernels::HostGraphExecutor>(
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+    // 批量 prefill 图共用 host 执行器（按组大小懒建，见 build_batch_graph）
+    batch_exec_ = std::make_unique<kernels::HostGraphExecutor>(
+        *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
     tail_.configure(embed_, cfg_.hidden_size, cfg_.vocab_size,
                     (float)cfg_.final_logit_softcapping, 1.f,
                     std::make_unique<kernels::HostGraphExecutor>(
@@ -1081,6 +1154,117 @@ void Gemma4::build_compute_graph() {
              graph_cuda_ready_ ? "cuda"
                                : (host_kind_ == duma::BackendKind::Metal
                                       ? "metal" : "cpu"));
+}
+
+// ---------------------------------------------------------------------------
+// 批量 prefill 图（图 IR 驱动的多 token 层栈）
+//
+// 与 body 图共用 emit_stack（bn=m）：槽位按 token 行连续、投影走 Gemm
+// （Metal 可走 half-MMA 快速路径）、attention attrs.n=m 依序推进并写 KV
+// cache、PLE 预计算/MoE FFN/GeGLU 按 token 行批量（扩展算子 rows=m）。
+// 双 RoPE 表按 pos..pos+m-1 逐 token 填充（full 含 partial rotary、sliding
+// 全维旋转，与单 token 路径同一份 RopeCache 计算保证逐位一致）。host 执行
+// 器执行（CUDA 设备驻留时不启用）。
+// ---------------------------------------------------------------------------
+bool Gemma4::build_batch_graph(int m) {
+    if (m <= 0 || m > kBatchMax || !batch_exec_) return false;
+    if (batch_ready_ && batch_m_ == m) return true;
+    batch_ready_ = false;
+    batch_x_slot_ = -1;
+    batch_pe_slot_ = -1;
+    batch_fnorm_slot_ = -1;
+    batch_m_ = -1;
+    const int hf = hd_f_ / 2;
+    const int hs = hd_s_ / 2;
+    if (hf <= 0 || hs <= 0) return false;
+    batch_rope_f_.assign((size_t)m * 2 * (size_t)hf, 0.f);
+    batch_rope_s_.assign((size_t)m * 2 * (size_t)hs, 0.f);
+    ComputeGraph& g = batch_graph_;
+    g.clear();
+    GraphBuilder b(g);
+    int x = -1, u = -1, pe = -1, fn = -1, lg = -1;
+    emit_stack(b, /*with_lmhead=*/false, x, u, pe, fn, lg,
+               /*record_dev=*/false, /*views=*/nullptr, m,
+               batch_rope_f_.data(), batch_rope_s_.data(),
+               /*fast_batch=*/true);
+    if (!b.finalize(false)) {
+        LHM_ERROR("gemma4: batch_graph finalize 失败 (m={}): {}", m,
+                  b.error());
+        return false;
+    }
+    if (!batch_exec_->freeze_plan(g, nullptr)) {
+        LHM_WARN("gemma4: batch_graph kernel 计划冻结失败 (m={})，"
+                 "批量 prefill 走逐 token 路径", m);
+        return false;
+    }
+    batch_x_slot_ = x;
+    batch_pe_slot_ = pe;
+    batch_fnorm_slot_ = fn;
+    batch_m_ = m;
+    batch_ready_ = g.num_nodes() > 0;
+    LHM_INFO("gemma4: batch_graph 批量 prefill 图就绪 (m={}, {} 节点 / {} 槽)",
+             m, g.num_nodes(), g.pool().num_slots());
+    return batch_ready_;
+}
+
+bool Gemma4::graph_forward_batch(const std::vector<int>& tokens, int t0,
+                                 int m, int pos,
+                                 const float* const* ov) {
+    if (!batch_exec_) return false;
+    if (!build_batch_graph(m)) return false;
+    const ModelConfig& c = cfg_;
+    const int H = c.hidden_size;
+    const int ple_total = c.n_layers * ple_dim_;
+    // 输入：embedding 行（多模态注入预除 embed_scale_，过图内 Scale 后
+    // 等于注入向量）/ PLE embedding 行（媒体位按 pad token 取）。
+    float* xp = batch_graph_.pool().ptr(batch_x_slot_);
+    if (!xp) return false;
+    const float inv = 1.f / embed_scale_;
+    for (int t = 0; t < m; ++t) {
+        const int tok = tokens[(size_t)t0 + t];
+        float* dst = xp + (size_t)t * (size_t)H;
+        if (ov && ov[t]) {
+            for (int d = 0; d < H; ++d) dst[d] = ov[t][d] * inv;
+        } else {
+            dequant_row(embed_, tok, dst);
+        }
+    }
+    if (ple_dim_ > 0 && batch_pe_slot_ >= 0) {
+        float* pep = batch_graph_.pool().ptr(batch_pe_slot_);
+        if (!pep) return false;
+        for (int t = 0; t < m; ++t) {
+            const int tok = tokens[(size_t)t0 + t];
+            const bool media = ov && ov[t];
+            const int pe_tok = media
+                ? 0
+                : (tok < c.vocab_size_per_layer_input ? tok : 0);
+            dequant_row(ple_embed_, pe_tok,
+                        pep + (size_t)t * (size_t)ple_total);
+        }
+    }
+    // 每 token 的 full / sliding 双 RoPE 表（[t][cos(half)|sin(half)]）
+    const int hf = hd_f_ / 2;
+    const int hs = hd_s_ / 2;
+    for (int t = 0; t < m; ++t) {
+        ensure_rope(pos + t);
+        float* rf = batch_rope_f_.data() + (size_t)t * 2 * (size_t)hf;
+        std::memcpy(rf, rope_f_.cos(), sizeof(float) * (size_t)hf);
+        std::memcpy(rf + hf, rope_f_.sin(), sizeof(float) * (size_t)hf);
+        float* rs = batch_rope_s_.data() + (size_t)t * 2 * (size_t)hs;
+        std::memcpy(rs, rope_s_.cos(), sizeof(float) * (size_t)hs);
+        std::memcpy(rs + hs, rope_s_.sin(), sizeof(float) * (size_t)hs);
+    }
+    ExecContext ctx;
+    ctx.pos = pos;
+    graph_dev_failed_ = false;
+    if (!batch_graph_.execute(*batch_exec_, ctx)) return false;
+    if (graph_dev_failed_) {
+        graph_dev_failed_ = false;
+        LHM_ERROR("gemma4: 批量图 kernel 执行失败（后端 {}）",
+                  (int)host_kind_);
+        return false;
+    }
+    return true;
 }
 
 // 单 token 前向：外部输入（embedding 行 / PLE embedding 行）→ 图 → logits。
@@ -1239,6 +1423,49 @@ std::vector<float> Gemma4::forward(const std::vector<int>& tokens, int pos) {
     // 多模态注入：span 相对本次 tokens 下标，逐个 token 查预计算向量。
     reset_emb_cursor();
     const bool has_emb = !pending_emb_.empty();
+    // 批量 prefill：前缀 token 按组走批量层栈图（投影走 Gemm，Metal 可走
+    // half-MMA 快速路径摊薄权重读取），末 token 仍走 decode 图算 logits。
+    // 前缀 < 8 token / 位置越界 / CUDA 设备驻留时走原逐 token 路径；批量
+    // 图建图失败整段回退逐 token，不推进任何状态。
+    const ModelConfig& c = cfg_;
+    constexpr size_t kBatchMinPrefix = 8;
+    if (batch_exec_ && tokens.size() > kBatchMinPrefix && !state_.ready()) {
+        const int n = (int)tokens.size();
+        bool in_range = true;
+        for (int i = 0; i < n; ++i) {
+            const int tok = tokens[(size_t)i];
+            if (tok < 0 || tok >= c.vocab_size || pos + i >= c.max_ctx) {
+                in_range = false;
+                break;
+            }
+        }
+        if (in_range) {
+            const int prefix = n - 1;
+            if (build_batch_graph(std::min(kBatchMax, prefix))) {
+                for (int t0 = 0; t0 < prefix; t0 += kBatchMax) {
+                    const int m = std::min(kBatchMax, prefix - t0);
+                    const float* ovs[kBatchMax];
+                    for (int i = 0; i < m; ++i)
+                        ovs[i] = has_emb ? emb_row_for(t0 + i) : nullptr;
+                    if (!graph_forward_batch(tokens, t0, m, pos + t0, ovs)) {
+                        LHM_ERROR("gemma4::forward: 批量 prefill 失败 @pos {}",
+                                  pos + t0);
+                        return {};
+                    }
+                }
+                std::vector<float> out((size_t)c.vocab_size);
+                const float* ov = has_emb ? emb_row_for(n - 1) : nullptr;
+                if (!graph_forward(tokens.back(), pos + n - 1, out.data(),
+                                   nullptr, ov)) {
+                    LHM_ERROR("gemma4::forward: token {} @pos {} 图执行失败",
+                              tokens.back(), pos + n - 1);
+                    return {};
+                }
+                if (has_emb && !input_embeddings_consumed("gemma4")) return {};
+                return out;
+            }
+        }
+    }
     auto logits = forward_tokens(tokens, pos, "gemma4",
                                  [&](int tok, int p, float* out) {
                                      const int ti = p - pos;

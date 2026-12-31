@@ -128,6 +128,35 @@ TEST(Qwen4, PrefillMatchesTokenByToken) {
     EXPECT_LT(max_rel, 2e-5) << "prefill 与逐 token 结果不一致（图/状态路径分叉）";
 }
 
+// 批量 prefill 一致性：长度 > kBatchMinPrefix(8) 的 prompt 走批量层栈图
+//（Hc/PLE/MoE rows 批量 + QSA/DeltaNet n 批量 + Gemm/row_perm 批量投影）。
+TEST(Qwen4, BatchPrefillMatchesTokenByToken) {
+    Loaded L;
+    ASSERT_TRUE(L.ok);
+    const int V = L.model->vocab_size();
+    std::vector<int> toks;
+    for (int i = 0; i < 12; ++i) toks.push_back((i * 5 + 1) % V);
+
+    L.model->reset_state();
+    auto pre = L.model->forward(toks, 0);
+    ASSERT_FALSE(pre.empty());
+
+    L.model->reset_state();
+    std::vector<float> step;
+    for (size_t i = 0; i < toks.size(); ++i)
+        step = L.model->forward({toks[i]}, (int)i);
+
+    ASSERT_EQ(pre.size(), step.size());
+    double max_rel = 0;
+    for (size_t i = 0; i < pre.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(pre[i]));
+        const double d = std::fabs((double)pre[i] - (double)step[i]);
+        const double s = std::max(1.0, std::fabs((double)pre[i]));
+        max_rel = std::max(max_rel, d / s);
+    }
+    EXPECT_LT(max_rel, 2e-5) << "批量 prefill 与逐 token 结果不一致";
+}
+
 TEST(Qwen4, DecodeDeterministic) {
     Loaded L;
     ASSERT_TRUE(L.ok);

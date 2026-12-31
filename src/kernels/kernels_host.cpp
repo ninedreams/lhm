@@ -13,6 +13,7 @@
 #include "duma/cuda_gemv.h"
 #include "duma/kernel_table.h"
 #include "duma/metal_gemv.h"
+#include "duma/reference_ops.h"
 #include "kernels/fused_backend.h"
 #include "kernels/kernel_call.h"
 #include "models/ops/ops.h"
@@ -57,7 +58,7 @@ bool gemv2_dispatch(const Call& c, const WMat& w1, const WMat& w2,
 }
 
 bool gemm_dispatch(const Call& c, const WMat& w, const float* X, int n,
-                   float* Y) {
+                   float* Y, bool fast) {
     const duma::KernelTable& t = duma::KernelTable::instance();
     note_backend_dtype(c.backend, w.dtype);
     if (c.backend == duma::BackendKind::Cuda &&
@@ -65,9 +66,18 @@ bool gemm_dispatch(const Call& c, const WMat& w, const float* X, int n,
         duma::cuda::gemm(w.dtype, w.data, X, n, Y,
                          (uint32_t)w.rows, (uint32_t)w.cols))
         return true;
-    // 注意：Gemm（verify 批量 LMHead 尾图）保持 CPU wgemm —— 它必须与
-    // decode LMHead 的 gemv 逐位一致（见 ModelBase::wgemm 注释），Metal
-    // half MMA 批处理（gemm_dtype）的 fp16 舍入会破坏该逐位契约，故不在此处启用。
+    // 批量快速路径（Metal half-MMA 批量 GEMM）：仅当调用方显式允许
+    // （MatAttrs.fast_batch，数值近似、非逐位一致），且 dtype/列宽满足
+    // gemm_dtype 前提时才启用。默认（fast=false）保持 CPU wgemm ——
+    // 批量 LMHead 尾图必须与 decode LMHead 的 gemv 逐位一致（见
+    // ModelBase::wgemm 注释），不能走 fp16 舍入路径。
+    if (fast && c.backend == duma::BackendKind::Metal && n > 0 &&
+        (w.dtype == 12u || w.dtype == 14u || w.dtype == 15u) &&
+        (w.cols & 255) == 0 &&
+        duma::metal::gemm_dtype(w.dtype, (const uint8_t*)w.data, X, Y,
+                                (uint32_t)w.rows, (uint32_t)w.cols,
+                                (uint32_t)n))
+        return true;
     duma::metal::flush();
     c.host->host_gemm(w, X, n, Y);
     return true;
@@ -76,17 +86,22 @@ bool gemm_dispatch(const Call& c, const WMat& w, const float* X, int n,
 bool k_rmsnorm(void* v) {
     const Call& c = *static_cast<const Call*>(v);
     const auto& p = attrs<NormAttrs>(c);
+    const int rows = p.rows > 0 ? p.rows : 1;
     // Metal：走同队列 GPU 内核，与相邻 gemv 并入同一 command buffer；
     // 小权重未注册时内部暂存。失败则回退 CPU 参考路径。
     if (c.backend == duma::BackendKind::Metal &&
-        duma::metal::rmsnorm(in(c, 0), p.weight, out(c, 0), 1,
+        duma::metal::rmsnorm(in(c, 0), p.weight, out(c, 0), (uint32_t)rows,
                              (uint32_t)p.n, p.eps, p.plus_one))
         return true;
     duma::metal::flush();   // CPU 回退路径：等挂起 GPU 写完输入再读
-    if (p.plus_one)
-        ops::rmsnorm_eps(in(c, 0), p.weight, p.n, p.eps, out(c, 0));
-    else
-        ops::rmsnorm_gated(in(c, 0), p.weight, p.n, p.eps, out(c, 0));
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = in(c, 0) + (size_t)r * (size_t)p.n;
+        float* yr = out(c, 0) + (size_t)r * (size_t)p.n;
+        if (p.plus_one)
+            ops::rmsnorm_eps(xr, p.weight, p.n, p.eps, yr);
+        else
+            ops::rmsnorm_gated(xr, p.weight, p.n, p.eps, yr);
+    }
     return true;
 }
 bool k_residual_add(void* v) {
@@ -122,7 +137,21 @@ bool k_gemv2(void* v) {
 bool k_gemm(void* v) {
     const Call& c = *static_cast<const Call*>(v);
     const auto& p = attrs<MatAttrs>(c);
-    if (!gemm_dispatch(c, *p.weight, in(c, 0), p.n, out(c, 0))) return false;
+    if (p.row_perm) {
+        // 行间接寻址批量（Qwen4 交织 qkvz）：设备端无对应 kernel，按
+        // token 行逐行委托 host gemv_perm（与单 token Gemv 逐位一致）。
+        duma::metal::flush();
+        const int64_t cols = p.weight->cols;
+        for (int t = 0; t < p.n; ++t) {
+            c.host->host_gemv_perm(
+                *p.weight, p.row_perm, (int64_t)p.rows,
+                in(c, 0) + (size_t)t * (size_t)cols,
+                out(c, 0) + (size_t)t * (size_t)p.rows);
+        }
+        return true;
+    }
+    if (!gemm_dispatch(c, *p.weight, in(c, 0), p.n, out(c, 0), p.fast_batch))
+        return false;
     // 批量 LMHead：logit_scale（Muse Glimmer output_multiplier）+ softcap
     if (p.logit_scale != 1.f || p.softcap > 0.f) {
         float* Y = out(c, 0);
@@ -137,92 +166,145 @@ bool k_gemm(void* v) {
 bool k_attention_decode(void* v) {
     const Call& c = *static_cast<const Call*>(v);
     const auto& p = attrs<AttnAttrs>(c);
-    const float* rc = p.rope_cos ? p.rope_cos : c.ctx->rope_cos;
-    const float* rs = p.rope_sin ? p.rope_sin : c.ctx->rope_sin;
-    if (c.backend == duma::BackendKind::Metal) {
-        duma::metal::AttnArgs a;
-        a.qbuf = in(c, 0);
-        a.kbuf = in(c, 1);
-        a.vbuf = in(c, 2);
-        a.out_gate = p.out_gate ? in(c, 3) : nullptr;
-        a.out = out(c, 0);
-        a.k_cache = p.k_cache;
-        a.v_cache = p.v_cache;
-        a.q_norm_w = p.q_norm_w;
-        a.k_norm_w = p.k_norm_w;
-        a.rope_cos = rc;
-        a.rope_sin = rs;
-        a.NH = p.NH;
-        a.NK = p.NK;
-        a.HD = p.HD;
-        a.half = p.half;
-        a.scale = p.scale;
-        a.eps = p.eps;
-        a.softcap = p.softcap;
-        a.window = p.window;
-        a.q_gate = p.q_gate ? 1 : 0;
-        a.plain_norm = p.plain_norm ? 1 : 0;
-        a.v_norm = p.v_norm ? 1 : 0;
-        a.write_kv = p.write_kv ? 1 : 0;
-        a.ctx_pos = c.ctx->pos;
-        if (duma::metal::attention_decode(a)) return true;  // 并入 GPU 批处理
-        duma::metal::flush();  // 回退 CPU 前先排空挂起 GPU 工作
+    const int n = p.n > 0 ? p.n : 1;
+    // 每 token 行宽（input/output 槽按 token 行连续布局）
+    const size_t qrow  = (size_t)p.NH * p.HD * (p.q_gate ? 2 : 1);
+    const size_t kvrow = (size_t)p.NK * p.HD;
+    const size_t orow  = (size_t)p.NH * p.HD;
+    const size_t ogrow = (size_t)p.NH * p.HD;
+    // 节点 rope 表在 n>1 时按 token 连续（stride 2*half：cos|sin）；
+    // 未提供节点表时退回执行上下文的逐位置表（单 token 语义）。
+    const bool node_rope = p.rope_cos != nullptr;
+    // 依序推进 n 个 token：token t 位于 pos+t，写 KV 后即可被后续 token
+    // 因果可见（与逐 token 解码语义完全一致）。
+    for (int t = 0; t < n; ++t) {
+        const float* rc = node_rope
+            ? p.rope_cos + (size_t)t * 2 * (size_t)p.half : c.ctx->rope_cos;
+        const float* rs = node_rope
+            ? p.rope_sin + (size_t)t * 2 * (size_t)p.half : c.ctx->rope_sin;
+        const float* qbuf = in(c, 0) + (size_t)t * qrow;
+        const float* kbuf = in(c, 1) + (size_t)t * kvrow;
+        const float* vbuf = in(c, 2) + (size_t)t * kvrow;
+        float* obuf = out(c, 0) + (size_t)t * orow;
+        const float* ogbuf = p.out_gate ? in(c, 3) + (size_t)t * ogrow
+                                        : nullptr;
+        const int pos_t = c.ctx->pos + t;
+        if (c.backend == duma::BackendKind::Metal) {
+            duma::metal::AttnArgs a;
+            a.qbuf = qbuf;
+            a.kbuf = kbuf;
+            a.vbuf = vbuf;
+            a.out_gate = ogbuf;
+            a.out = obuf;
+            a.k_cache = p.k_cache;
+            a.v_cache = p.v_cache;
+            a.q_norm_w = p.q_norm_w;
+            a.k_norm_w = p.k_norm_w;
+            a.rope_cos = rc;
+            a.rope_sin = rs;
+            a.NH = p.NH;
+            a.NK = p.NK;
+            a.HD = p.HD;
+            a.half = p.half;
+            a.scale = p.scale;
+            a.eps = p.eps;
+            a.softcap = p.softcap;
+            a.window = p.window;
+            a.q_gate = p.q_gate ? 1 : 0;
+            a.plain_norm = p.plain_norm ? 1 : 0;
+            a.v_norm = p.v_norm ? 1 : 0;
+            a.write_kv = p.write_kv ? 1 : 0;
+            a.ctx_pos = pos_t;
+            if (duma::metal::attention_decode(a)) continue;  // 并入 GPU 批处理
+            duma::metal::flush();  // 回退 CPU 前先排空挂起 GPU 工作
+        }
+        ops::AttnDecodeParams ap;
+        ap.NH = p.NH; ap.NK = p.NK; ap.HD = p.HD; ap.half = p.half;
+        ap.scale = p.scale; ap.eps = p.eps;
+        ap.q_norm_w = p.q_norm_w; ap.k_norm_w = p.k_norm_w;
+        ap.k_cache = p.k_cache; ap.v_cache = p.v_cache;
+        ap.window = p.window; ap.softcap = p.softcap; ap.q_gate = p.q_gate;
+        ap.plain_norm = p.plain_norm; ap.v_norm = p.v_norm;
+        ap.write_kv = p.write_kv;
+        ap.out_gate = ogbuf;
+        ops::attention_decode(ap, qbuf, kbuf, vbuf, obuf, pos_t, rc, rs,
+                              c.host->host_pool());
     }
-    ops::AttnDecodeParams ap;
-    ap.NH = p.NH; ap.NK = p.NK; ap.HD = p.HD; ap.half = p.half;
-    ap.scale = p.scale; ap.eps = p.eps;
-    ap.q_norm_w = p.q_norm_w; ap.k_norm_w = p.k_norm_w;
-    ap.k_cache = p.k_cache; ap.v_cache = p.v_cache;
-    ap.window = p.window; ap.softcap = p.softcap; ap.q_gate = p.q_gate;
-    ap.plain_norm = p.plain_norm; ap.v_norm = p.v_norm;
-    ap.write_kv = p.write_kv;
-    ap.out_gate = p.out_gate ? in(c, 3) : nullptr;
-    ops::attention_decode(ap, in(c, 0), in(c, 1), in(c, 2), out(c, 0),
-                          c.ctx->pos, rc, rs, c.host->host_pool());
     return true;
 }
 bool k_deltanet_step(void* v) {
     const Call& c = *static_cast<const Call*>(v);
     const auto& p = attrs<DeltaAttrs>(c);
-    if (c.backend == duma::BackendKind::Metal) {
-        duma::metal::DeltaNetArgs a;
-        a.qkv_in = in(c, 0);
-        a.z = in(c, 1);
-        a.a = in(c, 2);
-        a.b = in(c, 3);
-        a.out = out(c, 0);
-        a.dn_state = p.dn_state;
-        a.dn_conv_hist = p.dn_conv_hist;
-        a.conv_w = p.conv_w;
-        a.a_log = p.a_log;
-        a.dt_bias = p.dt_bias;
-        a.gnorm = p.gnorm;
-        a.nk = p.nk;
-        a.nv = p.nv;
-        a.dk = p.dk;
-        a.dv = p.dv;
-        a.kw = p.kw;
-        a.eps = p.eps;
-        a.a_off = p.a_off;
-        a.b_off = p.b_off;
-        a.z_sigmoid = p.z_sigmoid ? 1 : 0;
-        if (duma::metal::deltanet_step(a)) return true;   // 已并入 GPU 批处理
-        duma::metal::flush();   // 回退 CPU 前先排空挂起 GPU 工作
+    const int n = p.n > 0 ? p.n : 1;
+    // 每 token 行宽（input/output 槽按 token 行连续布局）
+    const size_t qkvrow = 2 * (size_t)p.nk * p.dk + (size_t)p.nv * p.dv;
+    const size_t zrow   = (size_t)p.nv * p.dv;
+    // a/b 同槽（Qwen4 [beta|alpha] 单次投影）时每 token 行宽为
+    // max(a_off, b_off) + nv（2*nv）；分槽时各为 nv。
+    const bool shared_ab = c.node->inputs[2] == c.node->inputs[3];
+    const size_t arow = shared_ab
+        ? (size_t)(p.a_off > p.b_off ? p.a_off : p.b_off) + (size_t)p.nv
+        : (size_t)p.nv;
+    const size_t brow = arow;
+    // 依序推进 n 个 token：递推状态与 conv 历史按 token 顺序更新。
+    for (int t = 0; t < n; ++t) {
+        float* qkv = in(c, 0) + (size_t)t * qkvrow;
+        float* z   = in(c, 1) + (size_t)t * zrow;
+        float* av  = in(c, 2) + (size_t)t * arow;
+        float* bv  = in(c, 3) + (size_t)t * brow;
+        float* obuf = out(c, 0) + (size_t)t * zrow;
+        if (c.backend == duma::BackendKind::Metal) {
+            duma::metal::DeltaNetArgs a;
+            a.qkv_in = qkv;
+            a.z = z;
+            a.a = av;
+            a.b = bv;
+            a.out = obuf;
+            a.dn_state = p.dn_state;
+            a.dn_conv_hist = p.dn_conv_hist;
+            a.conv_w = p.conv_w;
+            a.a_log = p.a_log;
+            a.dt_bias = p.dt_bias;
+            a.gnorm = p.gnorm;
+            a.nk = p.nk;
+            a.nv = p.nv;
+            a.dk = p.dk;
+            a.dv = p.dv;
+            a.kw = p.kw;
+            a.eps = p.eps;
+            a.a_off = p.a_off;
+            a.b_off = p.b_off;
+            a.z_sigmoid = p.z_sigmoid ? 1 : 0;
+            if (duma::metal::deltanet_step(a)) continue;  // 已并入 GPU 批处理
+            duma::metal::flush();   // 回退 CPU 前先排空挂起 GPU 工作
+        }
+        ops::DeltaNetParams dp;
+        dp.nk = p.nk; dp.nv = p.nv; dp.dk = p.dk; dp.dv = p.dv; dp.kw = p.kw;
+        dp.eps = p.eps;
+        dp.conv_w = p.conv_w; dp.a_log = p.a_log;
+        dp.dt_bias = p.dt_bias; dp.gnorm = p.gnorm;
+        dp.dn_state = p.dn_state; dp.dn_conv_hist = p.dn_conv_hist;
+        dp.a_off = p.a_off; dp.b_off = p.b_off; dp.z_sigmoid = p.z_sigmoid;
+        ops::deltanet_step(dp, qkv, z, av, bv, obuf, c.host->host_pool());
     }
-    ops::DeltaNetParams dp;
-    dp.nk = p.nk; dp.nv = p.nv; dp.dk = p.dk; dp.dv = p.dv; dp.kw = p.kw;
-    dp.eps = p.eps;
-    dp.conv_w = p.conv_w; dp.a_log = p.a_log;
-    dp.dt_bias = p.dt_bias; dp.gnorm = p.gnorm;
-    dp.dn_state = p.dn_state; dp.dn_conv_hist = p.dn_conv_hist;
-    dp.a_off = p.a_off; dp.b_off = p.b_off; dp.z_sigmoid = p.z_sigmoid;
-    ops::deltanet_step(dp, in(c, 0), in(c, 1), in(c, 2), in(c, 3),
-                       out(c, 0), c.host->host_pool());
     return true;
 }
 bool k_swiglu(void* v) {
     const Call& c = *static_cast<const Call*>(v);
     const int n = attrs<ElemAttrs>(c).n;
+    // 两输入形态（批量 MLP）：out = silu(gate) * up，gate/up 分槽。
+    if (c.node->inputs.size() >= 2) {
+        const float* gate = in(c, 0);
+        const float* up   = in(c, 1);
+        float* o          = out(c, 0);
+        if (c.backend == duma::BackendKind::Metal &&
+            duma::metal::swiglu_gu(gate, up, o, (uint32_t)n))
+            return true;
+        duma::metal::flush();
+        for (int i = 0; i < n; ++i)
+            o[i] = duma::ref::silu(gate[i]) * up[i];
+        return true;
+    }
     if (c.backend == duma::BackendKind::Metal &&
         duma::metal::swiglu(out(c, 0), (uint32_t)n))
         return true;
@@ -255,13 +337,21 @@ bool k_lmhead(void* v) {
 bool k_geglu(void* v) {
     const Call& c = *static_cast<const Call*>(v);
     const auto& p = attrs<GluAttrs>(c);
-    if (c.backend == duma::BackendKind::Metal &&
-        duma::metal::geglu(out(c, 0), in(c, 0), in(c, 1),
-                           (uint32_t)p.n, (uint32_t)p.off_b))
-        return true;
-    duma::metal::flush();
-    ops::geglu(out(c, 0), in(c, 0), in(c, 1), p.n, p.off_b,
-               c.host->host_pool());
+    // 批量形态：行 r 输出 out[r*n..]，a 取 a[r*a_stride..]，b 取
+    // b[r*b_stride+off_b..]（默认 rows=1/stride=0 即旧单行语义）。
+    const int rows = p.rows > 0 ? p.rows : 1;
+    const int64_t as = p.a_stride > 0 ? p.a_stride : p.n;
+    const int64_t bs = p.b_stride;
+    for (int r = 0; r < rows; ++r) {
+        float* o = out(c, 0) + (size_t)r * (size_t)p.n;
+        const float* a = in(c, 0) + (size_t)r * (size_t)as;
+        const float* b = in(c, 1) + (size_t)r * (size_t)bs;
+        if (c.backend == duma::BackendKind::Metal &&
+            duma::metal::geglu(o, a, b, (uint32_t)p.n, (uint32_t)p.off_b))
+            continue;
+        duma::metal::flush();
+        ops::geglu(o, a, b, p.n, p.off_b, c.host->host_pool());
+    }
     return true;
 }
 bool k_scale(void* v) {

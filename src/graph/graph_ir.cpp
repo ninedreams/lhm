@@ -115,12 +115,14 @@ std::string attr_extra(const GraphNode& nd) {
     AttrTail e;
     if (auto* p = std::get_if<NormAttrs>(&nd.attrs)) {
         e.i("p1", p->plus_one ? 1 : 0);   // (1+w) 还是 plain w
+        if (p->rows > 1) e.i("nr", (long long)p->rows);
         e.p("w", p->weight);
     } else if (std::get_if<ElemAttrs>(&nd.attrs)) {
         // n 已在定长列，无额外字段
     } else if (auto* p = std::get_if<MatAttrs>(&nd.attrs)) {
         if (p->softcap > 0.f) e.f("cap", p->softcap);
         if (p->logit_scale != 1.f) e.f("ls", p->logit_scale);
+        if (p->fast_batch) e.i("fb", 1);
         if (p->row_perm) {   // 行间接寻址：条数 + 指纹（错了会静默换行序）
             e.i("perm", p->rows);
             e.h("permh", fnv1a32(p->row_perm, sizeof(int32_t) * (size_t)p->rows));
@@ -139,6 +141,7 @@ std::string attr_extra(const GraphNode& nd) {
         e.p("vc", p->v_cache);
         e.p("rc", p->rope_cos);
         e.p("rs", p->rope_sin);
+        if (p->n > 1) e.i("bn", p->n);
     } else if (auto* p = std::get_if<DeltaAttrs>(&nd.attrs)) {
         if (p->a_off) e.i("ao", p->a_off);
         if (p->b_off) e.i("bo", p->b_off);
@@ -149,9 +152,15 @@ std::string attr_extra(const GraphNode& nd) {
         e.p("gn", p->gnorm);
         e.p("dst", p->dn_state);
         e.p("dch", p->dn_conv_hist);
+        if (p->n > 1) e.i("bn", p->n);
     } else if (auto* p = std::get_if<GluAttrs>(&nd.attrs)) {
         e.i("gn", (long long)p->n);
         e.i("goff", (long long)p->off_b);
+        if (p->rows > 1 || p->a_stride > 0 || p->b_stride > 0) {
+            e.i("gr", (long long)p->rows);
+            e.i("gas", (long long)p->a_stride);
+            e.i("gbs", (long long)p->b_stride);
+        }
     } else if (auto* p = std::get_if<ScaleAttrs>(&nd.attrs)) {
         e.i("sn", p->n);
         e.f("ss", p->s);
@@ -423,13 +432,18 @@ bool GraphBuilder::check_shapes() {
         const int64_t o0 = nd.outputs.empty() ? -1 : cap(g, nd.outputs[0]);
         bool ok = true;
         if (auto* p = std::get_if<NormAttrs>(&nd.attrs)) {
-            ok = p->n > 0 && i0 >= p->n && o0 >= p->n;
+            const int64_t tot = (int64_t)p->n * (p->rows > 0 ? p->rows : 0);
+            ok = p->n > 0 && p->rows > 0 && i0 >= tot && o0 >= tot;
         } else if (auto* p = std::get_if<ElemAttrs>(&nd.attrs)) {
             ok = p->n > 0;
             if (nd.op == OpType::ResidualAdd) {
                 ok = ok && i0 >= p->n && o0 >= p->n;
                 for (int s : nd.inputs) ok = ok && cap(g, s) >= p->n;
-            } else {  // SwiGLU：gu 槽容量为 2*n，输出为同一槽
+            } else if (nd.inputs.size() >= 2) {  // 两输入 SwiGLU（批量）：
+                // out = silu(in0) * in1，各 n 元素
+                ok = ok && nd.outputs.size() >= 1 && i0 >= p->n &&
+                     cap(g, nd.inputs[1]) >= p->n && o0 >= p->n;
+            } else {  // 单输入 SwiGLU：gu 槽容量为 2*n，输出为同一槽
                 ok = ok && nd.inputs[0] == nd.outputs[0] && i0 >= 2 * p->n;
             }
         } else if (auto* p = std::get_if<MatAttrs>(&nd.attrs)) {
@@ -466,30 +480,41 @@ bool GraphBuilder::check_shapes() {
             }
         } else if (auto* p = std::get_if<AttnAttrs>(&nd.attrs)) {
             // q 槽：每 head 为 [q] 或 [q|gate]（q_gate 决定），
-            // Gemma4 无 gate，Qwen3.5/Qwen4 有。
-            const int64_t q = (int64_t)p->NH * p->HD * (p->q_gate ? 2 : 1);
-            const int64_t kv = (int64_t)p->NK * p->HD;
-            const int64_t og = (int64_t)p->NH * p->HD;
-            ok = p->NH > 0 && p->NK > 0 && p->HD > 0 && nd.inputs.size() >= 3 &&
+            // Gemma4 无 gate，Qwen3.5/Qwen4 有。批量（n token）时槽位按
+            // token 行连续，容量需乘 n。
+            const int64_t nt = p->n > 0 ? p->n : 0;
+            const int64_t q = nt * (int64_t)p->NH * p->HD *
+                              (p->q_gate ? 2 : 1);
+            const int64_t kv = nt * (int64_t)p->NK * p->HD;
+            const int64_t og = nt * (int64_t)p->NH * p->HD;
+            ok = nt > 0 && p->NH > 0 && p->NK > 0 && p->HD > 0 &&
+                 nd.inputs.size() >= 3 &&
                  i0 >= q && cap(g, nd.inputs[1]) >= kv &&
                  cap(g, nd.inputs[2]) >= kv && o0 >= og;
             if (p->out_gate)
                 ok = ok && nd.inputs.size() >= 4 &&
                      cap(g, nd.inputs[3]) >= og;
         } else if (auto* p = std::get_if<DeltaAttrs>(&nd.attrs)) {
-            const int64_t c = 2 * (int64_t)p->nk * p->dk +
-                              (int64_t)p->nv * p->dv;
-            const int64_t z = (int64_t)p->nv * p->dv;
-            ok = p->nk > 0 && p->nv > 0 && p->dk > 0 && p->dv > 0 &&
-                 nd.inputs.size() >= 4 && i0 >= c &&
+            const int64_t nt = p->n > 0 ? p->n : 0;
+            const int64_t c = nt * (2 * (int64_t)p->nk * p->dk +
+                                    (int64_t)p->nv * p->dv);
+            const int64_t z = nt * (int64_t)p->nv * p->dv;
+            ok = nt > 0 && p->nk > 0 && p->nv > 0 && p->dk > 0 &&
+                 p->dv > 0 && nd.inputs.size() >= 4 && i0 >= c &&
                  cap(g, nd.inputs[1]) >= z &&
-                 cap(g, nd.inputs[2]) >= p->nv &&
-                 cap(g, nd.inputs[3]) >= p->nv && o0 >= z;
+                 cap(g, nd.inputs[2]) >= nt * p->nv &&
+                 cap(g, nd.inputs[3]) >= nt * p->nv && o0 >= z;
         } else if (auto* p = std::get_if<GluAttrs>(&nd.attrs)) {
-            // out = gelu(a) * b[off_b:]；out 可与 a 同槽（MLP）或独立槽（PLE）
-            ok = p->n > 0 && p->off_b >= 0 && nd.inputs.size() >= 2 &&
-                 i0 >= p->n && cap(g, nd.inputs[1]) >= p->off_b + p->n &&
-                 o0 >= p->n;
+            // out[r*n+i] = gelu(a[r*as+i]) * b[r*bs+off_b+i]；out 可与 a
+            // 同槽（MLP）或独立槽（PLE）。rows==1 即旧单行语义。
+            const int64_t rows = p->rows > 0 ? p->rows : 1;
+            const int64_t as = p->a_stride > 0 ? p->a_stride : p->n;
+            const int64_t bs = p->b_stride;
+            const int64_t a_need = (rows - 1) * as + p->n;
+            const int64_t b_need = (rows - 1) * bs + p->off_b + p->n;
+            ok = p->n > 0 && p->rows > 0 && p->off_b >= 0 &&
+                 nd.inputs.size() >= 2 && i0 >= a_need &&
+                 cap(g, nd.inputs[1]) >= b_need && o0 >= rows * p->n;
         } else if (auto* p = std::get_if<ScaleAttrs>(&nd.attrs)) {
             ok = p->n > 0 && nd.inputs[0] == nd.outputs[0] && i0 >= p->n;
         } else if (auto* p = std::get_if<ExtensionAttrs>(&nd.attrs)) {

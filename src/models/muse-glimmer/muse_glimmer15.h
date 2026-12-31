@@ -99,11 +99,36 @@ private:
         FBuf k_cache, v_cache;       // (max_ctx, nk*hd)
     };
 
+    // bn：一次推进的 token 数（批量 prefill 图）。bn==1 走单 token 语义
+    //（Gemv/Gemv2）；bn>1 时槽位按 token 行连续、投影改用 Gemm、
+    // AttentionDecode attrs.n=bn 依序推进。rope_batch / rope_none_batch：
+    // bn>1 时每 token 连续的 cos|sin 表（stride 2*half；sliding 用旋转表、
+    // full 层 NoPE 用恒等表），由模型在每次执行前按 pos..pos+bn-1 填充；
+    // fast_batch：Gemm 允许后端批量快速路径（Metal half-MMA，数值近似）。
     void emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
-                    int& fnorm_slot, int& logits_slot);
+                    int& fnorm_slot, int& logits_slot, int bn = 1,
+                    const float* rope_batch = nullptr,
+                    const float* rope_none_batch = nullptr,
+                    bool fast_batch = false);
     void build_compute_graph();
     bool graph_forward(int token, int pos, float* logits, float* fnorm_out);
     void ensure_rope(int pos);
+    // ---- 批量 prefill 图（图 IR 驱动的多 token 层栈）-------------------
+    // 与 decode/body 图共用 emit_stack：按实际组大小 m 懒构建并冻结
+    // kernel 计划（m 变化时重建）；host 执行器执行。
+    static constexpr int kBatchMax = 32;   // 每组 token 上限（= GEMM BN tile）
+    bool build_batch_graph(int m);
+    // 处理 tokens[t0, t0+m)（m ≤ kBatchMax）的层栈推进（不含末 token logits）。
+    bool graph_forward_batch(const std::vector<int>& tokens, int t0, int m,
+                             int pos);
+    bool batch_ready_ = false;
+    int  batch_m_ = -1;
+    int  batch_x_slot_ = -1;
+    int  batch_fnorm_slot_ = -1;
+    ComputeGraph batch_graph_;            // 批量层栈图（无 LMHead）
+    std::vector<float> batch_rope_;       // 批量滑动层 RoPE：[m][cos|sin]
+    std::vector<float> batch_rope_none_;  // 批量 full 层 NoPE 恒等表
+    std::unique_ptr<kernels::HostGraphExecutor> batch_exec_;
 
     std::vector<Layer> layers_;
     WMat embed_;                   // (vocab, hidden)

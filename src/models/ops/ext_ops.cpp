@@ -80,6 +80,7 @@ std::string dump_ple_prep(const void* v) {
     e.i("hid", p.hidden);
     e.i("pd", p.ple_dim);
     e.i("nl", p.n_layers);
+    if (p.rows > 1) e.i("nrows", p.rows);
     e.f("pe", p.pe_scale);
     e.f("ish", p.inv_sqrt_h);
     e.p("pnw", p.norm_w);
@@ -92,6 +93,7 @@ std::string dump_hc(const void* v) {
     e.i("hid", p.hidden);
     e.i("hc", p.hc);
     e.i("lr", p.low_rank);
+    if (p.rows > 1) e.i("nrows", p.rows);
     e.p("hnw", p.norm_w);
     e.w("down", p.down);
     e.w("up", p.up);
@@ -105,6 +107,7 @@ std::string dump_moe(const void* v) {
     e.i("inter", p.inter);
     e.i("E", p.n_experts);
     e.i("topk", p.top_k);
+    if (p.rows > 1) e.i("nrows", p.rows);
     e.w("rtr", p.router);
     e.w("gu", p.gate_up);
     e.w("g", p.gate);
@@ -126,6 +129,7 @@ std::string dump_ple_step(const void* v) {
     e.i("dil", p.dil);
     e.i("hd", p.head_dim);
     e.i("nh", p.n_heads);
+    if (p.rows > 1) e.i("nrows", p.rows);
     e.w("key", p.key);
     e.w("val", p.value);
     e.p("psnk", p.norm_key);
@@ -148,6 +152,7 @@ std::string dump_qsa(const void* v) {
     e.i("idm", p.idm);
     e.i("topk", p.top_k);
     e.i("ratio", p.ratio);
+    if (p.rows > 1) e.i("nrows", p.rows);
     e.w("iqk", p.index_qk_proj);
     e.p("iqn", p.index_q_norm);
     e.p("ikn", p.index_k_norm);
@@ -165,11 +170,12 @@ std::string dump_qsa(const void* v) {
 bool check_ple_prep(const ComputeGraph& g, const GraphNode& nd,
                     std::string* err) {
     const auto& p = *static_cast<const PlePrepParams*>(params(nd));
+    const int64_t rows = p.rows > 0 ? p.rows : 1;
     const int64_t total = (int64_t)p.n_layers * p.ple_dim;
     const int64_t i0 = cap(g, nd.inputs[0]), o0 = cap(g, nd.outputs[0]);
-    if (!(p.hidden > 0 && p.ple_dim > 0 && p.n_layers > 0 &&
-          nd.inputs.size() >= 2 && i0 >= p.hidden &&
-          cap(g, nd.inputs[1]) >= total && o0 >= total &&
+    if (!(p.hidden > 0 && p.ple_dim > 0 && p.n_layers > 0 && p.rows > 0 &&
+          nd.inputs.size() >= 2 && i0 >= rows * p.hidden &&
+          cap(g, nd.inputs[1]) >= rows * total && o0 >= rows * total &&
           p.norm_w != nullptr && p.proj != nullptr &&
           p.proj->rows == total && p.proj->cols == p.hidden)) {
         *err = "PlePrepare 形状/权重不符";
@@ -180,11 +186,13 @@ bool check_ple_prep(const ComputeGraph& g, const GraphNode& nd,
 bool check_hc_mix(const ComputeGraph& g, const GraphNode& nd,
                   std::string* err) {
     const auto& p = *static_cast<const HcParams*>(params(nd));
+    const int64_t rows = p.rows > 0 ? p.rows : 1;
     const int64_t hh = (int64_t)p.hidden * p.hc;
     const int64_t i0 = cap(g, nd.inputs[0]), o0 = cap(g, nd.outputs[0]);
-    if (!(p.hidden > 0 && p.hc > 0 && p.low_rank > 0 && i0 >= hh &&
-          nd.outputs.size() >= 2 && o0 >= p.hidden &&
-          cap(g, nd.outputs[1]) >= p.hc &&
+    if (!(p.hidden > 0 && p.hc > 0 && p.low_rank > 0 && p.rows > 0 &&
+          i0 >= rows * hh &&
+          nd.outputs.size() >= 2 && o0 >= rows * p.hidden &&
+          cap(g, nd.outputs[1]) >= rows * p.hc &&
           p.down != nullptr && p.up != nullptr &&
           p.down->rows == p.low_rank && p.down->cols == hh &&
           p.up->rows == hh && p.up->cols == p.low_rank)) {
@@ -196,12 +204,14 @@ bool check_hc_mix(const ComputeGraph& g, const GraphNode& nd,
 bool check_hc_combine(const ComputeGraph& g, const GraphNode& nd,
                       std::string* err) {
     const auto& p = *static_cast<const HcParams*>(params(nd));
+    const int64_t rows = p.rows > 0 ? p.rows : 1;
     const int64_t hh = (int64_t)p.hidden * p.hc;
     const int64_t i0 = cap(g, nd.inputs[0]);
-    if (!(p.hidden > 0 && p.hc > 0 && p.low_rank > 0 && i0 >= hh &&
+    if (!(p.hidden > 0 && p.hc > 0 && p.low_rank > 0 && p.rows > 0 &&
+          i0 >= rows * hh &&
           nd.inputs.size() >= 3 && nd.inputs[0] == nd.outputs[0] &&
-          cap(g, nd.inputs[1]) >= p.hidden &&
-          cap(g, nd.inputs[2]) >= p.hc)) {
+          cap(g, nd.inputs[1]) >= rows * p.hidden &&
+          cap(g, nd.inputs[2]) >= rows * p.hc)) {
         *err = "HcCombine 形状不符";
         return false;
     }
@@ -210,9 +220,11 @@ bool check_hc_combine(const ComputeGraph& g, const GraphNode& nd,
 bool check_moe(const ComputeGraph& g, const GraphNode& nd,
                std::string* err) {
     const auto& p = *static_cast<const MoeParams*>(params(nd));
+    const int64_t rows = p.rows > 0 ? p.rows : 1;
     const int64_t i0 = cap(g, nd.inputs[0]), o0 = cap(g, nd.outputs[0]);
     if (!(p.hidden > 0 && p.inter > 0 && p.n_experts > 0 && p.top_k > 0 &&
-          p.top_k <= p.n_experts && i0 >= p.hidden && o0 >= p.hidden &&
+          p.rows > 0 && p.top_k <= p.n_experts &&
+          i0 >= rows * p.hidden && o0 >= rows * p.hidden &&
           p.router != nullptr && p.router->rows == p.n_experts &&
           p.router->cols == p.hidden)) {
         *err = "MoeFfn 形状/权重不符";
@@ -223,12 +235,14 @@ bool check_moe(const ComputeGraph& g, const GraphNode& nd,
 bool check_ple_step(const ComputeGraph& g, const GraphNode& nd,
                     std::string* err) {
     const auto& p = *static_cast<const PleStepParams*>(params(nd));
+    const int64_t rows = p.rows > 0 ? p.rows : 1;
     const int64_t hh = (int64_t)p.hidden * p.hc;
     const int64_t i0 = cap(g, nd.inputs[0]);
     if (!(p.hidden > 0 && p.hc > 0 && p.kw > 1 && p.hist_len >= 1 &&
-          nd.inputs.size() >= 2 && i0 >= hh &&
+          p.rows > 0 && nd.inputs.size() >= 2 && i0 >= rows * hh &&
           nd.inputs[0] == nd.outputs[0] &&
-          cap(g, nd.inputs[1]) >= (int64_t)p.n_heads * p.head_dim)) {
+          cap(g, nd.inputs[1]) >=
+              rows * (int64_t)p.n_heads * p.head_dim)) {
         *err = "PleStep 形状不符";
         return false;
     }
@@ -237,16 +251,18 @@ bool check_ple_step(const ComputeGraph& g, const GraphNode& nd,
 bool check_qsa(const ComputeGraph& g, const GraphNode& nd,
                std::string* err) {
     const auto& p = *static_cast<const QsaParams*>(params(nd));
-    const int64_t q  = (int64_t)p.NH * 2 * p.HD;
-    const int64_t kv = (int64_t)p.NK * p.HD;
+    const int64_t rows = p.rows > 0 ? p.rows : 1;
+    const int64_t q  = rows * (int64_t)p.NH * 2 * p.HD;
+    const int64_t kv = rows * (int64_t)p.NK * p.HD;
     // k_qsa 会读取 in(c, 3)（indexer 输入）并解引用 index_qk_proj，
     // finalize 必须把这些前提全部校验掉，否则 3 输入图会越界访问。
     if (!(p.NH > 0 && p.NK > 0 && p.HD > 0 && p.idm > 0 && p.nih > 0 &&
-          p.ratio > 0 && nd.inputs.size() >= 4 && cap(g, nd.inputs[0]) >= q &&
+          p.ratio > 0 && p.rows > 0 && nd.inputs.size() >= 4 &&
+          cap(g, nd.inputs[0]) >= q &&
           cap(g, nd.inputs[1]) >= kv && cap(g, nd.inputs[2]) >= kv &&
           p.index_qk_proj != nullptr &&
-          cap(g, nd.inputs[3]) >= p.index_qk_proj->cols &&
-          cap(g, nd.outputs[0]) >= (int64_t)p.NH * p.HD)) {
+          cap(g, nd.inputs[3]) >= rows * p.index_qk_proj->cols &&
+          cap(g, nd.outputs[0]) >= rows * (int64_t)p.NH * p.HD)) {
         *err = "QsaAttn 形状/权重不符";
         return false;
     }
@@ -262,7 +278,14 @@ bool k_ple_prepare(void* v) {
     pp.n_layers = p.n_layers; pp.eps = p.eps;
     pp.pe_scale = p.pe_scale; pp.inv_sqrt_h = p.inv_sqrt_h;
     pp.norm_w = p.norm_w; pp.proj = p.proj;
-    ops::ple_prepare(pp, in(c, 0), in(c, 1), out(c, 0), *c.host);
+    // 批量：每 token 一行（x 宽 hidden、pe/u 宽 n_layers*ple_dim 连续）。
+    const int rows = p.rows > 0 ? p.rows : 1;
+    const int64_t total = (int64_t)p.n_layers * p.ple_dim;
+    for (int r = 0; r < rows; ++r) {
+        ops::ple_prepare(pp, in(c, 0) + (size_t)r * p.hidden,
+                         in(c, 1) + (size_t)r * total,
+                         out(c, 0) + (size_t)r * total, *c.host);
+    }
     return true;
 }
 bool k_ple_prepare_cuda(void* v) {
@@ -270,7 +293,7 @@ bool k_ple_prepare_cuda(void* v) {
     const auto& p = *static_cast<const PlePrepParams*>(params(c));
     const kernels::DeviceView& d =
         c.dev ? *c.dev : kernels::DeviceView{};
-    if (!d.norm_w || !p.proj) return false;
+    if (!d.norm_w || !p.proj || p.rows > 1) return false;
     return kernels::ple_prepare_device(
         p.proj->dtype, p.proj->data, c.graph->pool().ptr_dev(c.node->inputs[0]),
         c.graph->pool().ptr_dev(c.node->inputs[1]),
@@ -284,8 +307,15 @@ bool k_hc_mix(void* v) {
     hp.hidden = p.hidden; hp.hc = p.hc; hp.low_rank = p.low_rank;
     hp.eps = p.eps; hp.norm_w = p.norm_w;
     hp.down = p.down; hp.up = p.up; hp.inject = p.inject;
-    ops::hc_mix(hp, in(c, 0), out(c, 0), out(c, 1), *c.host,
-                c.host->host_pool());
+    // 批量：每 token 行独立做超连接混合（残差流块 [t][hc][H]）。
+    const int rows = p.rows > 0 ? p.rows : 1;
+    const size_t ch = (size_t)p.hidden * (size_t)p.hc;
+    for (int r = 0; r < rows; ++r) {
+        ops::hc_mix(hp, in(c, 0) + (size_t)r * ch,
+                    out(c, 0) + (size_t)r * (size_t)p.hidden,
+                    out(c, 1) + (size_t)r * (size_t)p.hc, *c.host,
+                    c.host->host_pool());
+    }
     return true;
 }
 bool k_hc_combine(void* v) {
@@ -294,8 +324,14 @@ bool k_hc_combine(void* v) {
     ops::HcParams hp;
     hp.hidden = p.hidden; hp.hc = p.hc; hp.low_rank = p.low_rank;
     hp.eps = p.eps;
-    ops::hc_combine(hp, out(c, 0), in(c, 1), in(c, 2),
-                    c.host->host_pool());
+    const int rows = p.rows > 0 ? p.rows : 1;
+    const size_t ch = (size_t)p.hidden * (size_t)p.hc;
+    for (int r = 0; r < rows; ++r) {
+        ops::hc_combine(hp, out(c, 0) + (size_t)r * ch,
+                        in(c, 1) + (size_t)r * (size_t)p.hidden,
+                        in(c, 2) + (size_t)r * (size_t)p.hc,
+                        c.host->host_pool());
+    }
     return true;
 }
 
@@ -323,7 +359,13 @@ bool k_moe(void* v) {
     mp.gemv_ctx = &c;
     // Metal 的融合钩子由 L2 注入（L3 不出现后端符号）。
     kernels::bind_moe_accel(c.backend, mp);
-    ops::moe_ffn(mp, in(c, 0), out(c, 0), *c.host, c.host->host_pool());
+    // 批量：每 token 行独立路由/专家加权（out 行覆盖写）。
+    const int rows = p.rows > 0 ? p.rows : 1;
+    for (int r = 0; r < rows; ++r) {
+        ops::moe_ffn(mp, in(c, 0) + (size_t)r * p.hidden,
+                     out(c, 0) + (size_t)r * p.hidden, *c.host,
+                     c.host->host_pool());
+    }
     return true;
 }
 bool k_ple_step(void* v) {
@@ -336,7 +378,15 @@ bool k_ple_step(void* v) {
     pp.norm_key = p.norm_key; pp.norm_query = p.norm_query;
     pp.norm_conv = p.norm_conv; pp.conv_w = p.conv_w;
     pp.conv_hist = p.conv_hist; pp.hist_len = p.hist_len;
-    ops::ple_step(pp, out(c, 0), in(c, 1), *c.host, c.host->host_pool());
+    // 批量：按 token 顺序逐行推进 PLE 膨胀卷积历史（顺序语义不变）。
+    const int rows = p.rows > 0 ? p.rows : 1;
+    const size_t ch = (size_t)p.hidden * (size_t)p.hc;
+    const size_t embrow = (size_t)p.n_heads * (size_t)p.head_dim;
+    for (int r = 0; r < rows; ++r) {
+        ops::ple_step(pp, out(c, 0) + (size_t)r * ch,
+                      in(c, 1) + (size_t)r * embrow, *c.host,
+                      c.host->host_pool());
+    }
     return true;
 }
 bool k_qsa(void* v) {
@@ -351,19 +401,45 @@ bool k_qsa(void* v) {
     qp.index_q_norm = p.index_q_norm; qp.index_k_norm = p.index_k_norm;
     qp.idx_k_cache = p.idx_k_cache;
     qp.nih = p.nih; qp.idm = p.idm; qp.top_k = p.top_k; qp.ratio = p.ratio;
-    const float* rc = p.rope_cos ? p.rope_cos : c.ctx->rope_cos;
-    const float* rs = p.rope_sin ? p.rope_sin : c.ctx->rope_sin;
-    const float* irc = p.idx_rope_cos
-                           ? p.idx_rope_cos
-                           : (p.dynamic_idx_rope ? p.dynamic_idx_rope->cos
-                                                 : nullptr);
-    const float* irs = p.idx_rope_sin
-                           ? p.idx_rope_sin
-                           : (p.dynamic_idx_rope ? p.dynamic_idx_rope->sin
-                                                 : nullptr);
-    ops::qsa_attn(qp, in(c, 0), in(c, 1), in(c, 2), in(c, 3), out(c, 0),
-                  c.ctx->pos, rc, rs, irc, irs,
-                  *c.host, c.host->host_pool());
+    // 批量：按 token 顺序逐行推进（pos+t）。rows>1 时节点 rope 表为每
+    // token 连续布局（主表 stride 2*half，indexer 表 stride 2*(idm/2)）。
+    const int rows = p.rows > 0 ? p.rows : 1;
+    const int ihalf = p.idm / 2;
+    const size_t qrow = (size_t)p.NH * 2 * (size_t)p.HD;
+    const size_t kvrow = (size_t)p.NK * (size_t)p.HD;
+    const size_t orow = (size_t)p.NH * (size_t)p.HD;
+    const size_t xrow = (size_t)p.index_qk_proj->cols;
+    for (int r = 0; r < rows; ++r) {
+        const float* rc;
+        const float* rs;
+        if (rows > 1 && p.rope_cos) {
+            rc = p.rope_cos + (size_t)r * 2 * (size_t)p.half;
+            rs = p.rope_sin + (size_t)r * 2 * (size_t)p.half;
+        } else {
+            rc = p.rope_cos ? p.rope_cos : c.ctx->rope_cos;
+            rs = p.rope_sin ? p.rope_sin : c.ctx->rope_sin;
+        }
+        const float* irc;
+        const float* irs;
+        if (rows > 1 && p.idx_rope_cos) {
+            irc = p.idx_rope_cos + (size_t)r * 2 * (size_t)ihalf;
+            irs = p.idx_rope_sin + (size_t)r * 2 * (size_t)ihalf;
+        } else {
+            irc = p.idx_rope_cos
+                      ? p.idx_rope_cos
+                      : (p.dynamic_idx_rope ? p.dynamic_idx_rope->cos : nullptr);
+            irs = p.idx_rope_sin
+                      ? p.idx_rope_sin
+                      : (p.dynamic_idx_rope ? p.dynamic_idx_rope->sin : nullptr);
+        }
+        ops::qsa_attn(qp, in(c, 0) + (size_t)r * qrow,
+                      in(c, 1) + (size_t)r * kvrow,
+                      in(c, 2) + (size_t)r * kvrow,
+                      in(c, 3) + (size_t)r * xrow,
+                      out(c, 0) + (size_t)r * orow,
+                      c.ctx->pos + r, rc, rs, irc, irs,
+                      *c.host, c.host->host_pool());
+    }
     return true;
 }
 

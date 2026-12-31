@@ -178,11 +178,38 @@ private:
     void apply_layer_types(const LmfReader& lmf);
 
     // ---- 计算图（唯一执行路径）------------------------------------------
+    // bn：一次推进的 token 数（批量 prefill 图）。bn==1 走单 token 语义
+    //（Gemv/Gemv2，与 decode/body 图逐位一致）；bn>1 时槽位按 token 行
+    // 连续（残差流块 [t][hc][H]）、投影改用 Gemm、AttentionDecode/
+    // QsaAttn/DeltaNetStep attrs.n=bn、Hc/PLE/MoE 扩展算子 rows=bn。
+    // rope_batch / idx_rope_batch：bn>1 时每 token 连续的 cos|sin 表
+    //（stride 2*half / 2*(idm/2)），由模型每次执行前按 pos..pos+bn-1 填充。
+    // fast_batch：Gemm 允许后端批量快速路径（Metal half-MMA，数值近似）。
     void emit_stack(GraphBuilder& b, bool with_lmhead, int& res_slot,
-                    int& ple_emb_slot, int& out_slot, int& logits_slot);
+                    int& ple_emb_slot, int& out_slot, int& logits_slot,
+                    int bn = 1, const float* rope_batch = nullptr,
+                    const float* idx_rope_batch = nullptr,
+                    bool fast_batch = false);
     void build_compute_graph();
     // 按图执行一次单 token 前向；logits 为空时只算到 head mixer 输出
     bool graph_forward(int token, int pos, float* logits, float* out);
+    // ---- 批量 prefill 图（图 IR 驱动的多 token 层栈）-------------------
+    // 与 body 图共用 emit_stack：按实际组大小 m 懒构建并冻结 kernel 计划
+    //（m 变化时重建）；host 执行器执行。
+    static constexpr int kBatchMax = 32;   // 每组 token 上限（= GEMM BN tile）
+    bool build_batch_graph(int m);
+    // 处理 tokens[t0, t0+m)（m ≤ kBatchMax）的层栈推进（不含末 token logits）。
+    bool graph_forward_batch(const std::vector<int>& tokens, int t0, int m,
+                             int pos);
+    bool batch_ready_ = false;
+    int  batch_m_ = -1;
+    int  batch_res_slot_ = -1;
+    int  batch_ple_slot_ = -1;
+    int  batch_out_slot_ = -1;
+    ComputeGraph batch_graph_;          // 批量层栈图（无 LMHead）
+    std::vector<float> batch_rope_;      // 批量主 RoPE：[m][cos|sin]
+    std::vector<float> batch_idx_rope_;  // 批量 indexer RoPE：[m][cos|sin]
+    std::unique_ptr<kernels::HostGraphExecutor> batch_exec_;
     // PLE 的 n-gram 哈希行 gather（图外输入准备：按 token 历史算行号，
     // 从 per-layer embedding 表取行并乘 ple 缩放）
     void fill_ple_emb(int token, int pos, float* emb) const;

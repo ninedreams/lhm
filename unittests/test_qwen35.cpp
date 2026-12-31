@@ -423,3 +423,90 @@ TEST(Qwen35, MetalGraphDecodeConsistent) {
         EXPECT_EQ(ref2[i], got2[i]) << "token7 logit index " << i;
     lmf.close();
 }
+
+// 批量 prefill 图一致性（CPU）：长度 > kBatchMinPrefix(8) 的 prompt 走批量
+// 层栈图（attention/deltanet 节点 attrs.n=bn 依序推进、投影走 Gemm），
+// 必须与逐 token 路径（decode/verify 图）logits 一致。
+TEST(Qwen35, BatchPrefillConsistent) {
+    const std::string path =
+        std::string(LHM_TEST_TMP_DIR) + "/tiny_qwen35_batch.lmf";
+    write_tiny_lmf(path);
+
+    LmfReader lmf;
+    lmf.open(path);
+    auto model = ModelRegistry::instance().create("qwen3.5");
+    ASSERT_TRUE(model != nullptr);
+    ModelConfig cfg = model->parse_config(lmf);
+    ASSERT_TRUE(model->init(cfg, "cpu"));
+    ASSERT_TRUE(model->load_weights(lmf));
+
+    auto* q = dynamic_cast<Qwen35*>(model.get());
+    ASSERT_TRUE(q != nullptr);
+
+    std::vector<int> prompt;
+    for (int i = 0; i < 12; ++i) prompt.push_back((i + 1) % kV);
+
+    // 批量路径：一次 forward(prompt, 0)（前缀 11 token 走批量图，末 token decode）
+    q->reset_state();
+    auto got = model->forward(prompt, 0);
+    ASSERT_EQ((int)got.size(), kV);
+
+    // 参考路径：逐 token forward（单 token 图，不触发批量）
+    q->reset_state();
+    for (size_t i = 0; i + 1 < prompt.size(); ++i)
+        (void)model->forward({prompt[i]}, (int)i);
+    auto ref = model->forward({prompt.back()}, (int)prompt.size() - 1);
+    ASSERT_EQ(ref.size(), got.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i]));
+        EXPECT_NEAR(got[i], ref[i], 1e-5f) << "batch logit index " << i;
+    }
+    lmf.close();
+}
+
+// 批量 prefill 图一致性（Metal）：长度 > kBatchMinPrefix 的 prompt 在 Metal
+// 后端走批量层栈图，必须与逐 token 路径 logits 一致（tiny 模型权重为 f32，
+// Metal half-MMA 批量 GEMM 前提不满足 → 回落 CPU wgemm，语义逐位一致）。
+TEST(Qwen35, MetalBatchPrefillConsistent) {
+    const std::string path =
+        std::string(LHM_TEST_TMP_DIR) + "/tiny_qwen35_batch_metal.lmf";
+    write_tiny_lmf(path);
+
+    std::unique_ptr<duma::Context> probe;
+    try {
+        probe = std::make_unique<duma::Context>("metal");
+    } catch (const std::exception& e) {
+        GTEST_SKIP() << "metal backend 不可用: " << e.what();
+    }
+    if (probe->backend_name() != "metal")
+        GTEST_SKIP() << "metal backend 不可用";
+
+    LmfReader lmf;
+    lmf.open(path);
+    auto model = ModelRegistry::instance().create("qwen3.5");
+    ASSERT_TRUE(model != nullptr);
+    ModelConfig cfg = model->parse_config(lmf);
+    ASSERT_TRUE(model->init(cfg, probe->backend_name()));
+    ASSERT_TRUE(model->load_weights(lmf));
+
+    auto* q = dynamic_cast<Qwen35*>(model.get());
+    ASSERT_TRUE(q != nullptr);
+
+    std::vector<int> prompt;
+    for (int i = 0; i < 12; ++i) prompt.push_back((i + 1) % kV);
+
+    q->reset_state();
+    auto got = model->forward(prompt, 0);
+    ASSERT_EQ((int)got.size(), kV);
+
+    q->reset_state();
+    for (size_t i = 0; i + 1 < prompt.size(); ++i)
+        (void)model->forward({prompt[i]}, (int)i);
+    auto ref = model->forward({prompt.back()}, (int)prompt.size() - 1);
+    ASSERT_EQ(ref.size(), got.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i]));
+        EXPECT_NEAR(got[i], ref[i], 1e-4f) << "metal batch logit index " << i;
+    }
+    lmf.close();
+}

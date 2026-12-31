@@ -154,11 +154,39 @@ private:
     // ---- 计算图 --------------------------------------------------------
     // 图堆栈 emit：decode 图（含 final RMSNorm + LMHead）与 body 图
     //（止于 final RMSNorm，供 forward_all 攒批后走 Gemm 批量尾图）共用。
+    // bn：一次推进的 token 数（批量 prefill 图）。bn==1 走单 token 语义
+    //（Gemv/Gemv2，与 decode/body 图逐位一致）；bn>1 时槽位按 token 行
+    // 连续、投影改用 Gemm、attention 节点 attrs.n=bn 依序推进，PLE 预计算
+    // /MoE FFN/GeGLU 按 token 行批量（扩展算子 rows=bn）。rope_f_batch /
+    // rope_s_batch：bn>1 时每 token 连续的 cos|sin 表（stride 2*half；full
+    // /sliding 各一套，含 partial rotary 与 NoPE 语义）；fast_batch：Gemm
+    // 允许后端批量快速路径（Metal half-MMA，数值近似）。
     void emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                     int& u_slot, int& pe_slot, int& fnorm_slot,
                     int& logits_slot, bool record_dev,
-                    std::vector<kernels::DeviceView>* views);
+                    std::vector<kernels::DeviceView>* views, int bn = 1,
+                    const float* rope_f_batch = nullptr,
+                    const float* rope_s_batch = nullptr,
+                    bool fast_batch = false);
     void build_compute_graph();
+    // ---- 批量 prefill 图（图 IR 驱动的多 token 层栈）-------------------
+    // 与 body 图共用 emit_stack：按实际组大小 m 懒构建并冻结 kernel 计划
+    // （m 变化时重建）；host 执行器执行（CUDA 设备驻留时不启用）。
+    static constexpr int kBatchMax = 32;   // 每组 token 上限（= GEMM BN tile）
+    bool build_batch_graph(int m);
+    // 处理 tokens[t0, t0+m)（m ≤ kBatchMax）的层栈推进（不含末 token logits）。
+    // emb_overrides 可为空；非空时 ov[t] 非 nullptr 表示该 token 用注入向量。
+    bool graph_forward_batch(const std::vector<int>& tokens, int t0, int m,
+                             int pos, const float* const* emb_overrides);
+    bool batch_ready_ = false;
+    int  batch_m_ = -1;
+    int  batch_x_slot_ = -1;
+    int  batch_pe_slot_ = -1;
+    int  batch_fnorm_slot_ = -1;
+    ComputeGraph batch_graph_;            // 批量层栈图（无 LMHead）
+    std::vector<float> batch_rope_f_;     // 批量 full 层 RoPE：[m][cos|sin]
+    std::vector<float> batch_rope_s_;     // 批量 sliding 层 RoPE：[m][cos|sin]
+    std::unique_ptr<kernels::HostGraphExecutor> batch_exec_;
     // CUDA 设备驻留：持久状态初始化、设备图执行器装配、整图录制。
     bool init_device_state();
     bool capture_decode_graph();

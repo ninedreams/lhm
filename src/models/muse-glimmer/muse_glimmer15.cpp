@@ -275,13 +275,18 @@ bool MuseGlimmer::load_weights(const LmfReader& lmf) {
 //   RMSNorm(post_ff) → ResidualAdd
 // ---------------------------------------------------------------------------
 void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
-                             int& fnorm_slot, int& logits_slot) {
+                             int& fnorm_slot, int& logits_slot, int bn,
+                             const float* rope_batch,
+                             const float* rope_none_batch, bool fast_batch) {
     const ModelConfig& c = cfg_;
     const int H    = c.hidden_size;
     const int nL   = c.n_layers;
     const float eps      = (float)c.rms_eps;
     const float post_eps = (float)c.post_norm_eps;
     const float kq_scale = 1.f / std::sqrt((float)c.head_dim);
+    // 一次推进的 token 数：nt==1 走单 token 语义（Gemv/Gemv2），nt>1 走
+    // 批量（槽位按 token 行连续、投影走 Gemm）。
+    const int nt = bn > 0 ? bn : 1;
 
     auto emit = [&](OpType op, std::vector<int> in, std::vector<int> out,
                     Attrs a, StateRef st = {}) {
@@ -290,22 +295,36 @@ void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
     auto mat = [](const WeightRef& w, const WeightRef* w2 = nullptr) {
         return MatAttrs{&w, w2, (uint32_t)w.rows, (uint32_t)w.cols, 0};
     };
+    auto mat_batch = [&](const WeightRef& w) {
+        MatAttrs m{&w, nullptr, (uint32_t)w.rows, (uint32_t)w.cols, nt};
+        m.fast_batch = fast_batch;
+        return m;
+    };
+    // 权重投影：单 token 走 Gemv（与 decode 图逐位一致），批量走 Gemm。
+    auto emit_proj = [&](const WeightRef& w, int in_slot, int out_slot) {
+        if (nt == 1)
+            emit(OpType::Gemv, {in_slot}, {out_slot}, mat(w));
+        else
+            emit(OpType::Gemm, {in_slot}, {out_slot}, mat_batch(w));
+    };
     auto norm_plus = [&](const std::vector<float>& w, int n, float e) {
         NormAttrs a;
         a.n = n; a.eps = e; a.weight = w.data(); a.plus_one = true;
+        a.rows = nt;
         return a;
     };
     auto norm_plain = [&](const std::vector<float>& w, int n, float e) {
         NormAttrs a;
         a.n = n; a.eps = e; a.weight = w.data(); a.plus_one = false;
+        a.rows = nt;
         return a;
     };
 
-    // ---- 输入槽：embedding 行（外部输入）→ embd 无权重 RMSNorm ----
-    int emb = b.alloc(H);
+    // ---- 输入槽：embedding 行（外部输入，nt 行连续）→ 无权重 RMSNorm ----
+    int emb = b.alloc((size_t)H * nt);
     b.mark_external_input(emb);
     x_slot = emb;
-    int x = b.alloc(H);
+    int x = b.alloc((size_t)H * nt);
     emit(OpType::RMSNorm, {emb}, {x}, norm_plain(input_norm_, H, eps));
 
     for (int li = 0; li < nL; ++li) {
@@ -318,20 +337,20 @@ void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         const int lhalf  = hd / 2;
 
         // ---- pre-attention norm（plus_one=(1+w)）----------------------
-        int h = b.alloc(H);
+        int h = b.alloc((size_t)H * nt);
         emit(OpType::RMSNorm, {x}, {h}, norm_plus(L.input_ln, H, eps));
 
         // ---- attention 投影（gate 与 q 同宽，作用在 pre-attn hidden h）--
-        int q = b.alloc((size_t)nh * hd);
-        emit(OpType::Gemv, {h}, {q}, mat(L.q_proj));
-        int k = b.alloc((size_t)kv_dim);
-        emit(OpType::Gemv, {h}, {k}, mat(L.k_proj));
-        int v = b.alloc((size_t)kv_dim);
-        emit(OpType::Gemv, {h}, {v}, mat(L.v_proj));
-        int gate = b.alloc((size_t)nh * hd);
-        emit(OpType::Gemv, {h}, {gate}, mat(L.attn_gate));
+        int q = b.alloc((size_t)nh * hd * nt);
+        emit_proj(L.q_proj, h, q);
+        int k = b.alloc((size_t)kv_dim * nt);
+        emit_proj(L.k_proj, h, k);
+        int v = b.alloc((size_t)kv_dim * nt);
+        emit_proj(L.v_proj, h, v);
+        int gate = b.alloc((size_t)nh * hd * nt);
+        emit_proj(L.attn_gate, h, gate);
 
-        int attn_o = b.alloc((size_t)nh * hd);
+        int attn_o = b.alloc((size_t)nh * hd * nt);
         {
             AttnAttrs ap;
             ap.NH = nh; ap.NK = nk; ap.HD = hd; ap.half = lhalf;
@@ -341,11 +360,20 @@ void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
             ap.k_norm_w = L.k_norm.data();
             ap.k_cache  = L.k_cache.data();
             ap.v_cache  = L.v_cache.data();
-            // sliding 层：旋转 RoPE；full 层：NoPE 恒等表
-            ap.rope_cos = L.full_attn ? rope_cos_none_.data()
-                                      : rope_.cos();
-            ap.rope_sin = L.full_attn ? rope_sin_none_.data()
-                                      : rope_.sin();
+            ap.n        = nt;
+            // sliding 层：旋转 RoPE；full 层：NoPE 恒等表。
+            // 批量（nt>1）：节点表按 token 连续（stride 2*half：cos|sin）。
+            if (nt == 1) {
+                ap.rope_cos = L.full_attn ? rope_cos_none_.data()
+                                          : rope_.cos();
+                ap.rope_sin = L.full_attn ? rope_sin_none_.data()
+                                          : rope_.sin();
+            } else {
+                const float* base = L.full_attn ? rope_none_batch
+                                                : rope_batch;
+                ap.rope_cos = base;
+                ap.rope_sin = base ? base + lhalf : nullptr;
+            }
             ap.window   = L.full_attn ? 0 : c.sliding_window;
             ap.softcap  = 0.f;
             ap.q_gate   = false;    // 无 [q|gate] 交织投影
@@ -357,27 +385,40 @@ void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                         (int64_t)c.max_ctx * kv_dim};
             emit(OpType::AttentionDecode, {q, k, v, gate}, {attn_o}, ap, st);
         }
-        int ob = b.alloc(H);
-        emit(OpType::Gemv, {attn_o}, {ob}, mat(L.o_proj));
+        int ob = b.alloc((size_t)H * nt);
+        emit_proj(L.o_proj, attn_o, ob);
         emit(OpType::RMSNorm, {ob}, {ob},
              norm_plus(L.post_attn_ln, H, post_eps));
-        emit(OpType::ResidualAdd, {x, ob}, {x}, ElemAttrs{H});
+        emit(OpType::ResidualAdd, {x, ob}, {x}, ElemAttrs{H * nt});
 
         // ---- SwiGLU FFN -------------------------------------------------
-        int h2 = b.alloc(H);
+        int h2 = b.alloc((size_t)H * nt);
         emit(OpType::RMSNorm, {x}, {h2}, norm_plus(L.pre_ff_ln, H, eps));
-        int gu = b.alloc((size_t)2 * I);
-        emit(OpType::Gemv2, {h2}, {gu}, mat(L.mlp_gate, &L.mlp_up));
-        emit(OpType::SwiGLU, {gu}, {gu}, ElemAttrs{I});
-        int ob2 = b.alloc(H);
-        emit(OpType::Gemv, {gu}, {ob2}, mat(L.mlp_down));
+        int ob2;
+        if (nt == 1) {
+            // 单 token：融合 Gemv2 + 单槽 SiLU 乘积（与旧图逐位一致）
+            int gu = b.alloc((size_t)2 * I);
+            emit(OpType::Gemv2, {h2}, {gu}, mat(L.mlp_gate, &L.mlp_up));
+            emit(OpType::SwiGLU, {gu}, {gu}, ElemAttrs{I});
+            ob2 = b.alloc((size_t)H);
+            emit(OpType::Gemv, {gu}, {ob2}, mat(L.mlp_down));
+        } else {
+            // 批量：两个 Gemm（gate/up 分槽）+ 两输入 SwiGLU
+            int g  = b.alloc((size_t)I * nt);
+            int up = b.alloc((size_t)I * nt);
+            emit(OpType::Gemm, {h2}, {g}, mat_batch(L.mlp_gate));
+            emit(OpType::Gemm, {h2}, {up}, mat_batch(L.mlp_up));
+            emit(OpType::SwiGLU, {g, up}, {g}, ElemAttrs{I * nt});
+            ob2 = b.alloc((size_t)H * nt);
+            emit(OpType::Gemm, {g}, {ob2}, mat_batch(L.mlp_down));
+        }
         emit(OpType::RMSNorm, {ob2}, {ob2},
              norm_plus(L.post_ff_ln, H, post_eps));
-        emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H});
+        emit(OpType::ResidualAdd, {x, ob2}, {x}, ElemAttrs{H * nt});
     }
 
     // ---- final norm（plain w）+ LMHead（logit_scale → softcap）-------
-    int fnorm = b.alloc(H);
+    int fnorm = b.alloc((size_t)H * nt);
     emit(OpType::RMSNorm, {x}, {fnorm}, norm_plain(final_norm_, H, eps));
     fnorm_slot = fnorm;
     logits_slot = -1;
@@ -440,6 +481,9 @@ void MuseGlimmer::build_compute_graph() {
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
     body_exec_ = std::make_unique<kernels::HostGraphExecutor>(
         *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
+    // 批量 prefill 图共用 host 执行器（按组大小懒建，见 build_batch_graph）
+    batch_exec_ = std::make_unique<kernels::HostGraphExecutor>(
+        *this, host_kind_, cfg_.max_ctx, &graph_dev_failed_);
     tail_.configure(lm_head_, cfg_.hidden_size, cfg_.vocab_size,
                     (float)cfg_.final_logit_softcapping,
                     (float)cfg_.output_multiplier,
@@ -455,6 +499,91 @@ void MuseGlimmer::build_compute_graph() {
     graph_ready_ = decode_graph_.num_nodes() > 0;
     LHM_INFO("muse_glimmer: 执行后端={}",
              host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
+}
+
+// ---------------------------------------------------------------------------
+// 批量 prefill 图（图 IR 驱动的多 token 层栈）
+//
+// 与 decode/body 图共用 emit_stack（bn=m）：槽位按 token 行连续、投影走
+// Gemm（Metal 可走 half-MMA 快速路径）、AttentionDecode attrs.n=m 依序
+// 推进并写 KV cache。host 执行器执行。
+// ---------------------------------------------------------------------------
+bool MuseGlimmer::build_batch_graph(int m) {
+    if (m <= 0 || m > kBatchMax || !batch_exec_) return false;
+    if (batch_ready_ && batch_m_ == m) return true;
+    batch_ready_ = false;
+    batch_x_slot_ = -1;
+    batch_fnorm_slot_ = -1;
+    batch_m_ = -1;
+    const int hd = cfg_.head_dim;
+    const int lhalf = hd / 2;
+    if (lhalf <= 0) return false;
+    // 批量 RoPE 表：sliding 层按 pos 逐 token 填充（执行前刷新内容，指针
+    // 稳定）；full 层 NoPE 恒等表（cos=1, sin=0）。
+    batch_rope_.assign((size_t)m * 2 * (size_t)lhalf, 0.f);
+    batch_rope_none_.assign((size_t)m * 2 * (size_t)lhalf, 0.f);
+    for (int t = 0; t < m; ++t) {
+        float* base = batch_rope_none_.data() + (size_t)t * 2 * (size_t)lhalf;
+        for (int j = 0; j < lhalf; ++j) {
+            base[j] = 1.f;
+            base[(size_t)lhalf + (size_t)j] = 0.f;
+        }
+    }
+    ComputeGraph& g = batch_graph_;
+    g.clear();
+    GraphBuilder b(g);
+    int x = -1, fn = -1, lg = -1;
+    emit_stack(b, /*with_lmhead=*/false, x, fn, lg, m, batch_rope_.data(),
+               batch_rope_none_.data(), /*fast_batch=*/true);
+    if (!b.finalize(false)) {
+        LHM_ERROR("muse_glimmer: batch_graph finalize 失败 (m={}): {}", m,
+                  b.error());
+        return false;
+    }
+    if (!batch_exec_->freeze_plan(g, nullptr)) {
+        LHM_WARN("muse_glimmer: batch_graph kernel 计划冻结失败 (m={})，"
+                 "批量 prefill 走逐 token 路径", m);
+        return false;
+    }
+    batch_x_slot_ = x;
+    batch_fnorm_slot_ = fn;
+    batch_m_ = m;
+    batch_ready_ = g.num_nodes() > 0;
+    LHM_INFO("muse_glimmer: batch_graph 批量 prefill 图就绪 (m={}, {} 节点 / "
+             "{} 槽)", m, g.num_nodes(), g.pool().num_slots());
+    return batch_ready_;
+}
+
+bool MuseGlimmer::graph_forward_batch(const std::vector<int>& tokens, int t0,
+                                      int m, int pos) {
+    if (!batch_exec_) return false;
+    if (!build_batch_graph(m)) return false;
+    const ModelConfig& c = cfg_;
+    const int H = c.hidden_size;
+    const int lhalf = c.head_dim / 2;
+    float* xp = batch_graph_.pool().ptr(batch_x_slot_);
+    if (!xp) return false;
+    for (int t = 0; t < m; ++t)
+        dequant_row(embed_, tokens[(size_t)t0 + t],
+                    xp + (size_t)t * (size_t)H);
+    // 每 token 的滑动层 RoPE 表（[t][cos(lhalf)|sin(lhalf)]）
+    for (int t = 0; t < m; ++t) {
+        ensure_rope(pos + t);
+        float* base = batch_rope_.data() + (size_t)t * 2 * (size_t)lhalf;
+        std::memcpy(base, rope_.cos(), sizeof(float) * (size_t)lhalf);
+        std::memcpy(base + lhalf, rope_.sin(), sizeof(float) * (size_t)lhalf);
+    }
+    ExecContext ctx;
+    ctx.pos = pos;
+    graph_dev_failed_ = false;
+    if (!batch_graph_.execute(*batch_exec_, ctx)) return false;
+    if (graph_dev_failed_) {
+        graph_dev_failed_ = false;
+        LHM_ERROR("muse_glimmer: 批量图 kernel 执行失败（后端 {}）",
+                  (int)host_kind_);
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -503,9 +632,47 @@ bool MuseGlimmer::graph_forward(int token, int pos, float* logits,
 
 std::vector<float> MuseGlimmer::forward(const std::vector<int>& tokens,
                                         int pos) {
+    const ModelConfig& c = cfg_;
     LHM_TRACE("muse_glimmer::forward: {} tokens @ pos {} (backend={})",
               tokens.size(), pos,
               host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
+    // 批量 prefill：前缀 token 按组走批量层栈图（投影走 Gemm，Metal 可走
+    // half-MMA 快速路径摊薄权重读取），末 token 仍走 decode 图算 logits。
+    // 前缀 < 8 token 或位置越界时走原逐 token 路径；批量图建图失败整段
+    // 回退逐 token，不推进任何状态。
+    constexpr size_t kBatchMinPrefix = 8;
+    if (batch_exec_ && tokens.size() > kBatchMinPrefix) {
+        const int n = (int)tokens.size();
+        bool in_range = true;
+        for (int i = 0; i < n; ++i) {
+            const int tok = tokens[(size_t)i];
+            if (tok < 0 || tok >= c.vocab_size || pos + i >= c.max_ctx) {
+                in_range = false;
+                break;
+            }
+        }
+        if (in_range) {
+            const int prefix = n - 1;
+            if (build_batch_graph(std::min(kBatchMax, prefix))) {
+                for (int t0 = 0; t0 < prefix; t0 += kBatchMax) {
+                    const int m = std::min(kBatchMax, prefix - t0);
+                    if (!graph_forward_batch(tokens, t0, m, pos + t0)) {
+                        LHM_ERROR("muse_glimmer::forward: 批量 prefill 失败 "
+                                  "@pos {}", pos + t0);
+                        return {};
+                    }
+                }
+                std::vector<float> out((size_t)c.vocab_size);
+                if (!graph_forward(tokens.back(), pos + n - 1, out.data(),
+                                   nullptr)) {
+                    LHM_ERROR("muse_glimmer::forward: token {} @pos {} "
+                              "图执行失败", tokens.back(), pos + n - 1);
+                    return {};
+                }
+                return out;
+            }
+        }
+    }
     return forward_tokens(tokens, pos, "muse_glimmer",
                           [&](int tok, int p, float* out) {
                               return graph_forward(tok, p, out, nullptr);
@@ -578,9 +745,10 @@ int64_t MuseGlimmer::runtime_memory() const {
         return (int64_t)g.pool().total_elems() * (int64_t)sizeof(float);
     };
     bytes += graph_bytes(decode_graph_) + graph_bytes(body_graph_) +
-             graph_bytes(tail_.graph());
+             graph_bytes(batch_graph_) + graph_bytes(tail_.graph());
     bytes += (int64_t)rope_.bytes() +
-             f32bytes(rope_cos_none_) + f32bytes(rope_sin_none_);
+             f32bytes(rope_cos_none_) + f32bytes(rope_sin_none_) +
+             f32bytes(batch_rope_) + f32bytes(batch_rope_none_);
     return bytes;
 }
 

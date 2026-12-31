@@ -16,6 +16,7 @@ namespace ext {
 // ---- Gemma4 PLE 输入构造 --------------------------------------------------
 struct PlePrepParams {
     int   hidden = 0, ple_dim = 0, n_layers = 0;
+    int   rows = 1;            // 批量 prefill token 数（每 token 行连续）
     float eps        = 1e-5f;
     float pe_scale   = 1.f;    // sqrt(ple_dim)
     float inv_sqrt_h = 1.f;    // 1/sqrt(hidden)
@@ -26,6 +27,7 @@ struct PlePrepParams {
 // ---- Qwen4 超连接（HcMix / HcCombine）------------------------------------
 struct HcParams {
     int hidden = 0, hc = 0, low_rank = 0;
+    int rows = 1;              // 批量 prefill token 数（每 token 行连续）
     float eps = 1e-5f;
     const float* norm_w   = nullptr;    // (hidden*hc,)
     const WeightRef* down   = nullptr;  // (low_rank, hidden*hc)
@@ -36,6 +38,7 @@ struct HcParams {
 // ---- MoE：Qwen4 + Gemma4 变体 --------------------------------------------
 struct MoeParams {
     int hidden = 0, inter = 0, n_experts = 0, top_k = 0;
+    int rows = 1;              // 批量 prefill token 数（每 token 行连续）
     const WeightRef* router    = nullptr;  // (E, H)
     const WeightRef* gate_up   = nullptr;  // (E*2*I, H)，可空（分离时用 gate/up）
     const WeightRef* gate      = nullptr;  // (E*I, H)
@@ -58,6 +61,7 @@ struct MoeParams {
 // ---- Qwen4 PLE 膨胀卷积步 -------------------------------------------------
 struct PleStepParams {
     int hidden = 0, hc = 0, kw = 0, dil = 0, head_dim = 0, n_heads = 0;
+    int rows = 1;              // 批量 prefill token 数（按 token 顺序推进）
     float eps = 1e-5f;
     const WeightRef* key     = nullptr;  // (hc*H, n_heads*head_dim)
     const WeightRef* value   = nullptr;  // (H, n_heads*head_dim)
@@ -78,6 +82,9 @@ struct RopePair {
 };
 struct QsaParams {
     int NH = 0, NK = 0, HD = 0, half = 0;
+    int rows = 1;              // 批量 prefill token 数（按 token 顺序推进）
+    // rows>1 时 rope 表为每 token 连续布局（stride 2*half：cos|sin）；
+    // indexer rope 表同样按 token 连续（stride 2*(idm/2) = idm）。
     float scale = 0.f, eps = 1e-5f;
     const float* q_norm_w = nullptr;
     const float* k_norm_w = nullptr;

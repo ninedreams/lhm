@@ -139,6 +139,36 @@ TEST(Gemma4, PrefillMatchesTokenByToken) {
     EXPECT_LT(max_rel, 2e-5) << "prefill 与逐 token 结果不一致（图/状态路径分叉）";
 }
 
+// 批量 prefill 一致性：长度 > kBatchMinPrefix(8) 的 prompt 走批量层栈图
+//（槽位按 token 行连续、投影走 Gemm、PLE 预计算/MoE/GeGLU rows=bn、双
+// RoPE 表逐 token 填充），必须与逐 token 路径 logits 一致。
+TEST(Gemma4, BatchPrefillMatchesTokenByToken) {
+    Loaded L;
+    ASSERT_TRUE(L.ok);
+    const int V = L.model->vocab_size();
+    std::vector<int> toks;
+    for (int i = 0; i < 12; ++i) toks.push_back((i * 5 + 1) % V);
+
+    L.model->reset_state();
+    auto pre = L.model->forward(toks, 0);
+    ASSERT_FALSE(pre.empty());
+
+    L.model->reset_state();
+    std::vector<float> step;
+    for (size_t i = 0; i < toks.size(); ++i)
+        step = L.model->forward({toks[i]}, (int)i);
+
+    ASSERT_EQ(pre.size(), step.size());
+    double max_rel = 0;
+    for (size_t i = 0; i < pre.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(pre[i]));
+        const double d = std::fabs((double)pre[i] - (double)step[i]);
+        const double s = std::max(1.0, std::fabs((double)pre[i]));
+        max_rel = std::max(max_rel, d / s);
+    }
+    EXPECT_LT(max_rel, 2e-5) << "批量 prefill 与逐 token 结果不一致";
+}
+
 // 同一起点重复执行必须逐位一致（图执行无隐藏随机/未初始化读）
 TEST(Gemma4, DecodeDeterministic) {
     Loaded L;
@@ -237,6 +267,36 @@ TEST(Gemma4Moe, ForwardProducesFiniteLogitsAndMatchesStep) {
         max_rel = std::max(max_rel, d / s);
     }
     EXPECT_LT(max_rel, 2e-5) << "MoE 路径 prefill 与逐 token 不一致";
+}
+
+// MoE 形态批量 prefill 一致性：>kBatchMinPrefix 的 prompt 走批量图
+//（MoeFfn 扩展算子 rows=bn 逐 token 路由，shared/dense GeGLU 两输入批量），
+// 必须与逐 token 路径 logits 一致。
+TEST(Gemma4Moe, BatchPrefillMatchesTokenByToken) {
+    Loaded L(kMoeFixture);
+    ASSERT_TRUE(L.ok);
+    const int V = L.model->vocab_size();
+    std::vector<int> toks;
+    for (int i = 0; i < 12; ++i) toks.push_back((i * 3 + 1) % V);
+
+    L.model->reset_state();
+    auto pre = L.model->forward(toks, 0);
+    ASSERT_FALSE(pre.empty());
+
+    L.model->reset_state();
+    std::vector<float> step;
+    for (size_t i = 0; i < toks.size(); ++i)
+        step = L.model->forward({toks[i]}, (int)i);
+
+    ASSERT_EQ(pre.size(), step.size());
+    double max_rel = 0;
+    for (size_t i = 0; i < pre.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(pre[i]));
+        const double d = std::fabs((double)pre[i] - (double)step[i]);
+        const double s = std::max(1.0, std::fabs((double)pre[i]));
+        max_rel = std::max(max_rel, d / s);
+    }
+    EXPECT_LT(max_rel, 2e-5) << "MoE 批量 prefill 与逐 token 不一致";
 }
 
 // ===========================================================================
@@ -361,4 +421,50 @@ TEST(Gemma4Mm, InjectionPrefillFiniteLogits) {
     L.model->reset_state();
     auto lg2 = L.model->forward({1, 2, 3, 4}, 0);
     for (float x : lg2) EXPECT_TRUE(std::isfinite(x));
+}
+
+// 多模态注入 + 批量 prefill 一致性：长度 > kBatchMinPrefix 的 prompt 且
+// 前 4 个 token 为注入 span，批量图输入行写注入向量（预除 embed_scale_、
+// PLE 行按 pad token）必须与逐 token 注入路径 logits 一致。
+TEST(Gemma4Mm, BatchPrefillWithInjectionMatchesStep) {
+    Loaded L(kMmFixture);
+    ASSERT_TRUE(L.ok);
+    const int V = L.model->vocab_size();
+    std::vector<std::vector<float>> vecs;
+    ASSERT_TRUE(L.model->encode_media({make_mm_image_part()}, vecs));
+    ASSERT_EQ((int)vecs.size(), 1u);
+
+    std::vector<int> toks;
+    for (int i = 0; i < 12; ++i) toks.push_back((i * 5 + 1) % V);
+
+    PrecomputedEmb pe;
+    pe.token_start = 0;
+    pe.embeddings = vecs[0];
+
+    // 批量路径：一次 forward（前缀 11 token 走批量图，前 4 个为注入 span）
+    L.model->set_input_embeddings({pe});
+    L.model->reset_state();
+    auto pre = L.model->forward(toks, 0);
+    ASSERT_EQ((int)pre.size(), V);
+
+    // 参考路径：注入 span 的 4 个 token 一次 forward（长度 <= 8 不触发
+    // 批量图，走逐 token 注入路径），其后 token 逐个 decode。
+    L.model->set_input_embeddings({pe});
+    L.model->reset_state();
+    (void)L.model->forward(
+        std::vector<int>(toks.begin(), toks.begin() + 4), 0);
+    L.model->clear_input_embeddings();
+    std::vector<float> step;
+    for (size_t i = 4; i < toks.size(); ++i)
+        step = L.model->forward({toks[i]}, (int)i);
+
+    ASSERT_EQ(pre.size(), step.size());
+    double max_rel = 0;
+    for (size_t i = 0; i < pre.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(pre[i]));
+        const double d = std::fabs((double)pre[i] - (double)step[i]);
+        const double s = std::max(1.0, std::fabs((double)pre[i]));
+        max_rel = std::max(max_rel, d / s);
+    }
+    EXPECT_LT(max_rel, 2e-5) << "注入 span 批量 prefill 与逐 token 不一致";
 }
