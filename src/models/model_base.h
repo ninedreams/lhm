@@ -136,7 +136,67 @@ public:
     // 计算图稳定快照：模型只需声明主 decode 图（未构建返回 nullptr）。
     std::string dump_compute_graph() const override;
 
+    // ---- 多模态基础（模型公共能力；各模型只在 L3 声明能力并实现编码钩子）
+    // 多模态的通用骨架属于模型基础层，由 ModelBase 统一提供，模型层不再
+    // 重复实现：
+    //   1) 能力声明：模型用 declare_media() 声明每类媒体（Image/Video/Audio）
+    //      是否可用及其占位符 / span 包夹 token；supports_multimodal /
+    //      supports_media / media_placeholder / media_span_* 由声明表驱动。
+    //   2) 编码约定：encode_media 统一做「逐段编码 + 输出形状校验」，
+    //      模型只需覆盖 encode_media_part() 实现自己的媒体塔。
+    //   3) prefill 注入：pending_emb_ / emb_cursor_ 状态机与
+    //      set_input_embeddings / clear_input_embeddings / emb_row_for
+    //      统一在基类维护；forward 内用 reset_emb_cursor() 复位、
+    //      input_embeddings_consumed() 校验 span 全部命中。
+    bool supports_multimodal() const override { return media_enabled_; }
+    bool supports_media(media::ContentPart::Kind kind) const override;
+    std::string media_placeholder(
+        media::ContentPart::Kind kind) const override;
+    std::string media_span_prefix(
+        media::ContentPart::Kind kind) const override;
+    std::string media_span_suffix(
+        media::ContentPart::Kind kind) const override;
+    bool supports_embedding_injection() const override { return true; }
+    void set_input_embeddings(std::vector<PrecomputedEmb> embs) override;
+    void clear_input_embeddings() override;
+    // 逐段调用 encode_media_part 并校验每段输出为 media_token_count × hidden。
+    bool encode_media(const std::vector<media::ContentPart>& parts,
+                      std::vector<std::vector<float>>& out) override;
+
 protected:
+    // 每类媒体的声明（模型在 init/load_weights 时经 declare_media 填充）。
+    struct MediaKindDecl {
+        bool        supported   = false;
+        const char* placeholder = nullptr;
+        const char* span_prefix = nullptr;
+        const char* span_suffix = nullptr;
+    };
+    // 声明某类媒体的能力与占位符（字符串须为静态字面量）。media_enabled_
+    // 为假时所有能力入口整体关闭（-multimodal=false 的文本栈模式）。
+    void declare_media(media::ContentPart::Kind kind, bool supported,
+                       const char* placeholder,
+                       const char* span_prefix = nullptr,
+                       const char* span_suffix = nullptr);
+    // 模型层实现：把单个媒体段编码成 (media_token_count × hidden) 行主序
+    // 向量。默认 false（不支持）。
+    virtual bool encode_media_part(const media::ContentPart& part,
+                                   std::vector<float>& out) {
+        (void)part;
+        (void)out;
+        return false;
+    }
+    // prefill 注入：覆盖 tokens[ti] 的注入行（无则 nullptr）。
+    const float* emb_row_for(int ti);
+    // forward 开始前复位 span 游标（span 相对本次 tokens 下标）。
+    void reset_emb_cursor() { emb_cursor_ = 0; }
+    // forward 结束后校验所有注入 span 都已命中（未命中为 prompt/span 不符）。
+    bool input_embeddings_consumed(const char* tag) const;
+
+    bool media_enabled_ = false;
+    MediaKindDecl media_decls_[4]{};   // 按 ContentPart::Kind 下标索引
+    std::vector<PrecomputedEmb> pending_emb_;   // prefill 注入占位 span
+    int emb_cursor_ = 0;                        // forward 内推进指针
+
     virtual const ComputeGraph* main_decode_graph() const { return nullptr; }
 
     // ---- 通用生命周期/加载样板 -------------------------------------------

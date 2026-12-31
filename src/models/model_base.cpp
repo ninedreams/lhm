@@ -704,6 +704,125 @@ std::vector<float> ModelBase::forward_tokens(const std::vector<int>& tokens,
 }
 
 // ---------------------------------------------------------------------------
+// 多模态基础：能力声明表 / 编码约定 / prefill 注入状态机
+// ---------------------------------------------------------------------------
+namespace {
+int media_kind_index(media::ContentPart::Kind kind) {
+    switch (kind) {
+        case media::ContentPart::Kind::Text:  return 0;
+        case media::ContentPart::Kind::Image: return 1;
+        case media::ContentPart::Kind::Audio: return 2;
+        case media::ContentPart::Kind::Video: return 3;
+    }
+    return -1;
+}
+} // namespace
+
+void ModelBase::declare_media(media::ContentPart::Kind kind, bool supported,
+                              const char* placeholder,
+                              const char* span_prefix,
+                              const char* span_suffix) {
+    const int idx = media_kind_index(kind);
+    if (idx < 0) return;
+    MediaKindDecl& d = media_decls_[idx];
+    d.supported   = supported;
+    d.placeholder = placeholder;
+    d.span_prefix = span_prefix;
+    d.span_suffix = span_suffix;
+}
+
+bool ModelBase::supports_media(media::ContentPart::Kind kind) const {
+    const int idx = media_kind_index(kind);
+    if (!media_enabled_ || idx < 0) return false;
+    return media_decls_[idx].supported;
+}
+
+std::string ModelBase::media_placeholder(
+    media::ContentPart::Kind kind) const {
+    const int idx = media_kind_index(kind);
+    if (!media_enabled_ || idx < 0 || !media_decls_[idx].placeholder)
+        return {};
+    return media_decls_[idx].placeholder;
+}
+
+std::string ModelBase::media_span_prefix(
+    media::ContentPart::Kind kind) const {
+    const int idx = media_kind_index(kind);
+    if (!media_enabled_ || idx < 0 || !media_decls_[idx].span_prefix)
+        return {};
+    return media_decls_[idx].span_prefix;
+}
+
+std::string ModelBase::media_span_suffix(
+    media::ContentPart::Kind kind) const {
+    const int idx = media_kind_index(kind);
+    if (!media_enabled_ || idx < 0 || !media_decls_[idx].span_suffix)
+        return {};
+    return media_decls_[idx].span_suffix;
+}
+
+bool ModelBase::encode_media(const std::vector<media::ContentPart>& parts,
+                             std::vector<std::vector<float>>& out) {
+    if (!media_enabled_) return false;
+    out.assign(parts.size(), {});
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const media::ContentPart& p = parts[i];
+        if (!encode_media_part(p, out[i])) {
+            LHM_ERROR("{}: encode_media: 媒体段 {} 编码失败", cfg_.arch, i);
+            return false;
+        }
+        const int want = media_token_count(p);
+        if (want <= 0 ||
+            (int)out[i].size() != want * cfg_.hidden_size) {
+            LHM_ERROR("{}: encode_media: 段 {} 输出 {} floats，期望 {}x{}",
+                      cfg_.arch, i, out[i].size(), want, cfg_.hidden_size);
+            return false;
+        }
+    }
+    return true;
+}
+
+void ModelBase::set_input_embeddings(std::vector<PrecomputedEmb> embs) {
+    pending_emb_ = std::move(embs);
+    emb_cursor_  = 0;
+}
+
+void ModelBase::clear_input_embeddings() {
+    pending_emb_.clear();
+    emb_cursor_ = 0;
+}
+
+const float* ModelBase::emb_row_for(int ti) {
+    const int hidden = cfg_.hidden_size;
+    while (emb_cursor_ < (int)pending_emb_.size()) {
+        const PrecomputedEmb& pe = pending_emb_[(size_t)emb_cursor_];
+        const int n = pe.n_tokens(hidden);
+        if (n <= 0) { ++emb_cursor_; continue; }
+        if (ti < pe.token_start + n) break;
+        ++emb_cursor_;
+    }
+    if (emb_cursor_ >= (int)pending_emb_.size()) return nullptr;
+    const PrecomputedEmb& pe = pending_emb_[(size_t)emb_cursor_];
+    const int n = pe.n_tokens(hidden);
+    if (ti < pe.token_start || ti >= pe.token_start + n) return nullptr;
+    const float* row =
+        pe.embeddings.data() + (size_t)(ti - pe.token_start) * (size_t)hidden;
+    // 命中 span 末行即标记该段已消费，供 forward 尾部校验（span 覆盖到
+    // 最后一个 token 时 cursor 不会在循环内越界推进，须在此自增）。
+    if (ti == pe.token_start + n - 1) ++emb_cursor_;
+    return row;
+}
+
+bool ModelBase::input_embeddings_consumed(const char* tag) const {
+    if (pending_emb_.empty()) return true;
+    if (emb_cursor_ >= (int)pending_emb_.size()) return true;
+    LHM_ERROR("{}: 多模态注入 span 未被完整消费（cursor={}, 共 {} 段），"
+              "prompt 与 span 不符",
+              tag, emb_cursor_, pending_emb_.size());
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // RopeCache：按位置/参数缓存 cos/sin 表
 // ---------------------------------------------------------------------------
 void RopeCache::configure(int half, int rot_dim, float theta,

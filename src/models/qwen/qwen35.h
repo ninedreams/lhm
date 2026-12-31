@@ -92,21 +92,10 @@ public:
     // 每 token KV cache 字节数：full-attn 层数 × K/V × kv_dim × f32
     int64_t ctx_kv_bytes_per_token(const ModelConfig& c) const override;
 
-    // ---- 多模态 prefill 注入（Engine::generate 下发，用完即清）-------
-    // 待注入 span（token_start 相对本次 forward 的 tokens 下标）。
-    // forward 的 prefill 循环对每个 token 查 pending_emb_：命中 span
-    // 时用预计算 embedding 行替换查表结果；decode/投机路径（clear
-    // 之后）与无多模态现状逐位一致。
-    // forward 结束会自检 span 是否全部命中（未命中返回空 logits）。
-    bool supports_embedding_injection() const override { return true; }
-    void set_input_embeddings(std::vector<PrecomputedEmb> embs) override;
-    void clear_input_embeddings() override;
-
-protected:
-    std::vector<PrecomputedEmb> pending_emb_;
-    int                         emb_cursor_ = 0;   // forward 内推进指针
-    // 覆盖 tokens[ti] 的注入行（无则 nullptr）。越界/形状不符报错。
-    const float* emb_row_for(int ti);
+    // 多模态 prefill 注入（pending_emb_ / emb_row_for 状态机）由
+    // ModelBase 统一提供：forward 的 prefill 循环对每个 token 查
+    // emb_row_for，命中 span 时用预计算 embedding 行替换查表结果；
+    // forward 结束由 input_embeddings_consumed 自检 span 全部命中。
 
 private:
     struct FullAttn {
