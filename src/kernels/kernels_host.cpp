@@ -65,6 +65,9 @@ bool gemm_dispatch(const Call& c, const WMat& w, const float* X, int n,
         duma::cuda::gemm(w.dtype, w.data, X, n, Y,
                          (uint32_t)w.rows, (uint32_t)w.cols))
         return true;
+    // 注意：Gemm（verify 批量 LMHead 尾图）保持 CPU wgemm —— 它必须与
+    // decode LMHead 的 gemv 逐位一致（见 ModelBase::wgemm 注释），Metal
+    // half MMA 批处理（gemm_dtype）的 fp16 舍入会破坏该逐位契约，故不在此处启用。
     duma::metal::flush();
     c.host->host_gemm(w, X, n, Y);
     return true;
