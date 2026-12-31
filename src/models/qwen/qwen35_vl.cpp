@@ -120,6 +120,8 @@ bool Qwen35VL::init(const ModelConfig& cfg, const std::string& backend) {
                   "<|vision_end|>");
     declare_media(K::Video, true, "<|video_pad|>", "<|vision_start|>",
                   "<|vision_end|>");
+    // 模型侧单请求媒体段数上限：Qwen-VL 约定单请求图片+视频 ≤ 4
+    declare_max_media_parts(4);
     if (!media_enabled_) {
         LHM_INFO("qwen35_vl: multimodal disabled, skip vision tower "
                  "(text-only mode)");

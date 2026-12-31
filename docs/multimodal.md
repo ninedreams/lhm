@@ -58,8 +58,12 @@
   （📎 上传）。
 - **能力检测**：`Model::supports_multimodal()` + `media_token_count
   < 0` 显式报错（arch 不支持该媒体种类时不静默）。
-- **限制**：单请求图片+视频 ≤ 4（Qwen-VL 上限约定）；视频帧数
-  上限 128（可调）。
+- **限制**：单请求媒体段数上限（图片+音频+视频合计）为多模态模型的
+  基础配置变量：模型侧用 `Model::max_media_parts()` 声明（`ModelBase`
+  经 `declare_max_media_parts()` 配置，如 Qwen-VL 约定 4；<=0 表示模型
+  未声明），服务端 flag `-max_media_parts`（默认 4）。生效上限取
+  `min(flag, 模型侧)`：模型侧更小以模型侧为准，否则以 flag 为准。视频
+  帧数上限 128（可调）。
 
 ## 2. CLI
 

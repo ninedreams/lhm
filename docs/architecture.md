@@ -203,7 +203,10 @@ Gemma4）只在 L3 声明自己的媒体能力并实现编码钩子。
 | Server（`src/server/main.cpp`） | OpenAI `content` 数组：`text / image_url / input_audio / video_url`，data URL 或 `-media_root` 下的本地路径 | server 进程，`parse_content` | 同上；SSE 流式也走 `chat(parts)` |
 | Web（`web/index.html`） | 📎 附件（≤4），组装 content 数组 | 经 server | 同上；历史只存文本，附件不重传 |
 
-限制：单请求图片+视频 ≤ 4（Qwen-VL 上限约定），视频帧数 ≤ 128（可调）。
+限制：单请求媒体段数上限（图片+音频+视频合计）取服务端 flag
+`-max_media_parts`（默认 4）与模型侧 `Model::max_media_parts()`（模型
+基础配置变量，Qwen-VL 约定 4，<=0=未声明）的较小值；视频帧数 ≤ 128
+（可调）。
 `-media_root` 是 server 本地媒体路径的白名单根目录；请求里的本地路径必须是
 **相对该 root 的文件名**（或绝对路径且 realpath 落在 root 内），否则 400——
 server 会把相对路径拼上 root 前缀，传完整相对路径会重复拼接导致找不到文件。

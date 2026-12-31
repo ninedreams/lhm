@@ -58,6 +58,9 @@ DEFINE_bool(force_run, false,
 DEFINE_bool(multimodal, false,
             "load multimodal (vision) tower and weights; false = text-only "
             "(saves memory, media input disabled)");
+DEFINE_int32(max_media_parts, 4,
+             "max media parts (image+audio+video) per request; effective "
+             "limit = min(this, model-side limit)");
 DEFINE_bool(think, false,
             "enable think mode (default: off; ignored if model does not "
             "support it)");
@@ -237,6 +240,16 @@ bool resolve_media_path(const std::string& src, std::string& out,
     out = rfile;
     return true;
 }
+// 单请求媒体输入上限（图片+音频+视频合计）：服务端 flag 与模型侧基础
+// 配置（Model::max_media_parts）取较小值——模型侧更小以模型侧为准，
+// 否则以 flag 为准；模型侧未声明（<=0）时以 flag 为准。flag 非正时回退 4。
+int effective_max_media_parts() {
+    int flag = (int)FLAGS_max_media_parts;
+    if (flag <= 0) flag = 4;
+    const int model_limit = (g_engine && g_engine->loaded())
+                                ? g_engine->max_media_parts() : 0;
+    return (model_limit > 0 && model_limit < flag) ? model_limit : flag;
+}
 bool parse_content(const json& content,
                    std::vector<lhm::media::ContentPart>& parts,
                    std::string& err) {
@@ -251,6 +264,7 @@ bool parse_content(const json& content,
         return false;
     }
     int n_media = 0;
+    const int max_media = effective_max_media_parts();
     for (const auto& it : content) {
         const std::string type = it.value("type", std::string());
         std::string src;   // url / data / 路径
@@ -287,8 +301,9 @@ bool parse_content(const json& content,
             err = "unsupported content type: " + type;
             return false;
         }
-        if (++n_media > 4) {
-            err = "too many media parts (max 4 images/videos per request)";
+        if (++n_media > max_media) {
+            err = "too many media parts (max " + std::to_string(max_media) +
+                  " images/videos per request)";
             return false;
         }
         // data URL -> base64 -> 解码；否则按文件路径加载
@@ -392,7 +407,17 @@ void handle_health(const Request& /*req*/, Response& res) {
     if (g_engine && g_engine->loaded()) {
         out["backend"] = g_engine->backend();
         out["model_path"] = g_engine->model_path();
+        // 多模态激活状态（模型声明了媒体编码路径且已加载媒体塔）
         out["multimodal"] = g_engine->multimodal();
+        // 后端模型实际支持哪些媒体种类（web 面板展示 + 前端粘贴预检）
+        using MK = lhm::media::ContentPart::Kind;
+        out["media_support"] = json{
+            {"image", g_engine->supports_media(MK::Image)},
+            {"video", g_engine->supports_media(MK::Video)},
+            {"audio", g_engine->supports_media(MK::Audio)},
+        };
+        // 单次请求媒体输入数量上限（图片+音频+视频合计）= min(flag, 模型侧)
+        out["media_max_parts"] = effective_max_media_parts();
         const auto& cfg = g_engine->config();
         out["arch"] = cfg.arch;
         out["hidden_size"] = cfg.hidden_size;
@@ -638,6 +663,8 @@ int main(int argc, char** argv) {
         {"spec",            FLAGS_spec},
         {"spec_draft_len",  FLAGS_spec_draft_len},
         {"think",           FLAGS_think},
+        {"multimodal",      FLAGS_multimodal},
+        {"max_media_parts", FLAGS_max_media_parts},
         {"media_root",      FLAGS_media_root},
         {"ctx",             FLAGS_ctx},
         {"fit_ctx",         FLAGS_fit_ctx},

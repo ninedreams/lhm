@@ -150,6 +150,11 @@ public:
     //      input_embeddings_consumed() 校验 span 全部命中。
     bool supports_multimodal() const override { return media_enabled_; }
     bool supports_media(media::ContentPart::Kind kind) const override;
+    // 模型侧单请求媒体段数上限（由 declare_max_media_parts 配置）；
+    // 多模态关闭时整体为 0（未声明，交给调用方 flag 决定）。
+    int max_media_parts() const override {
+        return media_enabled_ ? media_max_parts_ : 0;
+    }
     std::string media_placeholder(
         media::ContentPart::Kind kind) const override;
     std::string media_span_prefix(
@@ -177,6 +182,10 @@ protected:
                        const char* placeholder,
                        const char* span_prefix = nullptr,
                        const char* span_suffix = nullptr);
+    // 声明模型侧单请求媒体段数上限（基础配置变量）。<=0 = 未声明，
+    // 由调用方（server flag / CLI）决定上限；server 取模型侧与 flag 的
+    // 较小值。模型在 init/load 阶段调用。
+    void declare_max_media_parts(int n) { media_max_parts_ = n; }
     // 模型层实现：把单个媒体段编码成 (media_token_count × hidden) 行主序
     // 向量。默认 false（不支持）。
     virtual bool encode_media_part(const media::ContentPart& part,
@@ -194,6 +203,7 @@ protected:
 
     bool media_enabled_ = false;
     MediaKindDecl media_decls_[4]{};   // 按 ContentPart::Kind 下标索引
+    int  media_max_parts_ = 0;         // 模型侧单请求媒体段数上限（0=未声明）
     std::vector<PrecomputedEmb> pending_emb_;   // prefill 注入占位 span
     int emb_cursor_ = 0;                        // forward 内推进指针
 
