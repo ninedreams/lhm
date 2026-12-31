@@ -323,6 +323,54 @@ TEST(Qwen35, GraphDecodeConsistent) {
     lmf.close();
 }
 
+// 回归：投机 verify 失败（forward_all 返回空）后，引擎调用 restore_state(0)
+// 必须回到"本次 verify 的基线"，而不是上一轮的旧快照。覆盖两处修复：
+//   (1) qwen35::forward_all 把 save_state() 前置到所有 return 之前；
+//   (2) engine 失败分支补 model_->restore_state(0)。
+// 若快照延迟到 token 越界校验之后，失败的 verify 不会刷新 snaps[0]，
+// restore_state(0) 就会把状态污染成更早的基线，后续 decode 静默错乱。
+TEST(Qwen35, SpecFailureRollbackToBaseline) {
+    const std::string path =
+        std::string(LHM_TEST_TMP_DIR) + "/tiny_qwen35_rollback.lmf";
+    write_tiny_lmf(path);
+
+    LmfReader lmf;
+    lmf.open(path);
+    auto model = ModelRegistry::instance().create("qwen3.5");
+    ASSERT_TRUE(model != nullptr);
+    ModelConfig cfg = model->parse_config(lmf);
+    ASSERT_TRUE(model->init(cfg, "cpu"));
+    ASSERT_TRUE(model->load_weights(lmf));
+    auto* q = dynamic_cast<Qwen35*>(model.get());
+    ASSERT_TRUE(q != nullptr);
+
+    const std::vector<int> prefill = {1, 2, 3};
+
+    // 参考路径：prefill 后逐 token 处理 5(pos3) 得到状态 S1，再处理 9(pos4)。
+    q->reset_state();
+    ASSERT_EQ((int)model->forward(prefill, 0).size(), kV);
+    model->forward({5}, 3);
+    auto ref = model->forward({9}, 4);
+    ASSERT_EQ((int)ref.size(), kV);
+
+    // 失败路径：先成功 verify 建立 snaps，再回退到第 1 步（S1）；随后一次
+    // token 越界的 verify 失败返回空，引擎按修复调用 restore_state(0)。
+    q->reset_state();
+    ASSERT_EQ((int)model->forward(prefill, 0).size(), kV);
+    auto la = model->forward_all({5, 7}, 3, 2);   // 成功，snaps[0] = S
+    ASSERT_EQ((int)la.size(), 2 * kV);
+    q->restore_state(1);                          // 回到 S1（已处理 5）
+    auto bad = model->forward_all({5, kV + 100}, 4, 2);  // 越界 token -> 空
+    EXPECT_TRUE(bad.empty());
+    q->restore_state(0);                          // 应回退到本次基线 S1
+    auto got = model->forward({9}, 4);            // 从回退后状态处理 9
+    ASSERT_EQ((int)got.size(), kV);
+    for (int i = 0; i < kV; ++i)
+        EXPECT_FLOAT_EQ(got[(size_t)i], ref[(size_t)i])
+            << "rollback-to-baseline idx " << i;
+    lmf.close();
+}
+
 // Metal 后端（Apple 统一内存）：gemv 路由 Apple GPU，其余算子在
 // register_shared 的共享内存上由 CPU 执行，全程无 H2D/D2H。
 // 验证：图已构建、logits 有限、同一序列重复执行逐位一致。

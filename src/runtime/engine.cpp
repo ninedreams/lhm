@@ -349,10 +349,15 @@ std::vector<int> Engine::generate(
     }
     // 上下文越界必须显式失败：继续 forward 会让 attention 写到 KV 之外，
     // 或者只写半截就被模型层拒绝，最后返回一个"200 + 空 content"。
-    if (pos_ + (int64_t)prompt.size() > (int64_t)cfg_.max_ctx) {
+    // 必须额外为首个解码 token 留 1 个槽位：否则 prompt 恰好顶满 max_ctx
+    // 时 prefill 成功、pos_ 顶到上限，decode 循环（pos_ < max_ctx）一次
+    // 都不进，静默返回空串且 last_error_ 为空（CLI 不经 precheck 直暴露）。
+    // 与 fits_context()/server precheck 的 "n_tok + 1" 口径保持一致。
+    if (pos_ + (int64_t)prompt.size() + 1 > (int64_t)cfg_.max_ctx) {
         last_error_ = "prompt too long: " + std::to_string(prompt.size()) +
                       " tokens, context is " + std::to_string(cfg_.max_ctx) +
-                      " (pos " + std::to_string(pos_) + ")";
+                      " (pos " + std::to_string(pos_) +
+                      ", need 1 slot for decode)";
         LHM_ERROR("generate: {}", last_error_);
         return out;
     }
@@ -478,7 +483,16 @@ std::vector<int> Engine::generate(
         // ---- 验证（verify）：候选一次 forward_all 批量过 ----
         // la[t] = 已见 [.., next, cands[0..t]] 的分布（(k, V) 行主序）
         std::vector<float> la = model_->forward_all(cands, pos_, k);
-        if ((int)la.size() != k * V) continue;   // 防御：状态未被污染
+        if ((int)la.size() != k * V) {
+            // 防御：forward_all 已在这些候选 token 上推进递推状态 /
+            // KV（有状态模型如 Qwen35 的 DeltaNet 一进函数就推进），
+            // 失败返回空时必须回退到 verify 前的基线，否则下一轮
+            // forward 用旧 pos_ 配上已前进的脏状态 → 静默错乱。
+            // 基线由模型侧保证在所有 return 路径前已 snapshot。
+            // pos_ / logits / ctx_ids 在此分支均未前进，无需回退。
+            model_->restore_state(0);
+            continue;
+        }
 
         ++last_stats_.spec_turns;
         int acc = 0;   // 接受的 draft 数
