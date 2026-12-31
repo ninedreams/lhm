@@ -345,7 +345,7 @@ build_compute_graph()                       // L3 只 emit 层布局 IR
 ```
 Engine::generate (runtime, L2)
   ├── prefill: Model::forward(prompt, pos)
-  └── spec_on（greedy + 模型 supports_speculative + drafter 就绪）
+  └── spec_on（-spec true 强制开启 + 模型 supports_speculative + drafter 就绪）
         └── spec::SpeculativeDecoder::generate(target, *drafter, args)
               ├── drafter.begin/observe（DFlash 注入目标特征）
               ├── drafter.draft(ctx, room)              # 起草候选
@@ -381,14 +381,17 @@ Engine::generate (runtime, L2)
   `spec::Target`；`SpeculativeDecoder` 与四种 Drafter 只依赖 `Target` /
   `ModelHooks`，不 include `models/` 或 `runtime/`（`ci/check_layers.py`
   新增 `spec_no_upward_includes` hard 规则守住依赖方向）。
-- **greedy 无损契约**：decoder 只在 `temperature <= 0`、无 repeat_penalty、
-  模型 `supports_speculative()` 时启用；`forward_all` 失败必须
+- **强制开启与 greedy 无损契约**：`-spec` 默认 `false`；设为 `true` 时
+  **强制**走投机解码并以 greedy 验证（采样参数 `temp/top_k/top_p/seed/
+  repeat_penalty` 一律失效、不施加重复惩罚）。模型不满足
+  `supports_speculative()`（如无 `forward_all`/状态快照、CUDA 状态驻显存）
+  时加载显式失败（不静默降级）。`forward_all` 失败必须
   `restore_state(0)` 后继续；接受候选遇停止符/`max_new`/`max_ctx` 立刻
   收敛，不吞停止符、不越过上限。统计与 trace 日志保持既有口径
   （`spec: active=true` / `spec: draft k=` / `spec: verify k= accepted=`），
   `GenStats.spec_active/spec_turns/spec_accepted` 透传 `/health`。
-- **参数**：`Params::spec_type`（CLI/server `-spec_type`，默认 `auto`）+
-  既有 `-spec` / `-spec_draft_len`。
+- **参数**：`Params::speculative`（`-spec`，默认 `false`）、
+  `Params::spec_type`（`-spec_type`，默认 `auto`）与 `-spec_draft_len`。
 
 ### 四种草稿算法
 

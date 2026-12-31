@@ -47,8 +47,9 @@ Qwen3.5 官方对不同模式的推荐值，也是 **lhm 的默认值**：
 其他参数默认值：`-max_new_tokens 2048`（cli 与 server 请求缺省）/`max_tokens 2048`（web 默认）、
 `-ctx 0`（默认未指定：`-fit_ctx` 默认开启，按内存预算自适应 ctx 长度；显式设 >0 则为固定上限）、
 `-seed 42`（0 = 不定）、
-投机解码 `-spec` 默认开（仅 greedy 生效；
-CUDA 后端因持久状态驻显存、主机侧快照不可用而自动关闭）。
+投机解码 `-spec` 默认关；设为 `true` 时强制开启（greedy 验证，采样参数
+`temp/top_k/top_p/seed/repeat_penalty` 失效；模型不支持投机或 CUDA 后端
+持久状态驻显存、主机侧快照不可用时加载显式失败）。
 
 ### 1.3 启动示例
 
