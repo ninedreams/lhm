@@ -155,6 +155,15 @@ int quant_block_elems(lhm::quant::Type t) {
                : lhm::quant::kQK_K;
 }
 
+// 选择张量所属量化策略：归一化后以 assistant. 开头的张量属于 drafter，
+// 指定了 assistant_policy 时优先用它，否则回退到主模型 policy。
+const std::string& quant_policy_for(const QuantOptions& q,
+                                    const std::string& name) {
+    if (name.rfind("assistant.", 0) == 0 && !q.assistant_policy.empty())
+        return q.assistant_policy;
+    return q.policy;
+}
+
 // FP8 是块量化（block=32）：2D 以上张量按行主序展平为 (rows, cols)，
 // 行宽取最后一维（MoE 专家权重 [E, R, C] 行宽是 C，不是 R*C），
 // 不是 32 的整数倍时加载期 gemv 会拒绝（行宽不对齐块大小）。与
@@ -616,11 +625,12 @@ void write_moe_experts(
         }
         bool quant_it = false;
         lhm::quant::Type qt = lhm::quant::Type::F16;
-        if (!opts.quant.policy.empty() &&
+        const std::string& qpolicy = quant_policy_for(opts.quant, out_name);
+        if (!qpolicy.empty() &&
             !name_kept(out_name, opts.quant.keep) &&
             total >= opts.quant.min_elems) {
             quant_it = true;
-            qt = lhm::quant::mix_pick(opts.quant.policy, out_name);
+            qt = lhm::quant::mix_pick(qpolicy, out_name);
             const int bs = quant_block_elems(qt);
             if ((cols % bs) != 0) {
                 if (bs == lhm::quant::kQK_K &&
@@ -717,6 +727,9 @@ void write_kv_metadata(lhm::LmfWriter& w, const json& config,
     add_str("source", "lhm-safetensors2lmf");
     if (!opts.quant.policy.empty())
         add_str("quant", opts.quant.policy);
+    if (!opts.quant.assistant_policy.empty() &&
+        opts.quant.assistant_policy != opts.quant.policy)
+        add_str("quant.assistant", opts.quant.assistant_policy);
 
     // --- 内嵌资产：tokenizer.json / tokenizer_config.json ---------
     const auto first_exists = [&](const std::vector<std::string>& paths,
@@ -1100,14 +1113,17 @@ size_t convert_tensors(lhm::LmfWriter& w,
                                 else tgt = Target::F32;
                             }
 
-                            // 直接量化：源解码到 f32 后按 -q 策略块量化
-                            if (!opts.quant.policy.empty() &&
+                            // 直接量化：源解码到 f32 后按策略块量化
+                            //（assistant.* 可用独立的 assistant_policy）
+                            const std::string& qpolicy =
+                                quant_policy_for(opts.quant, name);
+                            if (!qpolicy.empty() &&
                                 !name_kept(name, opts.quant.keep) &&
                                 e.shape.size() >= 2 &&
                                 elems >= opts.quant.min_elems &&
                                 !(e.shape.size() == 3 && e.shape[1] == 1)) {
                                 quant_it = true;
-                                qt = lhm::quant::mix_pick(opts.quant.policy, name);
+                                qt = lhm::quant::mix_pick(qpolicy, name);
                                 // 行宽取最后一维：>=3D 张量（MoE 专家 [E, R, C]）
                                 // 按行主序展平为 (E*R, C) 行，块边界按 C 对齐
                                 const int64_t cols = e.shape.back();
@@ -1358,10 +1374,11 @@ void write_ple_embedding(lhm::LmfWriter& w,
     const std::string ple_name = "ple_embedding.ngram_embedding.weight";
     bool quant_it = false;
     lhm::quant::Type qt = lhm::quant::Type::F16;
-    if (!opts.quant.policy.empty() && !name_kept(ple_name, opts.quant.keep) &&
+    const std::string& qpolicy = quant_policy_for(opts.quant, ple_name);
+    if (!qpolicy.empty() && !name_kept(ple_name, opts.quant.keep) &&
         total >= opts.quant.min_elems) {
         quant_it = true;
-        qt = lhm::quant::mix_pick(opts.quant.policy, ple_name);
+        qt = lhm::quant::mix_pick(qpolicy, ple_name);
         const int bs = quant_block_elems(qt);
         if ((cols % bs) != 0) {
             if (bs == lhm::quant::kQK_K &&

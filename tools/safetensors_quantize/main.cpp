@@ -4,12 +4,14 @@
 // Usage:
 //   lhm-safetensors-quantize <model_dir> <out.lmf> -q <policy>
 //       [-min_elems N] [-keep a,b] [-strict] [-dtype auto|f32|f16|bf16|fp8]
-//       [-max_mem_mb N]
+//       [-max_mem_mb N] [-assistant <dir>] [-assistant_q <policy>]
 //
 // -q 取值与 lhm-quantize 相同：q4_0 / q4_1 / q5_0 / q5_1 / q8_0 /
 // q2_k|q2_k_s / q3_k_s|q3_k_m|q3_k_l / q4_k_s|q4_k_m / q5_k_s|q5_k_m /
 // q6_k；支持 mix 策略 k_mult（如 q4_k_m）。f16/bf16 不是量化策略，请直接用
 // lhm-safetensors2lmf -dtype f16|bf16。
+// -assistant_q 单独指定 assistant（drafter）张量的量化策略（如主模型
+// -q q4_k_m、assistant -assistant_q q8_0）；不设置时默认与 -q 一致。
 //
 // 未参与量化的张量（1D、元素数 < -min_elems、名字命中 -keep、行宽与量化块
 // 不对齐）按 -dtype（默认 auto，按源类型落盘）写出。行宽不能整除 K-quant
@@ -25,8 +27,11 @@
 #include "../safetensors2lmf/convert.h"
 
 DEFINE_string(q, "q4_k_m",
-              "量化策略（同 lhm-quantize -q：q4_0/q8_0/q4_k_m/... 或 k_mult "
+              "主模型量化策略（同 lhm-quantize -q：q4_0/q8_0/q4_k_m/... 或 k_mult "
               "等 mix 策略）");
+DEFINE_string(assistant_q, "",
+              "assistant（drafter）张量的量化策略（取值同 -q）；不设置时默认"
+              "与 -q 一致。若希望 assistant 不量化，可传 -keep assistant.");
 DEFINE_uint64(min_elems, 4096,
               "低于该元素数的张量不量化（按 -dtype 落盘）");
 DEFINE_string(keep, "",
@@ -46,7 +51,8 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "usage: lhm-safetensors-quantize <model_dir> <out.lmf> "
-                     "-q <policy> [-min_elems N] [-keep a,b] [-strict] "
+                     "-q <policy> [-assistant_q <policy>] [-min_elems N] "
+                     "[-keep a,b] [-strict] "
                      "[-dtype auto|f32|f16|bf16|fp8] [-max_mem_mb N] "
                      "[-assistant <drafter_dir>]\n");
         return 1;
@@ -63,6 +69,17 @@ int main(int argc, char** argv) {
                      FLAGS_q.c_str());
         return 1;
     }
+    if (!FLAGS_assistant_q.empty() &&
+        (!lhm::quant::mix_valid(FLAGS_assistant_q) ||
+         FLAGS_assistant_q == "f16" || FLAGS_assistant_q == "bf16" ||
+         FLAGS_assistant_q == "fp8")) {
+        std::fprintf(stderr,
+                     "lhm-safetensors-quantize: -assistant_q %s 不是有效的量化"
+                     "策略（取值同 -q，如 q8_0 / q4_k_m）；若希望 assistant "
+                     "保持浮点不量化，请用 -keep assistant.\n",
+                     FLAGS_assistant_q.c_str());
+        return 1;
+    }
 
     lhm::conv::Options opts;
     if (!lhm::conv::parse_dtype_mode(FLAGS_dtype, opts.dtype)) {
@@ -73,6 +90,7 @@ int main(int argc, char** argv) {
     }
     opts.max_mem_mb = FLAGS_max_mem_mb;
     opts.quant.policy = FLAGS_q;
+    opts.quant.assistant_policy = FLAGS_assistant_q;
     opts.quant.min_elems = FLAGS_min_elems;
     opts.quant.keep = FLAGS_keep;
     opts.quant.strict = FLAGS_strict;
@@ -82,7 +100,9 @@ int main(int argc, char** argv) {
     const std::string out_path  = argv[2];
     const size_t n_tensors =
         lhm::conv::convert_model(model_dir, out_path, opts);
-    std::printf("wrote %s: %zu tensors (quant=%s)\n", out_path.c_str(),
-                n_tensors, FLAGS_q.c_str());
+    std::printf("wrote %s: %zu tensors (quant=%s%s%s)\n", out_path.c_str(),
+                n_tensors, FLAGS_q.c_str(),
+                FLAGS_assistant_q.empty() ? "" : ", assistant_q=",
+                FLAGS_assistant_q.c_str());
     return 0;
 }

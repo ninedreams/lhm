@@ -186,10 +186,11 @@ embedding / lm_head 不提档时，Qwen3.5-4B q4_k_m 的 top-2 token logit 间�
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
-| `-q` | `q8_0` | 类型（`q8_0 q4_0 q2_k…q8_k`）或混合策略（`qX_k_s` / `qX_k_m`） |
+| `-q` | `q8_0` | 主模型量化类型（`q8_0 q4_0 q2_k…q8_k`）或混合策略（`qX_k_s` / `qX_k_m`） |
+| `-assistant_q` | 空 | `assistant.*` 前缀张量（drafter）的独立量化策略，取值同 `-q`；**不设置时默认与 `-q` 一致**。不支持 `f16`/`bf16`/`fp8`，若希望 assistant 保持原 dtype 不量化可用 `-keep assistant.` |
 | `-min_elems` | 4096 | 元素数低于该值的张量跳过量化（norm / bias / 小 embedding） |
 | `-max_mem_mb` | 4096 | 单张量量化峰值内存预算；超过则按 256 元素对齐分块 |
-| `-keep` | 空 | 逗号分隔子串列表，名字命中的张量保持原 dtype |
+| `-keep` | 空 | 逗号分隔子串列表，名字命中的张量保持原 dtype（对主模型与 assistant 同时生效） |
 | `-strict` | false | 行宽与量化块不对齐时报错退出；默认跳过该张量并告警（产物始终可加载） |
 
 `f16` 不是 quantize 的合法 `-q` 值（会提示改用 `safetensors2lmf -dtype f16`）。
@@ -206,9 +207,22 @@ f32 后立即按 `-q` 策略块量化写入 lmf，无需先落一份 f16/f32 中
 # 小内存机器流式量化；保留指定张量不量化；未量化张量统一落盘为 f16
 ./build/bin/lhm-safetensors-quantize <model_dir> out.lmf -q q4_k_m \
     -max_mem_mb 1024 -keep embed_tokens -dtype f16
+
+# 主模型 q4_k_m、drafter（assistant.*）独立用 q8_0（DFlash2 推荐组合）
+./build/bin/lhm-safetensors-quantize <model_dir> out.lmf -q q4_k_m \
+    -assistant <drafter_dir> -assistant_q q8_0
 ```
 
-参数含义与 `lhm-quantize` 一致（`-q / -min_elems / -keep / -strict / -max_mem_mb`），
+**主模型与 assistant 双策略**：两个量化工具（`lhm-quantize` 与
+`lhm-safetensors-quantize`）都支持 `-assistant_q`。归一化后名字以 `assistant.`
+开头的张量按 `-assistant_q` 选择策略，其余张量按 `-q`；省略 `-assistant_q`
+时 assistant 完全沿用 `-q`。`-min_elems` / `-keep` / `-strict` / `-max_mem_mb`
+对两侧同样适用。指定了不同的 `-assistant_q` 时，除 `quant` KV 外会额外写入
+`quant.assistant` KV 标签（同样只写不读，仅作记录）。典型用途是 DFlash2 drafter
+对权重量化噪声比主模型敏感：主模型用 `q4_k_m` 控体积的同时，drafter 用
+`-assistant_q q8_0` 保住草稿接受率。
+
+参数含义与 `lhm-quantize` 一致（`-q / -assistant_q / -min_elems / -keep / -strict / -max_mem_mb`），
 另有 `-dtype auto|f32|f16|bf16|fp8` 控制**未参与量化**的张量（1D、元素数不足、
 命中 `-keep`、行宽不对齐）的落盘类型，默认 `auto` 按源类型。产物语义与
 "先 `lhm-safetensors2lmf` 再 `lhm-quantize`" 等价，但源 BF16/FP8 直接进入量化，

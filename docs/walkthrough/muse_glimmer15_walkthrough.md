@@ -159,6 +159,20 @@ Muse Glimmer 1.5 的 DFlash2 drafter（`DFlash2DraftModel`，qwen3 底座 +
 > （相对误差 ~0.25）；保持 bf16 后余弦 0.999999、相对误差 ~2e-5。
 > 该 `-keep` 产物约 19.85 GiB（纯 q4_k_m 约 17.3 GiB）。
 
+带 DFlash2 drafter 时，一步直达并给 drafter 单独用 `q8_0`（推荐，兼顾体积与接受率）：
+
+```bash
+./build/bin/lhm-safetensors-quantize $MODEL_DIR models/muse-glimmer-1.5-q4_k_m-q8draft.lmf \
+    -q q4_k_m -assistant_q q8_0 -min_elems 4096 \
+    -assistant $DRAFTER_DIR \
+    -keep vision_tower,vision_adapter,vision_projection
+```
+
+> 为什么 drafter 单独用 `q8_0`：DFlash2 drafter 的草稿分布对权重量化噪声很敏感。
+> 实测 drafter 全部压到 Q4_K 时首位置接受率仅约 35%（接近白跑）；主模型
+> `q4_k_m` + drafter `q8_0` 时首位置接受率约 74%，端到端 decode 才能稳定
+> 超过非投机基线。`-assistant_q` 省略时默认与 `-q` 相同。
+
 ---
 
 ## 4. 量化为 Q4_K_M（经 f16 中间产物）
@@ -167,6 +181,13 @@ Muse Glimmer 1.5 的 DFlash2 drafter（`DFlash2DraftModel`，qwen3 底座 +
 ./build/bin/lhm-quantize models/muse-glimmer-1.5-f16.lmf \
                           models/muse-glimmer-1.5-q4_k_m.lmf \
                           -q q4_k_m
+
+# 若 f16 中间文件带 -assistant 并入的 drafter，建议给 drafter 单独指定 q8_0：
+#（不指定 -assistant_q 时，drafter 会被一并量化成 -q 的策略，接受率会明显下降）
+./build/bin/lhm-quantize models/muse-glimmer-1.5-f16.lmf \
+                          models/muse-glimmer-1.5-q4_k_m-q8draft.lmf \
+                          -q q4_k_m -assistant_q q8_0 \
+                          -keep vision_tower,vision_adapter,vision_projection
 ```
 
 `-q` 支持的量化与混合策略说明见 `docs/walkthrough/qwen35_4b_walkthrough.md` 第 3 节。

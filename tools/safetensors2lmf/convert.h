@@ -14,7 +14,8 @@ enum class DtypeMode { Auto, F32, F16, BF16, FP8 };
 bool parse_dtype_mode(const std::string& s, DtypeMode& out);
 
 struct QuantOptions {
-    std::string policy;      // 量化策略（quant.h 的 mix_valid 取值）；空=只转换不量化
+    std::string policy;      // 主模型量化策略（quant.h 的 mix_valid 取值）；空=只转换不量化
+    std::string assistant_policy;  // assistant.*（drafter）量化策略；空=与 policy 一致
     uint64_t    min_elems = 4096;  // 低于该元素数的张量不量化（保持未量化类型）
     std::string keep;        // 逗号分隔子串：名字命中的张量保持未量化
     bool        strict = false;    // 行宽与量化块不对齐时报错退出（默认跳过并告警）
