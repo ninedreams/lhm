@@ -305,6 +305,33 @@
             "calibrated": true
           }
         }
+      },
+      "muse-glimmer-1.5-30b": {
+        "metal": {
+          "q4_k_m": {
+            "min_decode_tps": 12.02,
+            "measured_median_tps": 15.02,
+            "calibrated": true
+          }
+        }
+      },
+      "qwen3.8-27b": {
+        "metal": {
+          "q4_k_m": {
+            "min_decode_tps": 13.62,
+            "measured_median_tps": 17.02,
+            "calibrated": true
+          }
+        }
+      },
+      "gemma4-26b-a4b-it": {
+        "metal": {
+          "q4_k_m": {
+            "min_decode_tps": 36.2,
+            "measured_median_tps": 45.25,
+            "calibrated": true
+          }
+        }
       }
     },
     "per_model": {
@@ -316,7 +343,7 @@
       },
       "muse-glimmer-1.5-30b": {
         "default": {
-          "max_tokens": 1024
+          "max_tokens": 3072
         },
         "backends": {
           "cpu": {
@@ -324,9 +351,14 @@
           }
         }
       },
+      "qwen3.8-27b": {
+        "default": {
+          "max_tokens": 3072
+        }
+      },
       "gemma4-26b-a4b-it": {
         "default": {
-          "max_tokens": 1024
+          "max_tokens": 3072
         }
       }
     }

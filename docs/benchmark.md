@@ -177,7 +177,7 @@ lhm 采用**三层**：算子微基准（可执行文件）→ 模型端到端�
 | metal/matmul_512_gflops | ≥ | 153.8 |
 | cuda/* | — | 空，待校准 |
 
-模型基准判据：`model.default`（`min_decode_tps=1.0`、`max_question_secs=600`、`min_pass_ratio=0.6`、`max_tokens=256`），被 `model.backends.<name>` 覆盖（cpu 1.0/600/256、metal 4.0/240/384、cuda 15.0/90/384），再乘 `quant_tps_factor`（q4_k_m=1.0、q6_k_m=0.7、q2_k_m=1.6…），最后被 `model.calibrated[backend][quant]` 的实测值整体覆盖（当前 metal/q4_k_m=6.39、metal/q6_k_m=1.36）。题目通过需同时满足乱码/复读/截断三判据与单题超时；组合通过需 `median_tps ≥ limit` 且 `pass_ratio ≥ 0.6`。
+模型基准判据：`model.default`（`min_decode_tps=1.0`、`max_question_secs=600`、`min_pass_ratio=0.6`、`max_tokens=512`），被 `model.backends.<name>` 覆盖（cpu 1.0/600/512、metal 4.0/240/512、cuda 15.0/90/512），再被 `model.per_model.<模型名>` 覆盖（大模型输出更长：muse-glimmer-1.5-30b / qwen3.8-27b / gemma4-26b-a4b-it 均为 3072，gemma4-e2b-it 1024；CI 同时以 `-ctx 8096` 固定约 8K 上下文减少 KV 内存），再乘 `quant_tps_factor`（q4_k_m=1.0、q6_k_m=0.7、q2_k_m=1.6…），最后被 `model.calibrated[模型名][backend][quant]` 的实测值整体覆盖。题目通过需同时满足乱码/复读/截断三判据与单题超时；组合通过需 `median_tps ≥ limit` 且 `pass_ratio ≥ 0.6`。
 
 ### 2.4 已知限制
 

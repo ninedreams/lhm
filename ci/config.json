@@ -38,6 +38,7 @@
     "models_dir": "~/.lhm/models",
     "questions_file": "ci/questions_bench.json",
     "device": "auto",
+    "ctx": 8096,
     "max_tokens": 512,
     "seed": 42,
     "temp": 0,
@@ -79,7 +80,7 @@
       "quants": ["q4_k_m"],
       "devices": ["cuda", "metal"],
       "questions": 5,
-      "param_cases": ["greedy_base", "spec_once", "multimodal"],
+      "param_cases": ["greedy_base", "spec_once", "multimodal", "think_greedy"],
       "params_clients": ["cli", "server"],
       "ops": false
     },
@@ -90,7 +91,7 @@
       "devices": ["cuda", "metal"],
       "questions": 10,
       "balanced_languages": true,
-      "param_cases": ["greedy_base", "spec_once", "sampling_low", "sampling_mid", "multimodal"],
+      "param_cases": ["greedy_base", "spec_once", "multimodal", "think_greedy", "spec_multimodal", "think_multimodal", "spec_think", "spec_think_multimodal", "sampling_mid", "spec_sampling_think_multimodal"],
       "params_clients": ["cli", "server"],
       "ops": true
     },
@@ -101,7 +102,7 @@
       "devices": ["cuda", "metal", "cpu"],
       "questions": 20,
       "balanced_languages": true,
-      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "spec_stochastic", "sampling_low", "sampling_mid", "multimodal"],
+      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "multimodal", "spec_multimodal", "think_greedy", "think_multimodal", "spec_think", "spec_think_multimodal", "spec_stochastic", "sampling_low", "sampling_mid", "sampling_think", "sampling_multimodal", "sampling_think_multimodal", "spec_sampling_think_multimodal"],
       "params_clients": ["cli", "server"],
       "ops": true
     },
@@ -112,13 +113,13 @@
       "devices": ["cuda", "metal", "cpu"],
       "questions": "all",
       "balanced_languages": true,
-      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "spec_stochastic", "sampling_low", "sampling_mid", "sampling_high", "nucleus_tight", "topk1_argmax", "multimodal"],
+      "param_cases": ["greedy_base", "spec_once", "greedy_spec_draft8", "multimodal", "spec_multimodal", "think_greedy", "think_multimodal", "spec_think", "spec_think_multimodal", "spec_stochastic", "sampling_low", "sampling_mid", "sampling_high", "nucleus_tight", "topk1_argmax", "sampling_think", "sampling_multimodal", "sampling_think_multimodal", "spec_sampling_think_multimodal"],
       "params_clients": ["cli", "server"],
       "ops": true
     }
   },
   "param_cases": {
-    "_comment": "启动期 flags，逐 case 独立起进程。same_as = 输出须与参照 case 逐字一致；deterministic = 同 flags 重启两次一致；health = server 的 /health 参数快照校验。spec 默认 false，设为 true 时强制开启投机解码并忽略采样参数（greedy 验证；cli 与 server 均支持）。",
+    "_comment": "启动期 flags，逐 case 独立起进程。same_as = 输出须与参照 case 逐字一致；deterministic = 同 flags 重启两次一致；health = server 的 /health 参数快照校验。spec 默认 false，设为 true 时强制开启投机解码并忽略采样参数（greedy 验证；cli 与 server 均支持）。按四条轴组合覆盖：投机解码 spec、采样（sampling_low/mid/high/nucleus_tight/topk1_argmax）、think 模式、multimodal 模式；sampling_* 的 think/multimodal 组合以 sampling_mid 为基准，spec_* 组合在 spec 强制 greedy 下验证 think/multimodal 叠加。",
     "greedy_base": {
       "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": false, "seed": 42, "repeat_penalty": 1.0}
     },
@@ -152,6 +153,39 @@
     "topk1_argmax": {
       "flags": {"temp": 0.8, "top_k": 1, "top_p": 1.0, "spec": false, "seed": 42, "repeat_penalty": 1.0},
       "same_as": "greedy_base"
+    },
+    "think_greedy": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": false, "seed": 42, "repeat_penalty": 1.0, "think": true}
+    },
+    "think_multimodal": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": false, "seed": 42, "repeat_penalty": 1.0, "think": true, "multimodal": true},
+      "same_as": "think_greedy"
+    },
+    "spec_multimodal": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": true, "spec_draft_len": 5, "seed": 42, "repeat_penalty": 1.0, "multimodal": true},
+      "same_as": "greedy_base"
+    },
+    "spec_think": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": true, "spec_draft_len": 5, "seed": 42, "repeat_penalty": 1.0, "think": true}
+    },
+    "spec_think_multimodal": {
+      "flags": {"temp": 0, "top_k": 0, "top_p": 1.0, "spec": true, "spec_draft_len": 5, "seed": 42, "repeat_penalty": 1.0, "think": true, "multimodal": true},
+      "same_as": "spec_think"
+    },
+    "sampling_think": {
+      "flags": {"temp": 0.7, "top_k": 20, "top_p": 0.8, "spec": false, "seed": 42, "think": true}
+    },
+    "sampling_multimodal": {
+      "flags": {"temp": 0.7, "top_k": 20, "top_p": 0.8, "spec": false, "seed": 42, "multimodal": true},
+      "same_as": "sampling_mid"
+    },
+    "sampling_think_multimodal": {
+      "flags": {"temp": 0.7, "top_k": 20, "top_p": 0.8, "spec": false, "seed": 42, "think": true, "multimodal": true},
+      "same_as": "sampling_think"
+    },
+    "spec_sampling_think_multimodal": {
+      "flags": {"temp": 0.7, "top_k": 20, "top_p": 0.8, "spec": true, "spec_draft_len": 5, "seed": 42, "think": true, "multimodal": true},
+      "same_as": "spec_think_multimodal"
     }
   }
 }

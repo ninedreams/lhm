@@ -356,8 +356,9 @@ TIERS = ["base", "fast", "mid", "high", "full"]
 STAGES = ["build", "ops", "model", "params"]
 # 复合入口：按顺序展开为多个阶段，配置取 config.json:profiles 中的同名 profile
 COMPOSITE_STEPS = {"benchmark": ["build", "ops"]}
-SERVER_FLAGS = {"temp", "top_k", "top_p", "spec", "spec_draft_len", "seed",
-                 "repeat_penalty", "repeat_last_n", "multimodal", "think"}
+SERVER_FLAGS = {"ctx", "temp", "top_k", "top_p", "spec", "spec_draft_len",
+                 "seed", "repeat_penalty", "repeat_last_n", "multimodal",
+                 "think"}
 CLI_FLAGS = SERVER_FLAGS
 
 
@@ -378,6 +379,9 @@ def build_config(args):
         "questions": args.questions, "max_tokens": args.max_tokens,
         "param_cases": args.param_cases, "params_clients": args.params_clients,
     }
+    if args.param_cases is not None and args.param_cases.strip().lower() == "all":
+        overrides["param_cases"] = ",".join(
+            k for k in doc["param_cases"] if k != "_comment")
     for k, v in overrides.items():
         if v is not None:
             cfg[k] = ([x.strip() for x in v.split(",") if x.strip()]
@@ -394,8 +398,13 @@ def build_config(args):
     if args.all_backends:
         cfg["devices"] = "all"
     if args.devices:
-        cfg["devices"] = ([x.strip() for x in args.devices.split(",")]
-                          if args.devices != "all" else "all")
+        _d = args.devices.strip()
+        cfg["devices"] = ([x.strip() for x in _d.split(",") if x.strip()]
+                          if _d != "all" else "all")
+        # 参数组合阶段沿用同一设备（列表/单个后端），快速验证时不必再单独指定
+        if _d != "all":
+            cfg["_params_devices_override"] = ([x.strip() for x in _d.split(",")
+                                                if x.strip()])
     if args.no_fetch:
         cfg["auto_fetch"] = False
     if args.balanced_languages:
@@ -415,6 +424,12 @@ def build_config(args):
     cfg["param_cases"] = cfg.get("param_cases", [])
     cfg["params_clients"] = cfg.get("params_clients", ["server"])
     cfg["params_devices"] = cfg.get("params_devices", ["auto"])
+    _pd_ov = cfg.pop("_params_devices_override", None)
+    if _pd_ov:
+        cfg["params_devices"] = _pd_ov
+    if args.params_devices:
+        cfg["params_devices"] = [x.strip() for x in args.params_devices.split(",")
+                                 if x.strip()]
     return cfg
 
 
@@ -470,10 +485,21 @@ def resolve_models(cfg, args, backends=None):
     want_large_by_mem = bool(large_specs) and sel is not None and sel >= threshold
     use_large = (not cfg.get("_models_explicit") and want_large_by_mem
                  and not cpu_only)
+    forced_set = (getattr(args, "model_set", None) or "auto").lower()
+    if forced_set in ("small", "default"):
+        use_large = False
+    elif forced_set in ("large", "big"):
+        if not large_specs:
+            raise SystemExit("config.json 未配置 models_large_memory，"
+                             "无法 --model-set large")
+        use_large = True
     cfg["_model_set"] = "large" if use_large else "default"
-    cfg["_model_set_reason"] = ("cpu-only" if (cpu_only and want_large_by_mem
-                                               and not cfg.get("_models_explicit"))
-                                else "")
+    cfg["_model_set_reason"] = (
+        "forced-large" if forced_set in ("large", "big")
+        else "forced-small" if forced_set in ("small", "default")
+        else ("cpu-only" if (cpu_only and want_large_by_mem
+                             and not cfg.get("_models_explicit"))
+              else ""))
     chosen = large_specs if use_large else base_specs
     if args.model:
         want = [x.strip() for x in args.model.split(",") if x.strip()]
@@ -493,10 +519,16 @@ def resolve_models(cfg, args, backends=None):
                            "hf_repo": args.hf_repo or w,
                            "ms_repo": args.ms_repo or w,
                            "enabled": True, "_note": "命令行临时模型"})
-        # 显式点名大模型集中的模型时也进入大模型档（设备矩阵剔除 cpu）
-        if any(sp in large_specs for sp in picked):
-            cfg["_model_set"] = "large"
-            if not cfg.get("_model_set_reason"):
+        # 显式点名大模型集中的模型时也进入大模型档（设备矩阵剔除 cpu）；
+        # --model-set 强制指定优先于按模型名推断
+        if forced_set == "auto":
+            if any(sp in large_specs for sp in picked):
+                cfg["_model_set"] = "large"
+                cfg["_model_set_reason"] = "explicit-model"
+            elif all(any(sp is b for b in base_specs) for sp in picked):
+                # 点名小模型集中的模型时回落到默认档，不沿用按内存选中的大模型档
+                # （否则 devices 矩阵会误把 cpu 剔除）
+                cfg["_model_set"] = "default"
                 cfg["_model_set_reason"] = "explicit-model"
         return picked
     picked = [sp for sp in chosen if sp["enabled"]]
@@ -512,7 +544,8 @@ def reselect_models_for_backends(cfg, args, backends):
     若探测结果只有 CPU 而此前按内存选了大模型集（且未显式 --model /
     profile 显式 models / --model-path），回退到默认小模型集。
     """
-    if args.model or cfg.get("_models_explicit") or cfg.get("_model_path"):
+    if (args.model or cfg.get("_models_explicit") or cfg.get("_model_path")
+            or (getattr(args, "model_set", None) or "auto").lower() != "auto"):
         return False
     if not _cpu_only_backends(backends) or cfg.get("_model_set") != "large":
         return False
@@ -812,11 +845,12 @@ def flag_args(flags, allowed):
 
 
 class ServerSession:
-    HEALTH_KEYS = {"temp": "temperature", "top_k": "top_k", "top_p": "top_p",
-                   "seed": "seed", "spec": "spec",
+    HEALTH_KEYS = {"ctx": "ctx", "temp": "temperature", "top_k": "top_k",
+                   "top_p": "top_p", "seed": "seed", "spec": "spec",
                    "spec_draft_len": "spec_draft_len",
                    "repeat_penalty": "repeat_penalty",
-                   "repeat_last_n": "repeat_last_n"}
+                   "repeat_last_n": "repeat_last_n",
+                   "think": "think", "multimodal": "multimodal"}
 
     def __init__(self, model, flags, device, tag, wait_s=300):
         self.model, self.flags, self.device = str(model), dict(flags), device
@@ -1166,8 +1200,9 @@ def judge_ops(rep, baselines, backends, update, samples=3, model_names=None):
 def base_flags(cfg):
     # 模型基准用引擎默认重复惩罚，避免 greedy 下复读退化；
     # 投机解码需 1.0（rep_on 会关掉 spec），已在 params 的 cli spec case 覆盖。
-    return {"temp": cfg["temp"], "top_k": cfg["top_k"], "top_p": cfg["top_p"],
-            "spec": cfg["spec"], "seed": cfg["seed"], "repeat_penalty": 1.1}
+    return {"ctx": cfg["ctx"], "temp": cfg["temp"], "top_k": cfg["top_k"],
+            "top_p": cfg["top_p"], "spec": cfg["spec"], "seed": cfg["seed"],
+            "repeat_penalty": 1.1}
 
 
 def question_count(cfg, n_total):
@@ -1253,7 +1288,9 @@ def run_model_case(rep, cfg, baselines, mname, model, quant, dev, client,
         bad.append("吞吐 %.2f < %.2f tok/s" % (med, lim["min_decode_tps"]))
     if ratio < lim["min_pass_ratio"]:
         bad.append("通过率 %.2f < %.2f" % (ratio, lim["min_pass_ratio"]))
-    bad.extend(problems[:1])
+        # 组合判据只看吞吐与通过率阈值；单题问题仅在通过率不达标时附作诊断信息，
+        # 否则 min_pass_ratio 形同虚设（任何一题小瑕疵都会整体 FAIL）。
+        bad.extend(problems[:1])
     note = "未校准基线 " if not lim["calibrated"] else ""
     rep.add("model", label, FAIL if bad else PASS,
             note + ("; ".join(bad) if bad else
@@ -1297,6 +1334,7 @@ def run_param_case(rep, cfg, client, dev, case_name, outputs):
         rep.add("params", label, FAIL, "config.json 无该参数组合")
         return
     flags = dict(case["flags"])
+    flags.setdefault("ctx", cfg["ctx"])
     prompt, max_tokens = cfg["params_prompt"], cfg["params_max_tokens"]
     tiny = ROOT / cfg["params_model"]
     if not tiny.is_file():
@@ -1407,6 +1445,12 @@ def main():
                                      ["fetch", "backends", "config"]))
     ap.add_argument("--tier", choices=TIERS, help="单阶段执行时取哪一档的配置")
     ap.add_argument("--only", help="覆盖 profile 的阶段列表，逗号分隔")
+    ap.add_argument("--model-set", choices=("auto", "small", "large"),
+                    dest="model_set", default="auto",
+                    help="强制模型集，覆盖按内存/显存自动二选一：small=只在 "
+                         "models（小模型，如 qwen3.5-4b / gemma4-e2b-it），"
+                         "large=只在 models_large_memory（大模型，如 muse-glimmer / "
+                         "qwen3.8-27b / gemma4-26b）")
     ap.add_argument("--model",
                     help="模型名过滤（逗号分隔或重复给；默认按内存/显存自动选 "
                          "models 或 models_large_memory 列表；name 与 aliases "
@@ -1420,7 +1464,11 @@ def main():
     ap.add_argument("--quant", help="量化矩阵，逗号分隔")
     ap.add_argument("--clients", help="cli,server")
     ap.add_argument("--backends", help="覆盖 lhm-duma-smoke 动态发现结果")
-    ap.add_argument("--devices", help="auto|all|逗号分隔后端，覆盖 profile")
+    ap.add_argument("--devices", help="auto|all|逗号分隔后端，覆盖 profile；"
+                                      "同时作为 params 阶段的设备")
+    ap.add_argument("--params-devices",
+                    help="参数组合阶段设备，逗号分隔，覆盖 params_devices"
+                         "（默认沿用 --devices，否则用 profile 的 params_devices）")
     ap.add_argument("--all-backends", action="store_true", help="等价于 --devices all")
     ap.add_argument("--questions", help="题数（正整数）或 all 表示题集全量")
     ap.add_argument("--max-tokens", dest="max_tokens", type=int)

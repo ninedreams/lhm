@@ -36,7 +36,7 @@ e2e
 - macOS（arm64 可直接测 Metal）、CMake ≥ 3.16、AppleClang ≥ 14、Python 3（仅标准库）。
 - git 子模块已拉取（googletest 等），见 `docs/build.md`。
 - 需要自动下载模型时安装 `huggingface_hub` 与 `modelscope`（提供 `hf` / `modelscope` CLI）；本机实测 `/Users/mac/env-python312/bin` 下可用。
-- 基准模型：配置成列表并按本机内存/显存自动二选一（`ci/config.json`）：内存与显存均 `< memory_threshold_gb`（默认 24G，按 `max(RAM, VRAM)` 判定，macOS 统一内存按 RAM）**或设备探测到的后端只有 `cpu`（无加速器，不论内存多大）**，用 `models`（默认 `qwen3.5-4b` + `gemma4-e2b-it`，2B 级别名 `gemma4-2b`）；内存或显存任一 `>= 24G` 且存在加速器后端（metal/cuda）用 `models_large_memory`（`muse-glimmer-1.5-30b`、`qwen3.8-27b`、`gemma4-26b-a4b-it`）。**大模型档强制剔除 `cpu`**：即使 profile 的 `devices` 列表或 `--devices` 里写了 `cpu`，也只跑 `metal`/`cuda`（大模型 CPU 推理太慢，无意义）。量化文件放 `~/.lhm/models/`，若已手工备好可完全离线运行；没备好权重的模型整组记 SKIP，不影响其它模型。`--memory-gb` 可覆盖探测值，`--model` 可点名任一模型集里的模型。
+- 基准模型：配置成列表并按本机内存/显存自动二选一（`ci/config.json`）：内存与显存均 `< memory_threshold_gb`（默认 24G，按 `max(RAM, VRAM)` 判定，macOS 统一内存按 RAM）**或设备探测到的后端只有 `cpu`（无加速器，不论内存多大）**，用 `models`（默认 `qwen3.5-4b` + `gemma4-e2b-it`，2B 级别名 `gemma4-2b`）；内存或显存任一 `>= 24G` 且存在加速器后端（metal/cuda）用 `models_large_memory`（`muse-glimmer-1.5-30b`、`qwen3.8-27b`、`gemma4-26b-a4b-it`）。**大模型档强制剔除 `cpu`**：即使 profile 的 `devices` 列表或 `--devices` 里写了 `cpu`，也只跑 `metal`/`cuda`（大模型 CPU 推理太慢，无意义）。量化文件放 `~/.lhm/models/`，若已手工备好可完全离线运行；没备好权重的模型整组记 SKIP，不影响其它模型。`--memory-gb` 可覆盖探测值，`--model-set small|large` 可强制模型集（`forced-small` / `forced-large`），`--model` 可点名任一模型集里的模型。
 
 首次运行不需要预先 `cmake`：`ci.py` 的 `build` 阶段会自行 configure。
 
@@ -71,10 +71,10 @@ python3 ci/ci.py fetch --quant q6_k_m
 | 档 | stages | clients | quants | devices | questions | param_cases | ops |
 |---|---|---|---|---|---|---|---|
 | `base` | build, model | cli | q4_k_m | auto | 2 | 无 | 否 |
-| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal | 5 | 3 个 | 否 |
-| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal | 10（7 中 3 英） | 5 个 | 是 |
-| `high` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m, q8_0, q4_0 | cuda, metal, cpu | 20（13 中 7 英） | 7 个 | 是 |
-| `full` | build, ops, model, params | cli, server | 9 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 10 个 | 是 |
+| `fast` | build, model, params | cli, server | q4_k_m | cuda, metal | 5 | 4 个 | 否 |
+| `mid` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m | cuda, metal | 10（7 中 3 英） | 10 个 | 是 |
+| `high` | build, ops, model, params | cli, server | q4_k_m, q5_k_m, q6_k_m, q8_0, q4_0 | cuda, metal, cpu | 20（13 中 7 英） | 16 个 | 是 |
+| `full` | build, ops, model, params | cli, server | 9 种 | cuda, metal, cpu | `all`（题集全量，当前 30） | 19 个 | 是 |
 
 full 的 9 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6_k_s, q8_k`。
 
@@ -85,10 +85,10 @@ full 的 9 种量化：`q2_k_m, q3_k_m, q4_k_m, q5_k_m, q6_k_m, q8_0, q4_k_s, q6
 | 档 | model cases | params cases | 说明 |
 |---|---|---|---|
 | base | 1 | 0 | 2 题（`devices=auto`） |
-| fast | 8 | 6 | 5 题（cuda、metal 两种设备；params 跑 3 个 case） |
-| mid | 24 | 10 | 每题 10 个问题（cuda、metal 两种设备；params 跑 5 个 case） |
-| high | 60 | 14 | 每题 20 个问题（cuda、metal、cpu 三种设备；params 跑 7 个 case） |
-| full | 108 | 20 | 每题 30 个问题（cuda、metal、cpu 三种设备） |
+| fast | 8 | 26 | 5 题（cuda、metal 两种设备；params 跑 4 个 case） |
+| mid | 24 | 28 | 每题 10 个问题（cuda、metal 两种设备；params 跑 10 个 case） |
+| high | 60 | 32 | 每题 20 个问题（cuda、metal、cpu 三种设备；params 跑 16 个 case） |
+| full | 108 | 38 | 每题 30 个问题（cuda、metal、cpu 三种设备；params 跑 19 个 case） |
 
 `--dry-run` 输出示例（mid）：
 
@@ -228,7 +228,7 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 - `quality_issues` 内联三件套：`check_garbled`（U+FFFD / 控制字符 / mojibake）、`check_repetition`（同一行重复 ≥3 次、16 字片段循环 ≥4 次；Markdown 结构行与仅字段名的标签行如 `- **时间复杂度**：` 不计入同一行统计）、`check_truncation`（`finish_reason=length`，或达到 `max_tokens` 且结尾无收尾标点）。语义与原 `tests/scripts/run_model_test.py` 一致，**已内联，不依赖该脚本**。
 - 单题耗时 ≤ `max_question_secs`。
 
-组合判据：`median(tps) ≥ min_decode_tps`、`通过率 ≥ min_pass_ratio`；未校准的基线会在说明里标注「未校准基线」。限值来源见 §7.2。
+组合判据：`median(tps) ≥ min_decode_tps`、`通过率 ≥ min_pass_ratio`；未校准的基线会在说明里标注「未校准基线」。单题质量问题不单独一票否决，只要通过率仍达阈值即组合通过（problems 仅在通过率不达标时作为诊断信息附带）。限值来源见 §7.2。
 
 **取题**：`ci/questions_bench.json` 为纯字符串数组。`questions` 支持正整数或 `all`（题集全量，新增题目自动纳入）；`balanced_languages: true` 时按中英文比例配额（`str.isascii()` 分区），否则取前 n 题。题数超过题集时记 WARN 并按题集上限运行。可用 `--balanced-languages` 给任意档临时开启。
 
@@ -236,7 +236,7 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 
 ### 6.4 params — 参数组合
 
-验证 `temp / top_k / top_p / spec / spec_draft_len / multimodal` 的组合。这些是**启动期 flags**，所以每个 case 都要独立起进程：
+验证 `temp / top_k / top_p / spec / spec_draft_len / think / multimodal` 的组合。这些是**启动期 flags**，所以每个 case 都要独立起进程：
 
 - fixture 固定为 `tests/tiny_e2e/tiny.lmf`（随机权重微型模型），提示词 `hello world`，`max_tokens=24`。
 - 每个 case 在**同一 flags 下重启两次**，断言两次输出逐字一致（seed 在 `Engine::load` 时初始化）。
@@ -244,7 +244,7 @@ golden；`ops` best-of-3 的 12 项门槛用于卡住合并后的 CPU 参考算�
 - `same_as`：输出必须与参照 case 逐字一致（例如 `spec_once` / `topk1_argmax` 参照 `greedy_base`）。
 - 只校验输出可解码（乱码、非字符串、生成 0 token）；截断/复读判据留给真实模型的 model 阶段。
 
-内置 10 个 case（见 `config.json:param_cases`）：`greedy_base`、`spec_once`、`multimodal`（`-multimodal=true`，输出须与 `greedy_base` 等价）、`greedy_spec_draft8`、`spec_stochastic`、`sampling_low/mid/high`（三档采样）、`nucleus_tight`、`topk1_argmax`。mid 跑 `greedy_base, spec_once, sampling_low, sampling_mid, multimodal`（5 个），high 跑 7 个（mid 的 5 个加 `greedy_spec_draft8, spec_stochastic`），full 跑全部 10 个。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）。
+内置 19 个 case（见 `config.json:param_cases`），按四条轴组合覆盖：投机解码（spec）、采样（`sampling_low/mid/high`、`nucleus_tight`、`topk1_argmax`）、think 模式、multimodal 模式。基础单轴：`greedy_base`、`spec_once`、`greedy_spec_draft8`、`spec_stochastic`、`multimodal`（`-multimodal=true`，输出须与 `greedy_base` 等价）、`think_greedy`（`-think=true`）、各采样档。组合轴：`think_multimodal`（= `think_greedy`）、`spec_multimodal`（= `greedy_base`）、`spec_think`、`spec_think_multimodal`（= `spec_think`）、`sampling_think`、`sampling_multimodal`（= `sampling_mid`）、`sampling_think_multimodal`（= `sampling_think`）、`spec_sampling_think_multimodal`（四轴全开，spec 强制 greedy 忽略采样，= `spec_think_multimodal`）。fast 只跑 4 个（四个轴各取一：`greedy_base`、`spec_once`、`multimodal`、`think_greedy`）；mid 跑 10 个（fast 4 个 + `spec_multimodal`、`think_multimodal`、`spec_think`、`spec_think_multimodal` 组合与 `sampling_mid`、`spec_sampling_think_multimodal`）；high 跑 16 个（再加 `greedy_spec_draft8`、`spec_stochastic`、`sampling_low`、`sampling_think`、`sampling_multimodal`、`sampling_think_multimodal`）；full 跑全部 19 个。参数组合默认只在 `auto` 设备跑（`params_devices` 可配）；server 侧 `/health.params` 额外校验 `ctx` / `think` / `multimodal` 快照。
 
 server 与 cli 均支持 `-repeat_penalty` / `-repeat_last_n` 并下发
 `SampleParams`；`-spec` 默认 `false`，设为 `true` 时强制开启投机解码并
@@ -272,6 +272,7 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 | `hf_probe_secs` | 3 | HF API 探测超时（逐模型探测） |
 | `models_dir` | `~/.lhm/models` | 量化模型、f16 源、下载源目录 |
 | `questions_file` | `ci/questions_bench.json` | 题集（相对仓库根或绝对路径） |
+| `ctx` | 8096 | 固定上下文长度（下发 `-ctx`，不传则引擎按内存自适应 fit_ctx；默认约 8K 可减少 KV cache 内存占用） |
 | `temp` / `top_k` / `top_p` / `seed` / `spec` | 0 / 0 / 1.0 / 42 / false | 模型基准的默认 flags |
 | `allow_quantize` | true | 缺量化模型时从 f16 现场生成 |
 | `auto_fetch` | true | 缺 f16 时自动下载并转换 |
@@ -309,13 +310,13 @@ spec_accepted` 分统计经 `/health.last_stats` 透传，可断言 draft/verify
 
 - `tolerance`：`ops_headroom_pct=25`、`model_headroom_pct=20`，仅 `--update-baseline` 校准时用。
 - `ops[backend][metric]`：`direction` + `limit`，可选 `measured`（校准时写入）。单位在指标名后缀： `_ms` 视为 `at_most`，其余视为 `at_least`。
-- `model.default`：`min_decode_tps=1.0`、`max_question_secs=600`、`min_pass_ratio=0.6`、`max_tokens=256`。
-- `model.backends.<name>`：覆盖 default，当前 cpu（1.0 tok/s / 600s / 256）、metal（4.0 / 240 / 384）、cuda（15.0 / 90 / 384）。
+- `model.default`：`min_decode_tps=1.0`、`max_question_secs=600`、`min_pass_ratio=0.6`、`max_tokens=512`。
+- `model.backends.<name>`：覆盖 default，当前 cpu（1.0 tok/s / 600s / 512）、metal（4.0 / 240 / 512）、cuda（15.0 / 90 / 512）。
 - `model.quant_tps_factor.<quant>`：吞吐门槛系数，例如 q6_k_m=0.7、q2_k_m=1.6。
-- `model.per_model.<name>`：按模型的额外门槛覆盖（`default` / `backends`），用于 4B 与 2B 差别过大时单独设限；当前为 gemma4-e2b-it（max_tokens=1024）、gemma4-26b-a4b-it（max_tokens=1024，长回答 512 会被截断）与 muse-glimmer-1.5-30b（max_tokens=1024、cpu max_question_secs=1200）。
-- `model.calibrated[模型名][backend][quant]`：实测固化值，`min_decode_tps` / `measured_median_tps` / `calibrated`。**按模型分层**——4B 与 2B 的 tok/s 不在一个量级，混用会让小模型的实测值把大模型的门槛拉歪。
+- `model.per_model.<name>`：按模型的额外门槛覆盖（`default` / `backends`），用于不同尺寸模型输出长度差别大时单独设限；当前为 gemma4-e2b-it（max_tokens=1024）与三个大模型 muse-glimmer-1.5-30b / qwen3.8-27b / gemma4-26b-a4b-it（max_tokens=3072，大模型输出更长、muse 的 think 思考段还占用生成 token；muse 另有 cpu max_question_secs=1200）。
+- `model.calibrated[模型名][backend][quant]`：实测固化值，`min_decode_tps` / `measured_median_tps` / `calibrated`。**按模型分层**——4B 与 2B 的 tok/s 不在一个量级，混用会让小模型的实测值把大模型的门槛拉歪。校准命令示例：`python3 ci/ci.py model --tier mid --model muse-glimmer,qwen3.8,gemma4-26b --quant q4_k_m --clients cli --devices metal --update-baseline`。
 
-限值优先级：`calibrated[模型][后端][量化]` > `per_model` > `default × 后端覆盖 × 量化系数`。即先按后端与量化估算，再被实测校准值整体覆盖。当前已校准 `qwen3.5-4b` 的 `metal/q4_k_m=6.39`、`metal/q6_k_m=1.36`；`gemma4-e2b-it` 尚未校准（走估算值，首轮 `--update-baseline` 后落盘）。旧版扁平结构（`calibrated[backend][quant]`）在读取时自动迁移到列表第一个模型名下，无需手工改历史提交。
+限值优先级：`calibrated[模型][后端][量化]` > `per_model` > `default × 后端覆盖 × 量化系数`。即先按后端与量化估算，再被实测校准值整体覆盖。当前已校准（均为 `metal` / `q4_k_m`，另 `qwen3.5-4b` 还有 `q6_k_m`）：`qwen3.5-4b`=6.39、`gemma4-e2b-it`=8.33、`muse-glimmer-1.5-30b`=12.02、`qwen3.8-27b`=13.62、`gemma4-26b-a4b-it`=36.2（`min_decode_tps`，取实测 median 留 20% 余量）；`qwen3.5-4b` 的 `metal/q6_k_m=1.36`。旧版扁平结构（`calibrated[backend][quant]`）在读取时自动迁移到列表第一个模型名下，无需手工改历史提交。
 
 ### 7.3 题集
 
@@ -360,18 +361,20 @@ hf_reachable(3s, 该模型 hf_repo) ── 通 ─→ hf download --local-dir ~/
 | `--only a,b` | 覆盖 profile 的阶段列表 |
 | `--dry-run` | 只打印矩阵 |
 | `--profile NAME` / `LHM_CI_PROFILE` | 报告里的 profile 标签 |
-| `--model NAME[,NAME]` | 模型名过滤（默认按设备与内存/显存自动选 `models` 或 `models_large_memory`；设备只有 cpu 时始终用 `models`）；可点名任一模型集里的 name/alias；点名大模型集中的模型会进入大模型档（不跑 cpu）；未在列表里的名字按临时实验处理，文件为 `<name>-<quant>.lmf` |
+| `--model-set auto\|small\|large` | **强制模型集**，覆盖按内存/显存自动二选一：`small` 只在 `models`（小模型 `qwen3.5-4b` / `gemma4-e2b-it`），`large` 只在 `models_large_memory`（大模型 `muse-glimmer-1.5-30b` / `qwen3.8-27b` / `gemma4-26b-a4b-it`）。矩阵打印为 `model_set=default(forced-small)` / `large(forced-large)`；`large` 仍强制剔除 `cpu` |
+| `--model NAME[,NAME]` | 模型名过滤（默认按设备与内存/显存自动选 `models` 或 `models_large_memory`；设备只有 cpu 时始终用 `models`）；可点名任一模型集里的 name/alias；点名大模型集中的模型会进入大模型档（不跑 cpu），点名小模型集中的模型回落到默认档（不沿用自动选中的大模型档）；未在列表里的名字按临时实验处理，文件为 `<name>-<quant>.lmf` |
 | `--memory-gb N` | 覆盖探测到的可用内存/显存（GiB），用于模型集选择（本地模拟档位） |
 | `--model-path PATH` | 直接指定 .lmf（只能与单个模型搭配） |
 | `--quant q4_k_m,q6_k_m` | 量化矩阵 |
 | `--clients cli,server` | 模型矩阵客户端 |
-| `--devices auto\|all\|cpu,metal` | 模型矩阵设备 |
+| `--devices auto\|all\|cpu,metal` | 模型矩阵设备（覆盖 profile）；给具体后端时**同时作为 params 阶段设备**（`params_devices` 跟随），快速验证不必另配 |
+| `--params-devices cpu,metal` | 参数组合阶段设备，覆盖 `params_devices`（优先级高于 `--devices`） |
 | `--all-backends` | 等价于 `--devices all` |
 | `--backends cpu,metal` | 覆盖 `detect_backends()` 结果 |
 | `--questions N\|all` | 题数；非法值直接报错 |
 | `--balanced-languages` | 取题按中英文比例配额 |
 | `--questions-file PATH` | 自定义题集 |
-| `--param-cases a,b` | 只跑指定参数组合 |
+| `--param-cases a,b\|all` | 只跑指定参数组合；`all` 展开为 `config.json:param_cases` 全部 case |
 | `--params-clients cli,server` | 参数组合的客户端 |
 | `--max-tokens N` | 保留参数，当前不影响 model 阶段（见 §7.1） |
 | `--models-dir PATH` | 量化模型目录 |
@@ -393,6 +396,10 @@ python3 ci/ci.py model --tier mid --quant q4_k_m --clients cli --devices metal -
 
 # 只验证投机解码与采样组合
 python3 ci/ci.py params --tier full --param-cases spec_once,spec_stochastic,sampling_high
+# 快速验证全部参数组合（强制小模型档 + 只跑 metal，避免 CPU 拖慢）：
+python3 ci/ci.py params --tier fast --param-cases all --devices metal --model-set small
+# 强制大模型集 + metal 跑整档 fast（覆盖配置里的自动模型集与设备矩阵）：
+python3 ci/ci.py fast --model-set large --devices metal
 
 # 算子性能波动，加大采样次数
 python3 ci/ci.py ops --tier mid --ops-samples 5
