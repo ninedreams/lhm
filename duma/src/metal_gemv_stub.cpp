@@ -42,6 +42,27 @@ bool gemm_dtype(uint32_t, const uint8_t*, const float*, float*,
     return false;
 }
 
+bool gemv_mt_dtype(uint32_t, const uint8_t*, const float*, float*,
+                   uint32_t, uint32_t, uint32_t) {
+    return false;
+}
+
+bool dyn_conv_fused(const float*, const float*, const float*, float*,
+                    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                    uint32_t) {
+    return false;
+}
+bool qk_norm_rope(float*, const float*, const float*, uint32_t, uint32_t,
+                  uint32_t, uint32_t, float) {
+    return false;
+}
+bool dflash_bidir_attn(const float*, const float*, const float*,
+                       const float*, const float*, float*, uint32_t,
+                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                       int64_t, int64_t, int64_t, int32_t, float) {
+    return false;
+}
+
 void flush() {}
 void begin_batch() {}
 void end_batch() {}
