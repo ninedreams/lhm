@@ -37,6 +37,9 @@ DEFINE_string(dtype, "auto",
               "未量化张量的 dtype: auto | f32 | f16 | bf16 | fp8");
 DEFINE_uint64(max_mem_mb, 4096,
               "单张量处理的内存预算（MB），超过则分块流式转换");
+DEFINE_string(assistant, "",
+              "Muse Glimmer DFlash2 drafter 目录（MuseGlimmerAssistantModel）："
+              "权重以 assistant.* 前缀并入 lmf，供 -spec_type dflash2 使用");
 
 int main(int argc, char** argv) {
     gflags::ParseCommandLineFlags(&argc, &argv, true);
@@ -44,7 +47,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: lhm-safetensors-quantize <model_dir> <out.lmf> "
                      "-q <policy> [-min_elems N] [-keep a,b] [-strict] "
-                     "[-dtype auto|f32|f16|bf16|fp8] [-max_mem_mb N]\n");
+                     "[-dtype auto|f32|f16|bf16|fp8] [-max_mem_mb N] "
+                     "[-assistant <drafter_dir>]\n");
         return 1;
     }
     if (FLAGS_q == "f16" || FLAGS_q == "bf16" || FLAGS_q == "fp8") {
@@ -72,6 +76,7 @@ int main(int argc, char** argv) {
     opts.quant.min_elems = FLAGS_min_elems;
     opts.quant.keep = FLAGS_keep;
     opts.quant.strict = FLAGS_strict;
+    opts.assistant_dir = FLAGS_assistant;
 
     const std::string model_dir = argv[1];
     const std::string out_path  = argv[2];

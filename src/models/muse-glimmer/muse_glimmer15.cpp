@@ -14,9 +14,13 @@
 #include "duma/reference_ops.h"
 #include "graph/graph_ir.h"
 #include "kernels/kernel_caps.h"
+#include "kernels/fused_backend.h"
+#include "kernels/kernel_call.h"
 #include "models/ops/ops.h"
+#include "models/ops/ext_ops.h"
 #include "models/muse-glimmer/muse_glimmer15.h"
 #include "models/muse-glimmer/muse_glimmer_mm.h"
+#include "models/muse-glimmer/muse_glimmer_spec.h"
 
 namespace lhm {
 
@@ -48,6 +52,10 @@ ModelConfig MuseGlimmer::parse_config(const LmfReader& lmf) const {
     // 多模态配置（vision.* / processor_config.json 资产）
     if (!mm_) mm_ = std::make_unique<MM>();
     mm_->parse_config(lmf, c.hidden_size);
+    // DFlash2 drafter 配置（assistant.*；无 drafter 时 c.assistant.present
+    // 保持 false，投机钩子不启用）
+    if (!spec_) spec_ = std::make_unique<Spec>();
+    spec_->parse_config(lmf, c);
     return c;
 }
 
@@ -142,6 +150,11 @@ bool MuseGlimmer::init(const ModelConfig& cfg, const std::string& backend) {
              "hidden={} heads={}/{} head_dim={} inter={} window={}",
              nL, n_full, nL - n_full, H, nh, nk, hd, c.intermediate_size,
              c.sliding_window);
+    // DFlash2 drafter（lmf 带 assistant.* 时启用：草稿 KV + RoPE 表）
+    if (c.assistant.present) {
+        if (!spec_) spec_ = std::make_unique<Spec>();
+        if (!spec_->init(c, backend)) return false;
+    }
     // 多模态能力声明（-multimodal 且 lmf 带视觉塔时启用）
     configure_media_caps();
     return true;
@@ -265,6 +278,16 @@ bool MuseGlimmer::load_weights(const LmfReader& lmf) {
                  mm_->has_vision);
     }
 
+    // ---- DFlash2 drafter 权重（assistant.*；带配置必须带权重）----------
+    if (cfg_.assistant.present) {
+        if (!spec_) spec_ = std::make_unique<Spec>();
+        if (spec_->layers.empty() && !spec_->init(cfg_, "")) return false;
+        if (!spec_->load_weights(lmf, *this)) {
+            LHM_ERROR("muse_glimmer: drafter (assistant.*) 权重加载失败");
+            return false;
+        }
+    }
+
     build_compute_graph();
     if (!graph_ready_) {
         LHM_ERROR("muse_glimmer::load_weights: 计算图构建失败");
@@ -294,7 +317,8 @@ bool MuseGlimmer::load_weights(const LmfReader& lmf) {
 void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                              int& fnorm_slot, int& logits_slot, int bn,
                              const float* rope_batch,
-                             const float* rope_none_batch, bool fast_batch) {
+                             const float* rope_none_batch, bool fast_batch,
+                             std::vector<int>* cap_slots) {
     const ModelConfig& c = cfg_;
     const int H    = c.hidden_size;
     const int nL   = c.n_layers;
@@ -304,6 +328,20 @@ void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
     // 一次推进的 token 数：nt==1 走单 token 语义（Gemv/Gemv2），nt>1 走
     // 批量（槽位按 token 行连续、投影走 Gemm）。
     const int nt = bn > 0 ? bn : 1;
+
+    // 目标层特征捕获映射：层号 -> target_layers 条目序号
+    std::vector<int> cap_of_layer;
+    if (cap_slots) {
+        cap_slots->assign(c.assistant.target_layers.size(), -1);
+        cap_of_layer.assign((size_t)nL, -1);
+        for (int j = 0; j < (int)c.assistant.target_layers.size(); ++j) {
+            const int tl = c.assistant.target_layers[(size_t)j];
+            // 参考语义（dflash extract_context_feature，offset=1）：特征 =
+            // 目标层 tl 的输出 = 层 tl+1 的入口残差流。
+            const int cl = tl + 1;
+            if (cl >= 0 && cl < nL) cap_of_layer[(size_t)cl] = j;
+        }
+    }
 
     auto emit = [&](OpType op, std::vector<int> in, std::vector<int> out,
                     Attrs a, StateRef st = {}) {
@@ -352,6 +390,18 @@ void MuseGlimmer::emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
         const int kv_dim = L.kv_dim;
         const int I      = L.inter;
         const int lhalf  = hd / 2;
+
+        // ---- 目标层输入特征捕获（DFlash2 出口）--------------------------
+        // 在层入口（残差流进入本层前）拷贝 x 到持久槽位。
+        if (!cap_of_layer.empty() && cap_of_layer[(size_t)li] >= 0) {
+            const int j = cap_of_layer[(size_t)li];
+            const int cs = b.alloc((size_t)H * nt);
+            ext::CaptureParams cp;
+            cp.rows = nt;
+            cp.elems = H;
+            b.add_extension(ext::kExtCapture, {x}, {cs}, &cp);
+            (*cap_slots)[(size_t)j] = cs;
+        }
 
         // ---- pre-attention norm（plus_one=(1+w)）----------------------
         int h = b.alloc((size_t)H * nt);
@@ -458,6 +508,9 @@ namespace lhm {
 // ---------------------------------------------------------------------------
 void MuseGlimmer::build_compute_graph() {
     graph_ready_ = false;
+    // drafter 就绪时三张图都带目标层特征捕获节点（DFlash2 出口）
+    const bool want_cap = cfg_.assistant.present && spec_ &&
+                          !spec_->layers.empty();
 
     // decode 图（层堆栈 + final norm + LMHead）
     {
@@ -465,7 +518,8 @@ void MuseGlimmer::build_compute_graph() {
         g.clear();
         GraphBuilder b(g);
         int x = -1, fn = -1, lg = -1;
-        emit_stack(b, /*with_lmhead=*/true, x, fn, lg);
+        emit_stack(b, /*with_lmhead=*/true, x, fn, lg, 1, nullptr, nullptr,
+                   false, want_cap ? &decode_cap_slots_ : nullptr);
         if (!b.finalize(false)) {
             LHM_ERROR("muse_glimmer: decode 图 finalize 失败: {}", b.error());
             return;
@@ -482,7 +536,8 @@ void MuseGlimmer::build_compute_graph() {
         g.clear();
         GraphBuilder b(g);
         int x = -1, fn = -1, lg = -1;
-        emit_stack(b, /*with_lmhead=*/false, x, fn, lg);
+        emit_stack(b, /*with_lmhead=*/false, x, fn, lg, 1, nullptr, nullptr,
+                   false, want_cap ? &body_cap_slots_ : nullptr);
         if (!b.finalize(false)) {
             LHM_ERROR("muse_glimmer: body 图 finalize 失败: {}", b.error());
             return;
@@ -550,8 +605,11 @@ bool MuseGlimmer::build_batch_graph(int m) {
     g.clear();
     GraphBuilder b(g);
     int x = -1, fn = -1, lg = -1;
+    const bool want_cap = cfg_.assistant.present && spec_ &&
+                          !spec_->layers.empty();
     emit_stack(b, /*with_lmhead=*/false, x, fn, lg, m, batch_rope_.data(),
-               batch_rope_none_.data(), /*fast_batch=*/true);
+               batch_rope_none_.data(), /*fast_batch=*/true,
+               want_cap ? &batch_cap_slots_ : nullptr);
     if (!b.finalize(false)) {
         LHM_ERROR("muse_glimmer: batch_graph finalize 失败 (m={}): {}", m,
                   b.error());
@@ -569,6 +627,31 @@ bool MuseGlimmer::build_batch_graph(int m) {
     LHM_INFO("muse_glimmer: batch_graph 批量 prefill 图就绪 (m={}, {} 节点 / "
              "{} 槽)", m, g.num_nodes(), g.pool().num_slots());
     return batch_ready_;
+}
+
+// ---------------------------------------------------------------------------
+// 目标层特征捕获（DFlash2 出口）：图执行后读 Capture 槽位，token-major
+// [t][j][H] 追加到 layer_inputs_。forward/forward_all 入口清空累积。
+// ---------------------------------------------------------------------------
+void MuseGlimmer::add_capture_rows(ComputeGraph& g,
+                                      const std::vector<int>& slots,
+                                      int rows) {
+    if (slots.empty() || rows <= 0) return;
+    const int J = (int)slots.size();
+    const int H = cfg_.hidden_size;
+    for (int j = 0; j < J; ++j)
+        if (slots[(size_t)j] < 0) return;   // 捕获图未就绪，跳过
+    const size_t base = layer_inputs_.size();
+    layer_inputs_.resize(base + (size_t)rows * (size_t)J * (size_t)H);
+    for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < J; ++j) {
+            const float* src =
+                g.pool().ptr(slots[(size_t)j]) + (size_t)r * (size_t)H;
+            float* dst = layer_inputs_.data() + base +
+                         ((size_t)r * (size_t)J + (size_t)j) * (size_t)H;
+            std::memcpy(dst, src, sizeof(float) * (size_t)H);
+        }
+    }
 }
 
 bool MuseGlimmer::graph_forward_batch(const std::vector<int>& tokens, int t0,
@@ -607,6 +690,7 @@ bool MuseGlimmer::graph_forward_batch(const std::vector<int>& tokens, int t0,
                   (int)host_kind_);
         return false;
     }
+    add_capture_rows(batch_graph_, batch_cap_slots_, m);
     return true;
 }
 
@@ -654,6 +738,7 @@ bool MuseGlimmer::graph_forward(int token, int pos, float* logits,
                   (int)host_kind_);
         return false;
     }
+    add_capture_rows(g, logits ? decode_cap_slots_ : body_cap_slots_, 1);
     if (!logits && fnorm_out) {
         std::memcpy(fnorm_out, g.pool().ptr(body_fnorm_slot_),
                     sizeof(float) * (size_t)c.hidden_size);
@@ -669,6 +754,8 @@ std::vector<float> MuseGlimmer::forward(const std::vector<int>& tokens,
               host_kind_ == duma::BackendKind::Metal ? "metal" : "cpu");
     // 多模态注入状态复位（span 相对本次 tokens 下标）
     reset_emb_cursor();
+    // 目标层特征捕获复位：layer_inputs_ 只保留本次 forward 的 token
+    layer_inputs_.clear();
     const bool has_emb = !pending_emb_.empty();
     // 批量 prefill：前缀 token 按组走批量层栈图（投影走 Gemm，Metal 可走
     // half-MMA 快速路径摊薄权重读取），末 token 仍走 decode 图算 logits。
@@ -736,10 +823,81 @@ std::vector<float> MuseGlimmer::forward_all(const std::vector<int>& tokens,
     }
     LHM_DEBUG("muse_glimmer::forward_all: verify {} tokens @ pos {} "
               "(n_last={})", n, pos, n_last);
+    // 目标层特征捕获复位：layer_inputs_ 只保留本次 forward_all 的 token
+    layer_inputs_.clear();
 
-    // 逐 token 走 body 图推进 KV cache；尾部 n_last 个 token 的 final-norm
-    // 行攒成 (n_last, H) 后由批量尾图一次投影（摊薄反量化）。
     const int first = n - n_last;
+    const int V = c.vocab_size, H = c.hidden_size;
+    // 投机 verify 快速路径：层栈一次走批量图（n 行共享权重读取），
+    // LMHead 在 Metal 上优先用多 token 内核一次投影（fp32 累加，4.2ms vs
+    // 逐行 gemv 11ms），失败回退逐行精确 Metal gemv 一批提交。padding 到
+    // 4 的倍数使 draft 长度微调时复用同一张批量图。
+    // padding 行写入的尾部 KV 位置在未来会被 committed token 覆写，因果掩码
+    // 屏蔽未提交位置；layer_inputs_ 前 n 行即本批候选的真实特征。
+    const int m_pad = std::min(kBatchMax, ((n + 3) / 4) * 4);
+    if (batch_exec_ && n <= kBatchMax && pos >= 0 &&
+        pos + m_pad <= c.max_ctx &&
+        build_batch_graph(m_pad)) {
+        std::vector<int> toks(tokens.begin(), tokens.begin() + n);
+        toks.resize((size_t)m_pad, tokens.back());
+        if (!graph_forward_batch(toks, 0, m_pad, pos, nullptr)) {
+            LHM_ERROR("muse_glimmer::forward_all: 批量 verify 层栈失败 @pos {}",
+                      pos);
+            return {};
+        }
+        const float* bfn = batch_graph_.pool().ptr(batch_fnorm_slot_);
+        if (!bfn) return {};
+        if (host_kind_ == duma::BackendKind::Metal) {
+            if ((int64_t)verify_x_.size() < (int64_t)n_last * H)
+                verify_x_.assign((size_t)n_last * H, 0.f);
+            if ((int64_t)verify_y_.size() < (int64_t)n_last * V)
+                verify_y_.assign((size_t)n_last * V, 0.f);
+            std::memcpy(verify_x_.data(), bfn + (size_t)first * H,
+                        sizeof(float) * (size_t)n_last * H);
+            kernels::Call gc;
+            gc.backend = host_kind_;
+            gc.host = this;
+            if (n_last >= 2 &&
+                kernels::gemm_route(gc, lm_head_, verify_x_.data(), n_last,
+                                    verify_y_.data(), /*fast=*/true)) {
+                // 已走多 token 内核
+            } else {
+                kernels::begin_projection_batch();
+                for (int r = 0; r < n_last; ++r)
+                    kernels::gemv_route(
+                        gc, lm_head_, verify_x_.data() + (size_t)r * H,
+                        verify_y_.data() + (size_t)r * V);
+                kernels::end_projection_batch();
+            }
+            logits.resize((size_t)n_last * V);
+            const float mult = (float)c.output_multiplier;
+            const float cap = (float)c.final_logit_softcapping;
+            const float* yp = verify_y_.data();
+            float* lg = logits.data();
+            parallel_for((int64_t)n_last * V, 65536,
+                         [&](int64_t i0, int64_t i1) {
+                for (int64_t i = i0; i < i1; ++i)
+                    lg[i] = duma::ref::softcap(yp[i] * mult, cap);
+            });
+            return logits;
+        }
+        std::vector<float> fnorms((size_t)n_last * H);
+        std::memcpy(fnorms.data(), bfn + (size_t)first * H,
+                    sizeof(float) * (size_t)n_last * H);
+        logits.resize((size_t)n_last * V);
+        ExecContext tctx;
+        tctx.rope_cos = rope_.cos();
+        tctx.rope_sin = rope_.sin();
+        if (!tail_.run(fnorms.data(), n_last, logits.data(), tctx,
+                       &graph_dev_failed_)) {
+            LHM_ERROR("muse_glimmer::forward_all: 批量 LMHead 尾图失败");
+            return {};
+        }
+        return logits;
+    }
+
+    // 回退路径：逐 token 走 body 图推进 KV cache；尾部 n_last 个 token 的
+    // final-norm 行攒成 (n_last, H) 后由批量尾图一次投影。
     std::vector<float> fnorms((size_t)n_last * c.hidden_size);
     for (int t = 0; t < n; ++t) {
         const int rel = t - first;
@@ -770,6 +928,14 @@ bool MuseGlimmer::supports_speculative() const {
         !body_exec_->plan_ready())
         return false;
     return snapshot_safe_all(body_graph_, host_kind_);
+}
+
+// ---------------------------------------------------------------------------
+// L2 投机钩子（DFlash2）：lmf 带 assistant.* 且权重加载成功时提供
+// ---------------------------------------------------------------------------
+spec::ModelHooks* MuseGlimmer::spec_hooks() {
+    if (!spec_) return nullptr;
+    return spec_->hooks.get();   // 未加载时为 nullptr（钩子不可用）
 }
 
 // ---------------------------------------------------------------------------
@@ -844,14 +1010,23 @@ int64_t MuseGlimmer::runtime_memory() const {
     bytes += (int64_t)rope_.bytes() +
              f32bytes(rope_cos_none_) + f32bytes(rope_sin_none_) +
              f32bytes(batch_rope_) + f32bytes(batch_rope_none_);
+    // DFlash2 drafter 运行时内存（草稿 KV / 缓冲）
+    if (spec_) bytes += spec_->runtime_memory();
     return bytes;
 }
 
 int64_t MuseGlimmer::ctx_kv_bytes_per_token(const ModelConfig& c) const {
     if (c.n_layers <= 0 || c.n_kv_heads <= 0 || c.head_dim <= 0) return 0;
     // 所有层独立 KV cache（f32），每 token K + V 各一条
-    return (int64_t)c.n_layers * 2 * (int64_t)c.n_kv_heads *
-           (int64_t)c.head_dim * (int64_t)sizeof(float);
+    int64_t bytes = (int64_t)c.n_layers * 2 * (int64_t)c.n_kv_heads *
+                    (int64_t)c.head_dim * (int64_t)sizeof(float);
+    // DFlash2 drafter 草稿 KV（按位置覆写，与主栈同规模核算）
+    if (c.assistant.present) {
+        bytes += (int64_t)c.assistant.layers * 2 *
+                 (int64_t)c.assistant.kv_heads *
+                 (int64_t)c.assistant.head_dim * (int64_t)sizeof(float);
+    }
+    return bytes;
 }
 
 } // namespace lhm

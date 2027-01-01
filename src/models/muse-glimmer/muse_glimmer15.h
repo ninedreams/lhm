@@ -68,6 +68,13 @@ public:
 
     bool supports_speculative() const override;
 
+    // ---- L2 投机钩子（DFlash2 drafter）---------------------------------
+    // lmf 带 assistant.*（DFlash2 drafter）时返回钩子集合：dflash2_backend
+    // 为 Muse Glimmer drafter 实现；last_layer_inputs 输出目标层输入特征
+    //（forward/forward_all 经图内 Capture 节点捕获、逐 token 累积）。
+    // 无 drafter 时保持默认 nullptr（显式 -spec_type dflash2 加载期失败）。
+    spec::ModelHooks* spec_hooks() override;
+
     const ComputeGraph* main_decode_graph() const override {
         return graph_ready_ ? &decode_graph_ : nullptr;
     }
@@ -97,8 +104,10 @@ public:
     bool build_media_prompt(const media::ContentPart& part,
                             MediaPrompt& out) const override;
 
-    // 多模态实现（视觉塔 / 预处理 / 视频 prompt），定义在 muse_glimmer_mm.h/.cpp
+    // ---- 多模态实现（视觉塔 / 预处理 / 视频 prompt），定义在 muse_glimmer_mm.h/.cpp
     struct MM;
+    // ---- DFlash2 drafter + 特征捕获（muse_glimmer_spec.h/.cpp）---------
+    struct Spec;
 
 private:
     void configure_media_caps();
@@ -122,11 +131,15 @@ private:
     // bn>1 时每 token 连续的 cos|sin 表（stride 2*half；sliding 用旋转表、
     // full 层 NoPE 用恒等表），由模型在每次执行前按 pos..pos+bn-1 填充；
     // fast_batch：Gemm 允许后端批量快速路径（Metal half-MMA，数值近似）。
+    // cap_slots：非空时在 assistant.target_layers 各目标层的入口追加
+    // Capture 节点（残差流 → 持久槽位），槽位按目标层条目顺序写入
+    // cap_slots（DFlash2 目标特征出口）。
     void emit_stack(GraphBuilder& b, bool with_lmhead, int& x_slot,
                     int& fnorm_slot, int& logits_slot, int bn = 1,
                     const float* rope_batch = nullptr,
                     const float* rope_none_batch = nullptr,
-                    bool fast_batch = false);
+                    bool fast_batch = false,
+                    std::vector<int>* cap_slots = nullptr);
     void build_compute_graph();
     bool graph_forward(int token, int pos, float* logits, float* fnorm_out,
                        const float* emb_override = nullptr);
@@ -139,6 +152,10 @@ private:
     // 处理 tokens[t0, t0+m)（m ≤ kBatchMax）的层栈推进（不含末 token logits）。
     bool graph_forward_batch(const std::vector<int>& tokens, int t0, int m,
                              int pos, const float* const* emb_overrides);
+    // 图执行后读取 Capture 槽位（DFlash2 目标层特征），按 token-major
+    // [t][j][H] 追加到 layer_inputs_（forward/forward_all 入口清空）。
+    void add_capture_rows(ComputeGraph& g,
+                             const std::vector<int>& slots, int rows);
     bool batch_ready_ = false;
     int  batch_m_ = -1;
     int  batch_x_slot_ = -1;
@@ -147,6 +164,8 @@ private:
     std::vector<float> batch_rope_;       // 批量滑动层 RoPE：[m][cos|sin]
     std::vector<float> batch_rope_none_;  // 批量 full 层 NoPE 恒等表
     std::unique_ptr<kernels::HostGraphExecutor> batch_exec_;
+    FBuf verify_x_;                       // verify 批量尾图输入 (n_last, H)
+    FBuf verify_y_;                       // verify 批量 LMHead gemv 输出 (n_last, V)
 
     std::vector<Layer> layers_;
     WMat embed_;                   // (vocab, hidden)
@@ -173,6 +192,14 @@ private:
     // parse_config（const）中构建，故为 mutable；开关与注入状态在
     // ModelBase（media_enabled_ / pending_emb_）。
     mutable std::unique_ptr<MM> mm_;
+
+    // ---- DFlash2 drafter（lmf 带 assistant.* 时非空）-------------------
+    // parse_config 构建；load_weights 加载权重与 KV；spec_hooks() 暴露。
+    mutable std::unique_ptr<Spec> spec_;
+    // 目标层特征捕获槽位（per 图；下标 = target_layers 条目序号，-1 未建）
+    std::vector<int> decode_cap_slots_, body_cap_slots_, batch_cap_slots_;
+    // 特征累积缓冲（token-major [t][j][H]；forward/forward_all 入口清空）
+    std::vector<float> layer_inputs_;
 };
 
 } // namespace lhm

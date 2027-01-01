@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -13,6 +14,10 @@
 #include "media/media.h"
 #include "models/model.h"
 #include "models/model_registry.h"
+#include "models/thread_pool.h"
+#include "speculative/dflash2_drafter.h"
+#include "speculative/decoder.h"
+#include "speculative/model_hooks.h"
 
 using namespace lhm;
 
@@ -20,6 +25,8 @@ namespace {
 
 const char* kFixture = LHM_TEST_FIXTURE_DIR "/tiny_muse_glimmer.lmf";
 const char* kMmFixture = LHM_TEST_FIXTURE_DIR "/tiny_muse_glimmer_mm.lmf";
+const char* kSpecFixture =
+    LHM_TEST_FIXTURE_DIR "/tiny_muse_glimmer_spec.lmf";
 
 struct Loaded {
     LmfReader              lmf;
@@ -431,4 +438,172 @@ TEST(MuseGlimmerMm, EmbeddingInjectionPath) {
     bad.embeddings = vec(0.1f);
     L.model->set_input_embeddings({bad});
     EXPECT_TRUE(L.model->forward({1, 2}, 0).empty());
+}
+
+// ---------------------------------------------------------------------------
+// DFlash2 drafter（assistant.* / MuseGlimmerAssistantModel）
+// ---------------------------------------------------------------------------
+
+TEST(MuseGlimmerSpec, NoDrafterNoHooks) {
+    Loaded L;   // tiny_muse_glimmer.lmf：无 assistant.*
+    ASSERT_TRUE(L.ok);
+    EXPECT_EQ(L.model->spec_hooks(), nullptr);
+}
+
+TEST(MuseGlimmerSpec, HooksBackendAndFeatureCapture) {
+    Loaded L(kSpecFixture);
+    ASSERT_TRUE(L.ok) << "tiny_muse_glimmer_spec.lmf 加载失败";
+
+    spec::ModelHooks* hooks = L.model->spec_hooks();
+    ASSERT_NE(hooks, nullptr);
+    spec::DFlash2Backend* be = hooks->dflash2_backend();
+    ASSERT_NE(be, nullptr);
+    EXPECT_EQ(be->block_size(), 4);
+    EXPECT_EQ(be->vocab_size(), L.model->vocab_size());
+    EXPECT_EQ(be->mask_token_id(), 30);
+    EXPECT_EQ(be->target_hidden_size(), 32);   // 目标 hidden
+    EXPECT_EQ(be->selector_top_k(), 2);
+    EXPECT_EQ(be->target_layers(), (std::vector<int>{0, 2}));
+
+    // forward 5 个 token → 目标层输入特征被捕获（token-major 5 × 2 × 32）
+    const std::vector<int> prompt = {1, 2, 3, 4, 5};
+    auto lg = L.model->forward(prompt, 0);
+    ASSERT_EQ((int)lg.size(), (int)L.model->vocab_size());
+
+    std::vector<float> feats;
+    int hidden = 0;
+    ASSERT_TRUE(hooks->last_layer_inputs(be->target_layers(), feats, hidden));
+    EXPECT_EQ(hidden, 32);
+    ASSERT_EQ(feats.size(), prompt.size() * 2 * (size_t)hidden);
+
+    // 注入 + 噪声块前向（lattice）
+    be->reset();
+    ASSERT_TRUE(be->inject(feats.data(), (int)prompt.size(), 0));
+    const std::vector<int> block = {prompt.back(), be->mask_token_id(),
+                                    be->mask_token_id(),
+                                    be->mask_token_id()};
+    spec::SelectorLattice lattice;
+    ASSERT_TRUE(be->run_block(block, 4, lattice));
+    ASSERT_TRUE(lattice.valid());
+    EXPECT_EQ(lattice.top_k, 2);
+    EXPECT_EQ(lattice.n_positions, 3);   // block_size - 1
+    for (int id : lattice.token_ids) {
+        ASSERT_GE(id, 0);
+        ASSERT_LT(id, (int)L.model->vocab_size());
+    }
+
+    // forward_block 与 run_block 共享前向：logits 形状 (block, vocab)
+    std::vector<float> logits;
+    ASSERT_TRUE(be->forward_block(block, 4, logits));
+    ASSERT_EQ(logits.size(), block.size() * (size_t)L.model->vocab_size());
+    be->reset();
+
+    // reset 后特征捕获与 drafter 状态可再次使用
+    lg = L.model->forward({6, 7}, 0);
+    ASSERT_EQ((int)lg.size(), (int)L.model->vocab_size());
+    feats.clear();
+    ASSERT_TRUE(hooks->last_layer_inputs(be->target_layers(), feats, hidden));
+    ASSERT_EQ(feats.size(), 2 * 2 * (size_t)hidden);
+}
+
+// 端到端投机生成：真实 MuseGlimmer（tiny）+ DFlash2 草稿器 + L2 调度器。
+// 无损性约束：投机路径输出必须与逐 token greedy 逐位一致。
+TEST(MuseGlimmerSpec, EndToEndDraftVerifyGreedyEquivalent) {
+    Loaded L(kSpecFixture);
+    ASSERT_TRUE(L.ok);
+    ASSERT_NE(L.model->spec_hooks(), nullptr);
+    ASSERT_TRUE(L.model->supports_speculative());
+
+    struct Target final : spec::Target {
+        Model* m = nullptr;
+        explicit Target(Model* mm) : m(mm) {}
+        int vocab_size() const override { return m->vocab_size(); }
+        bool supports_speculative() const override {
+            return m->supports_speculative();
+        }
+        std::vector<float> forward(const std::vector<int>& t,
+                                   int pos) override {
+            return m->forward(t, pos);
+        }
+        std::vector<float> forward_all(const std::vector<int>& t, int pos,
+                                       int n_last) override {
+            return m->forward_all(t, pos, n_last);
+        }
+        void save_state() override { m->save_state(); }
+        void restore_state(int a) override { m->restore_state(a); }
+        spec::ModelHooks* hooks() override { return m->spec_hooks(); }
+    } tgt(L.model.get());
+
+    const std::vector<int> prompt = {1, 2, 3, 4, 5};
+    const int max_new = 8;
+    const int max_ctx = 32;
+    const int V = (int)L.model->vocab_size();
+
+    // ---- 基线：逐 token greedy（无投机）--------------------------------
+    std::vector<int> baseline;
+    {
+        std::vector<float> logits = tgt.forward(prompt, 0);
+        int pos = (int)prompt.size();
+        for (int i = 0; i < max_new && pos < max_ctx; ++i) {
+            int best = 0;
+            for (int t = 1; t < V; ++t)
+                if (logits[(size_t)t] > logits[(size_t)best]) best = t;
+            baseline.push_back(best);
+            logits = tgt.forward({best}, pos);
+            ++pos;
+        }
+        ASSERT_FALSE(baseline.empty());
+    }
+
+    // ---- 投机：DFlash2 起草 + 批量 verify -------------------------------
+    L.model->reset_state();
+    spec::Config cfg;
+    cfg.method = spec::Method::DFlash2;
+    cfg.draft_len = 3;          // block_size 4 -> 每轮最多 3 个候选
+    spec::DFlash2Drafter drafter;
+    std::string err;
+    ASSERT_TRUE(drafter.init(tgt, cfg, err)) << err;
+
+    spec::GenerateArgs args;
+    args.prompt = prompt;
+    args.first_logits = tgt.forward(prompt, 0);
+    args.pos = (int)prompt.size();
+    args.max_new = max_new;
+    args.max_ctx = max_ctx;
+    spec::SpeculativeDecoder dec(cfg);
+    spec::GenerateResult res = dec.generate(tgt, drafter, args);
+    EXPECT_TRUE(res.error.empty()) << res.error;
+    ASSERT_EQ((int)res.tokens.size(), (int)baseline.size());
+    for (size_t i = 0; i < baseline.size(); ++i)
+        EXPECT_EQ(res.tokens[i], baseline[(size_t)i])
+            << "投机输出与 greedy 基线不一致 @" << i;
+    // DFlash2 确实起草了候选（特征注入 / 噪声块路径真实生效）
+    EXPECT_GT(res.stats.turns, 0);
+    EXPECT_GT(res.stats.drafted, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 线程池嵌套并行回归：DFlash2 inject 按 token 分片，片内 wgemv 又按行分片。
+// 同一固定 worker 池上"worker 内再 parallel_chunks"若不在 worker 内退化为
+// 串行，会等待自己完成而永久死锁（30B 长 prompt + Metal 设备上复现）。
+// 用 async + wait_for 加超时，死锁时测试失败而非挂死。
+// ---------------------------------------------------------------------------
+TEST(ThreadPoolNested, NoSelfWaitDeadlock) {
+    ThreadPool tp(4);
+    auto job = std::async(std::launch::async, [&] {
+        std::atomic<int64_t> sum{0};
+        tp.parallel_chunks(4, 8, [&](int64_t a, int64_t b) {
+            // 模拟 wgemv：在 worker 内再次提交分片任务
+            tp.parallel_chunks(4, 100, [&](int64_t c, int64_t d) {
+                int64_t local = 0;
+                for (int64_t i = c; i < d; ++i) local += i;
+                sum.fetch_add(local, std::memory_order_relaxed);
+            });
+            for (int64_t i = a; i < b; ++i) sum.fetch_add(i, std::memory_order_relaxed);
+        });
+        return sum.load(std::memory_order_relaxed);
+    });
+    ASSERT_EQ(job.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+        << "嵌套 parallel_chunks 死锁（worker 自我等待）";
+    EXPECT_EQ(job.get(), 8 * 7 / 2 + 4 * (100 * 99 / 2));
 }

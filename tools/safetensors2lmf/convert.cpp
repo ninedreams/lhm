@@ -231,11 +231,14 @@ std::string detect_arch(const json& config) {
             arch = "gemma4";
         } else if (a.find("MuseGlimmer") != std::string::npos) {
             // MuseGlimmerForConditionalGeneration（Muse Glimmer 1.5）：
-            // 文本栈走 lhm 的 muse_glimmer；DFlash drafter
-            // （MuseGlimmerAssistantModel）尚未支持，显式拒绝。
+            // 文本栈 + 视觉塔走 lhm 的 muse_glimmer；DFlash2 drafter
+            //（MuseGlimmerAssistantModel）经 -assistant <dir> 并入同一
+            // lmf（assistant.* 前缀），模型侧按其实现 DFlash2 投机钩子。
             if (a.find("Assistant") != std::string::npos)
                 die("unsupported architecture: " + a +
-                    " (MuseGlimmer assistant/drafter not supported)");
+                    " (MuseGlimmer assistant/drafter 须随主模型一起转换："
+                    "lhm-safetensors2lmf <main_dir> <out.lmf> "
+                    "-assistant <drafter_dir>)");
             arch = "muse_glimmer";
         } else {
             die("unsupported architecture: " + a);
@@ -414,6 +417,15 @@ std::string normalize_tensor_name(const std::string& raw) {
     const std::string lm_prefix = "model.language_model.";
     if (name.rfind(lm_prefix, 0) == 0)
         name = "model." + name.substr(lm_prefix.size());
+    // Muse Glimmer DFlash drafter（MuseGlimmerAssistantModel）：
+    // 主分片里内嵌的 drafter 权重统一归一到 `assistant.` 前缀
+    //（HF 命名随版本漂移，兼容常见变体）。
+    for (const char* pfx :
+         {"model.assistant_model.", "model.assistant.", "model.draft_model.",
+          "assistant_model.", "assistant.", "draft_model."}) {
+        if (name.rfind(pfx, 0) == 0)
+            return std::string("assistant.") + name.substr(std::strlen(pfx));
+    }
     // Qwen3.5-VL 视觉塔：model.visual.* -> visual.*
     const std::string vis_prefix = "model.visual.";
     if (name.rfind(vis_prefix, 0) == 0)
@@ -918,13 +930,34 @@ void write_kv_metadata(lhm::LmfWriter& w, const json& config,
     }
 }
 
+// drafter 分片源张量名 -> lmf assistant.* 名（独立 drafter 目录场景）：
+// 去掉 "model." 前缀后统一挂到 assistant. 命名空间；candidate_selector.*
+// 归一为 assistant.selector.*。
+std::string assistant_tensor_name(const std::string& raw) {
+    std::string name = raw;
+    if (name.rfind("model.", 0) == 0) name = name.substr(std::strlen("model."));
+    const std::string sel = "candidate_selector.";
+    if (name.rfind(sel, 0) == 0) {
+        name = "selector." + name.substr(sel.size());
+        // HF nn.Embedding 权重无 .weight 后缀（参考实现以 key_mapping
+        // 补齐）：统一补 .weight 与模型侧命名一致。
+        const std::string cb = "selector.predecessor_codebook";
+        const std::string cb2 = "selector.successor_codebook";
+        if (name.rfind(cb, 0) == 0 && name != cb + ".weight")
+            name = cb + ".weight";
+        if (name.rfind(cb2, 0) == 0 && name != cb2 + ".weight")
+            name = cb2 + ".weight";
+    }
+    return "assistant." + name;
+}
+
 // 流式转换所有权重张量（逐分片逐张量，内存与分片数无关）
 size_t convert_tensors(lhm::LmfWriter& w,
                        const std::vector<std::string>& shard_paths,
                        const std::map<std::string, Meta>& tindex,
                        const Options& opts,
                        const std::string& arch, int head_dim,
-                       float qk_scale) {
+                       float qk_scale, bool assistant_mode = false) {
     size_t n_tensors = 0;
     std::vector<char>        buf;
     std::vector<float>       f32buf;
@@ -985,7 +1018,8 @@ size_t convert_tensors(lhm::LmfWriter& w,
                 continue;
             }
 
-            std::string name = normalize_tensor_name(e.name);
+            std::string name = assistant_mode ? assistant_tensor_name(e.name)
+                                              : normalize_tensor_name(e.name);
 
             if (is_scale_name(name)) continue;
             // MoE 单专家权重统一在 write_moe_experts 中合并写出
@@ -1248,7 +1282,10 @@ size_t convert_tensors(lhm::LmfWriter& w,
             // Muse Glimmer：Q/K 是无权重 RMSNorm × qk_scale_factor；
             // 与 llama.cpp 转换一致合成 q_norm（常数 qk_scale_factor）与
             // k_norm（全 1）权重，供 plain-w QK-norm 使用。
-            if (arch == "muse_glimmer" && head_dim > 0) {
+            // 仅主模型层栈（model.layers.*）；drafter（assistant.*）
+            // 无 QK-norm，不合成。
+            if (!assistant_mode && arch == "muse_glimmer" && head_dim > 0 &&
+                name.rfind("model.layers.", 0) == 0) {
                 static const std::string kQ = ".self_attn.q_proj.weight";
                 if (name.size() > kQ.size() &&
                     name.compare(name.size() - kQ.size(), kQ.size(), kQ) == 0) {
@@ -1454,6 +1491,264 @@ void write_ple_embedding(lhm::LmfWriter& w,
 }
 
 
+// ---------------------------------------------------------------------------
+// Muse Glimmer DFlash2 drafter（DFlash2DraftModel，qwen3 底座）
+//
+// drafter 超参来源（优先级）：
+//   1) -assistant <dir>：独立 drafter 目录的 config.json（architectures
+//      含 DFlash2DraftModel，块扩散超参在 dflash_config 子对象）；
+//   2) 主模型 config.json 内嵌 assistant_config 对象（权重随主分片，
+//      张量名带 assistant 前缀）。
+// 超参展平为 lmf KV `assistant.*`；权重统一写 `assistant.*` 前缀张量。
+// 约定：特征 = 目标层 target_layers[i] 的输出（模型侧捕获层 i+1）；
+// drafter 无自有 embed/lm_head（块输入用目标 embedding，logits 用目标
+// lm_head），fc 把各目标层特征 concat 后融合到 drafter hidden。
+// ---------------------------------------------------------------------------
+struct AssistantCfg {
+    int hidden = 0, layers = 0, heads = 0, kv_heads = 0, head_dim = 0;
+    int inter = 0, block_size = 0, mask_token_id = 0, selector_top_k = 0;
+    int selector_rank = 0, conv_kernel = 0, conv_group = 0;
+    int sliding_window = 0, vocab = 0;
+    double rms_eps = 1e-5, rope_theta = 10000.0, emb_scale = 1.0;
+    std::vector<int64_t> target_layers;
+};
+
+// 解析 DFlash2DraftModel 的 config.json：块扩散超参在 dflash_config
+// 子对象（block_size / mask_token_id / target_layer_ids / conv_kernel_size
+// / conv_group_size / selector_rank / selector_top_k），其余为 qwen3 底座
+// 超参。要求 is_causal == false（DFlash2 为双向块扩散；v1 因果 drafter
+// 不支持）。
+bool parse_assistant_config(const json& cfg, AssistantCfg& out,
+                            std::string* err) {
+    if (cfg.contains("is_causal") && cfg["is_causal"].is_boolean() &&
+        cfg["is_causal"].get<bool>()) {
+        if (err) *err = "drafter is_causal=true（DFlash v1）不支持，"
+                        "仅支持 DFlash2（双向块扩散）";
+        return false;
+    }
+    const json* df = nullptr;
+    if (cfg.contains("dflash_config") && cfg["dflash_config"].is_object())
+        df = &cfg["dflash_config"];
+    auto pick = [&](const char* key) -> const json* {
+        if (df && df->contains(key)) return &(*df)[key];
+        if (cfg.contains(key)) return &cfg[key];
+        return nullptr;
+    };
+    auto need_int = [&](const char* key, int& dst) {
+        const json* j = pick(key);
+        if (!j || !j->is_number_integer()) {
+            if (err) *err = std::string("drafter config 缺少整数字段 ") + key;
+            return false;
+        }
+        dst = j->get<int>();
+        return true;
+    };
+    if (!need_int("hidden_size", out.hidden) ||
+        !need_int("num_hidden_layers", out.layers) ||
+        !need_int("num_attention_heads", out.heads) ||
+        !need_int("block_size", out.block_size) ||
+        !need_int("mask_token_id", out.mask_token_id) ||
+        !need_int("selector_top_k", out.selector_top_k))
+        return false;
+    if (const json* j = pick("num_key_value_heads");
+        j && j->is_number_integer())
+        out.kv_heads = j->get<int>();
+    if (out.kv_heads <= 0) out.kv_heads = out.heads;
+    if (const json* j = pick("head_dim"); j && j->is_number_integer())
+        out.head_dim = j->get<int>();
+    if (out.head_dim <= 0) out.head_dim = out.hidden / out.heads;
+    if (const json* j = pick("intermediate_size"); j && j->is_number_integer())
+        out.inter = j->get<int>();
+    if (out.inter <= 0) out.inter = 4 * out.hidden;
+    if (const json* j = pick("vocab_size"); j && j->is_number_integer())
+        out.vocab = j->get<int>();
+    if (const json* j = pick("rms_norm_eps"); j && j->is_number())
+        out.rms_eps = j->get<double>();
+    if (const json* j = pick("selector_rank"); j && j->is_number_integer())
+        out.selector_rank = j->get<int>();
+    if (const json* j = pick("conv_kernel_size"); j && j->is_number_integer())
+        out.conv_kernel = j->get<int>();
+    if (const json* j = pick("conv_group_size"); j && j->is_number_integer())
+        out.conv_group = j->get<int>();
+    if (const json* j = pick("sliding_window"); j && j->is_number_integer())
+        out.sliding_window = j->get<int>();
+    if (const json* j = pick("input_embedding_scale"); j && j->is_number())
+        out.emb_scale = j->get<double>();
+    if (cfg.contains("rope_parameters") &&
+        cfg["rope_parameters"].is_object() &&
+        cfg["rope_parameters"].contains("rope_theta") &&
+        cfg["rope_parameters"]["rope_theta"].is_number())
+        out.rope_theta = cfg["rope_parameters"]["rope_theta"].get<double>();
+    else if (cfg.contains("rope_theta") && cfg["rope_theta"].is_number())
+        out.rope_theta = cfg["rope_theta"].get<double>();
+    // target_layer_ids（DFlash2 命名；特征 = 目标层输出）
+    const json* tl = pick("target_layer_ids");
+    if (!tl) tl = pick("target_layers");
+    if (!tl || !tl->is_array() || tl->empty()) {
+        if (err) *err = "drafter config 缺少 target_layer_ids 数组";
+        return false;
+    }
+    for (const auto& e : *tl) {
+        if (!e.is_number_integer()) {
+            if (err) *err = "drafter config.target_layer_ids 含非整数项";
+            return false;
+        }
+        out.target_layers.push_back(e.get<int64_t>());
+    }
+    if ((int)out.target_layers.size() != out.layers) {
+        if (err)
+            *err = "target_layer_ids.size()(" +
+                   std::to_string(out.target_layers.size()) +
+                   ") 必须 == num_hidden_layers(" +
+                   std::to_string(out.layers) + ")";
+        return false;
+    }
+    if (out.selector_rank <= 0) out.selector_rank = 64;
+    if (out.conv_kernel <= 0) out.conv_kernel = 2;
+    if (out.conv_group <= 0) out.conv_group = out.hidden;
+    if (out.emb_scale <= 0.0) out.emb_scale = 1.0;
+    if (out.hidden <= 0 || out.layers <= 0 || out.heads <= 0 ||
+        out.kv_heads <= 0 || out.head_dim <= 0 || out.inter <= 0 ||
+        out.block_size <= 1 || out.mask_token_id < 0 ||
+        out.selector_top_k <= 0 || out.hidden % out.conv_group != 0) {
+        if (err) *err = "drafter config 数值非法（或 conv_group_size 不整除 "
+                        "hidden_size）";
+        return false;
+    }
+    if (out.heads % out.kv_heads != 0) {
+        if (err) *err = "drafter config.num_attention_heads 必须是 "
+                        "num_key_value_heads 的整数倍";
+        return false;
+    }
+    return true;
+}
+
+// 写 drafter 超参 KV（必须在任何 begin_tensor 之前调用）。
+void write_assistant_kv(lhm::LmfWriter& w, const AssistantCfg& ac) {
+    auto add_int = [&](const std::string& key, int64_t v) {
+        lhm::LmfKV kv;
+        kv.key = key; kv.type = lhm::LmfKVType::INT; kv.i = v;
+        w.add_kv(kv);
+    };
+    auto add_str = [&](const std::string& key, const std::string& v) {
+        lhm::LmfKV kv;
+        kv.key = key; kv.type = lhm::LmfKVType::STRING; kv.s = v;
+        w.add_kv(kv);
+    };
+    auto add_float = [&](const std::string& key, double v) {
+        lhm::LmfKV kv;
+        kv.key = key; kv.type = lhm::LmfKVType::FLOAT; kv.f = v;
+        w.add_kv(kv);
+    };
+    add_str("assistant.arch", "dflash2");
+    add_int("assistant.hidden_size", ac.hidden);
+    add_int("assistant.num_hidden_layers", ac.layers);
+    add_int("assistant.num_attention_heads", ac.heads);
+    add_int("assistant.num_key_value_heads", ac.kv_heads);
+    add_int("assistant.head_dim", ac.head_dim);
+    add_int("assistant.intermediate_size", ac.inter);
+    add_int("assistant.vocab_size", ac.vocab);
+    add_int("assistant.block_size", ac.block_size);
+    add_int("assistant.mask_token_id", ac.mask_token_id);
+    add_int("assistant.selector_top_k", ac.selector_top_k);
+    add_int("assistant.selector_rank", ac.selector_rank);
+    add_int("assistant.conv_kernel_size", ac.conv_kernel);
+    add_int("assistant.conv_group_size", ac.conv_group);
+    add_int("assistant.sliding_window", ac.sliding_window);
+    add_float("assistant.rms_norm_eps", ac.rms_eps);
+    add_float("assistant.rope_theta", ac.rope_theta);
+    add_float("assistant.input_embedding_scale", ac.emb_scale);
+    lhm::LmfKV tl;
+    tl.key = "assistant.target_layers";
+    tl.type = lhm::LmfKVType::ARRAY_INT;
+    tl.ai = ac.target_layers;
+    w.add_kv(tl);
+}
+
+// 校验 drafter 权重张量齐全（names 为归一化后的 assistant.* 名集合）。
+// DFlash2DraftModel：无自有 embed/lm_head（块输入用目标 embedding，
+// logits 用目标 lm_head），带 fc 特征融合与双码本 selector。
+void check_assistant_tensors(const AssistantCfg& ac,
+                             const std::set<std::string>& names,
+                             const std::map<std::string, Meta>& shapes) {
+    auto need = [&](const std::string& n) {
+        if (names.count(n)) return;
+        die("drafter 权重缺失: " + n);
+    };
+    auto shape = [&](const std::string& n) -> std::vector<int64_t> {
+        auto it = shapes.find(n);
+        return it == shapes.end() ? std::vector<int64_t>{} : it->second.shape;
+    };
+    auto expect2 = [&](const std::string& n, int64_t r, int64_t c) {
+        need(n);
+        auto s = shape(n);
+        if (s.size() != 2 || s[0] != r || s[1] != c)
+            die("drafter 权重 " + n + " 形状 (" +
+                [&] {
+                    std::string o;
+                    for (size_t i = 0; i < s.size(); ++i)
+                        o += (i ? "," : "") + std::to_string(s[i]);
+                    return o;
+                }() + ") 与期望 (" + std::to_string(r) + "," +
+                std::to_string(c) + ") 不符");
+    };
+    need("assistant.fc.weight");
+    need("assistant.hidden_norm.weight");
+    need("assistant.norm.weight");
+    need("assistant.selector.hidden_projection.weight");
+    need("assistant.selector.predecessor_codebook.weight");
+    need("assistant.selector.successor_codebook.weight");
+    const int groups = ac.hidden / ac.conv_group;
+    for (int i = 0; i < ac.layers; ++i) {
+        const std::string p =
+            "assistant.layers." + std::to_string(i) + ".";
+        need(p + "input_layernorm.weight");
+        need(p + "post_attention_layernorm.weight");
+        need(p + "self_attn.q_proj.weight");
+        need(p + "self_attn.k_proj.weight");
+        need(p + "self_attn.v_proj.weight");
+        need(p + "self_attn.o_proj.weight");
+        need(p + "self_attn.q_norm.weight");
+        need(p + "self_attn.k_norm.weight");
+        need(p + "mlp.gate_proj.weight");
+        need(p + "mlp.up_proj.weight");
+        need(p + "mlp.down_proj.weight");
+        for (const char* cv : {"attention_conv", "mlp_conv"}) {
+            const std::string cp = p + cv + ".";
+            // base_kernel 形状 (2, K, H)（2 个 tap × K 步 × hidden）
+            const std::string bk = cp + "base_kernel";
+            need(bk);
+            auto s2 = shape(bk);
+            if (s2.size() != 3 || s2[0] != 2 || s2[1] != ac.conv_kernel ||
+                s2[2] != ac.hidden)
+                die("drafter 权重 " + bk + " 形状与 (2," +
+                    std::to_string(ac.conv_kernel) + "," +
+                    std::to_string(ac.hidden) + ") 不符");
+            expect2(cp + "kernel_projection.weight",
+                    2 * ac.conv_kernel * groups, ac.hidden);
+        }
+    }
+    (void)shape;
+}
+// -assistant <dir>：转换独立 drafter 目录（config.json + safetensors）。
+size_t convert_assistant_dir(lhm::LmfWriter& w, const std::string& dir,
+                             const AssistantCfg& ac, const Options& opts) {
+    auto shard_paths = discover_shards(dir);
+    auto tindex      = scan_tensor_index(shard_paths);
+    std::set<std::string> names;
+    std::map<std::string, Meta> nshapes;
+    for (const auto& [raw, m] : tindex) {
+        if (is_scale_name(raw)) continue;
+        const std::string n = assistant_tensor_name(raw);
+        names.insert(n);
+        nshapes.emplace(n, m);
+    }
+    check_assistant_tensors(ac, names, nshapes);
+    return convert_tensors(w, shard_paths, tindex, opts, "muse_glimmer",
+                           0, 1.f, /*assistant_mode=*/true);
+}
+
+
 } // namespace
 
 bool parse_dtype_mode(const std::string& s, DtypeMode& out) {
@@ -1498,13 +1793,101 @@ size_t convert_model(const std::string& model_dir, const std::string& out_path,
     auto ple_shards  = collect_ple_shards(tindex);
     auto moe_groups  = collect_moe_groups(tindex);
 
+    // ---- Muse Glimmer DFlash2 drafter（可选）------------------------------
+    // 主 config 文本超参（drafter vocab 缺省跟随目标词表）。
+    int target_vocab = 0;
+    {
+        const json& tc =
+            (config.contains("text_config") &&
+             config["text_config"].is_object())
+                ? config["text_config"]
+                : config;
+        if (tc.contains("vocab_size") && tc["vocab_size"].is_number_integer())
+            target_vocab = tc["vocab_size"].get<int>();
+        else if (config.contains("vocab_size") &&
+                 config["vocab_size"].is_number_integer())
+            target_vocab = config["vocab_size"].get<int>();
+    }
+    // 主分片是否内嵌 drafter 权重（归一化后 assistant.* 名）。
+    bool embedded_assistant = false;
+    for (const auto& [raw, m] : tindex) {
+        const std::string n = normalize_tensor_name(raw);
+        if (n.rfind("assistant.", 0) == 0) { embedded_assistant = true; break; }
+    }
+    json assistant_json;
+    bool has_assistant = false;
+    if (!opts.assistant_dir.empty()) {
+        namespace fs = std::filesystem;
+        std::string cpath = opts.assistant_dir + "/config.json";
+        std::error_code ec;
+        if (!fs::exists(cpath, ec) || ec)
+            cpath = opts.assistant_dir + "/assistant_config.json";
+        try {
+            assistant_json = json::parse(read_file(cpath));
+        } catch (const std::exception& e) {
+            die("cannot parse drafter config (" + cpath + "): " + e.what());
+        }
+        bool arch_ok = false;
+        if (assistant_json.contains("architectures") &&
+            !assistant_json["architectures"].empty()) {
+            std::string a =
+                assistant_json["architectures"][0].get<std::string>();
+            arch_ok = a.find("DFlash2DraftModel") != std::string::npos;
+        }
+        if (!arch_ok)
+            die("-assistant 目录的 config.json architectures 必须含 "
+                "DFlash2DraftModel（DFlash2 drafter）: " + opts.assistant_dir);
+        has_assistant = true;
+    } else if (config.contains("assistant_config") &&
+               config["assistant_config"].is_object()) {
+        assistant_json = config["assistant_config"];
+        has_assistant = true;
+    } else if (embedded_assistant) {
+        die("主分片含 drafter 权重（assistant.*）但 config.json 缺少 "
+            "assistant_config 超参：补齐 assistant_config 或用 "
+            "-assistant <dir> 提供独立 drafter 目录");
+    }
+    AssistantCfg ac;
+    if (has_assistant) {
+        std::string aerr;
+        if (!parse_assistant_config(assistant_json, ac, &aerr))
+            die("assistant_config 非法: " + aerr);
+        if (ac.vocab <= 0) ac.vocab = target_vocab;
+        if (ac.vocab <= 0)
+            die("assistant_config.vocab_size 缺省失败：主模型 vocab 未知");
+    }
+
     lhm::LmfWriter w;
     size_t n_tensors = 0;
     try {
         w.open(out_path);
         write_kv_metadata(w, config, model_dir, opts, arch);
+        if (has_assistant) {
+            write_assistant_kv(w, ac);
+            if (opts.assistant_dir.empty()) {
+                // 内嵌 drafter 权重：校验张量齐全（缺少时显式报错，
+                // 不写半份 lmf）。
+                std::set<std::string> names;
+                std::map<std::string, Meta> nshapes;
+                for (const auto& [raw, m] : tindex) {
+                    const std::string n = normalize_tensor_name(raw);
+                    if (n.rfind("assistant.", 0) == 0) {
+                        names.insert(n);
+                        nshapes.emplace(n, m);
+                    }
+                }
+                check_assistant_tensors(ac, names, nshapes);
+            }
+        }
         n_tensors += convert_tensors(w, shard_paths, tindex, opts, arch,
                                      head_dim, qk_scale);
+        if (has_assistant && !opts.assistant_dir.empty()) {
+            const size_t n_assist =
+                convert_assistant_dir(w, opts.assistant_dir, ac, opts);
+            LHM_INFO("drafter: {} tensors from {}", n_assist,
+                     opts.assistant_dir);
+            n_tensors += n_assist;
+        }
         write_moe_experts(w, shard_paths, tindex, moe_groups, opts,
                           n_tensors);
         write_ple_embedding(w, shard_paths, tindex, ple_shards, opts);

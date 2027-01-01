@@ -120,6 +120,12 @@ class LmfWriter:
             self.f.write(struct.pack("<Q", len(val)))
             for s in val:
                 self._str(s)
+        elif isinstance(val, (list, tuple)) and all(
+                isinstance(v, int) and not isinstance(v, bool) for v in val):
+            self.f.write(struct.pack("<I", 5))    # ARRAY_INT
+            self.f.write(struct.pack("<Q", len(val)))
+            for i in val:
+                self.f.write(struct.pack("<q", i))
         else:
             raise TypeError("unsupported kv type: %r" % (val,))
         self.kvs += 1

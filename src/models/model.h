@@ -161,6 +161,38 @@ struct ModelConfig {
     int n_experts_per_tok    = 0;  // 每 token 激活专家数
     int shared_expert_intermediate_size = 0;
 
+    // ---- Muse Glimmer DFlash2 drafter（lmf KV "assistant.*"）------------
+    // MuseGlimmerAssistantModel（DFlash2 草稿模型，转换器 -assistant 并入）：
+    // 块扩散草稿器，输入为目标模型选定层的输入特征（feature_proj 投影），
+    // 对 [锚点 token, MASK × (n-1)] 噪声块做非因果前向，输出每位置 vocab
+    // logits 与 selector lattice（top-k 候选 + 转移打分）。
+    // present=false 时模型不提供 DFlash2 钩子（显式 -spec_type dflash2
+    // 在加载期失败，不静默降级）。
+    struct AssistantCfg {
+        bool present = false;
+        int  hidden  = 0;        // assistant.hidden_size（drafter hidden）
+        int  layers  = 0;        // assistant.num_hidden_layers
+        int  heads   = 0;        // assistant.num_attention_heads
+        int  kv_heads = 0;       // assistant.num_key_value_heads（GQA）
+        int  head_dim = 0;       // assistant.head_dim
+        int  inter   = 0;        // assistant.intermediate_size
+        int  vocab   = 0;        // assistant.vocab_size（0 = 跟随目标词表）
+        int  block_size = 0;     // assistant.block_size（训练分块大小）
+        int  mask_token_id = 0;  // assistant.mask_token_id
+        int  selector_top_k = 0; // assistant.selector_top_k
+        int  selector_rank  = 0; // assistant.selector_rank（双码本秩）
+        int  conv_kernel = 0;    // assistant.conv_kernel_size（动态卷积核）
+        int  conv_group  = 0;    // assistant.conv_group_size（分组卷积组宽）
+        int  sliding_window = 0; // drafter sliding_window（0 = 不限）
+        double emb_scale = 1.0;  // 块输入 embedding 缩放（input_embedding_scale）
+        double rms_eps   = 1e-5;
+        double rope_theta = 10000.0;
+        // 目标层索引（升序）：特征 = 目标层 target_layers[i] 的输出（即层
+        // target_layers[i]+1 的输入，参考 dflash extract_context_feature
+        // offset=1）；size 必须 == layers（转换器已校验）。
+        std::vector<int> target_layers;
+    } assistant;
+
     // ---- CPU 预算 --------------------------------------------------------
     // 预留给系统/本地进程的 CPU 数（cpu/metal 后端均适用）。模型计算只能
     // 使用剩余核：compute_threads = max(1, hw_concurrency - reserve_cpus)。

@@ -59,7 +59,7 @@ public:
         // 回退；解码强制 greedy，采样参数（temperature/top_k/top_p/seed/
         // repeat_penalty）全部失效。模型不支持或显式算法不可用时加载失败。
         bool speculative   = false;
-        int  spec_draft_len = 5;   // 每轮 draft 候选上限
+        int  spec_draft_len = -1;  // 每轮 draft 候选上限（-1 = 模型推荐，回退 5）
         // 草稿算法：auto（默认：按模型钩子自动选择，当前无钩子时 ngram）/
         // ngram / mtp / dflash / dflash2。显式指定但模型未提供对应钩子
         // 时加载失败（不静默降级）。
@@ -249,7 +249,7 @@ private:
     // 全部在 L2 `src/speculative/`，Engine 只持 config / drafter / decoder。
     GenStats last_stats_;
     bool speculative_  = false;
-    int  spec_draft_len_ = 5;
+    int  spec_draft_len_ = -1;
     std::string spec_type_ = "auto";
     spec::Config                       spec_cfg_;
     std::unique_ptr<spec::Drafter>     drafter_;

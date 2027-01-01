@@ -71,6 +71,15 @@ bool gemm_dispatch(const Call& c, const WMat& w, const float* X, int n,
     // gemm_dtype 前提时才启用。默认（fast=false）保持 CPU wgemm ——
     // 批量 LMHead 尾图必须与 decode LMHead 的 gemv 逐位一致（见
     // ModelBase::wgemm 注释），不能走 fp16 舍入路径。
+    // 小批量（2..16 行）：多 token gemv 内核权重只流式读一遍且 fp32 累加，
+    // 比 half-MMA gemm_kq 带宽利用率高得多，适合投机 verify 层栈。
+    if (fast && c.backend == duma::BackendKind::Metal && n >= 2 && n <= 16 &&
+        ((w.dtype == 8u && (w.cols & 31) == 0) ||
+         ((w.dtype == 12u || w.dtype == 14u) && (w.cols & 255) == 0)) &&
+        duma::metal::gemv_mt_dtype(w.dtype, (const uint8_t*)w.data, X, Y,
+                                   (uint32_t)w.rows, (uint32_t)w.cols,
+                                   (uint32_t)n))
+        return true;
     if (fast && c.backend == duma::BackendKind::Metal && n > 0 &&
         (w.dtype == 12u || w.dtype == 14u || w.dtype == 15u) &&
         (w.cols & 255) == 0 &&

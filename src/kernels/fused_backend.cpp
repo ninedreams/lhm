@@ -184,6 +184,125 @@ bool gemv_dispatch(const Call& c, const WeightRef& w, const float* x,
     return true;
 }
 
+bool gemv_route(const Call& c, const WeightRef& w, const float* x, float* y) {
+    return gemv_dispatch(c, w, x, y);
+}
+
+bool gemv2_route(const Call& c, const WeightRef& w1, const WeightRef& w2,
+                 const float* x, float* y1, float* y2) {
+    const duma::KernelTable& t = duma::KernelTable::instance();
+    const duma::BackendKind bk = c.backend;
+    const bool same = w1.dtype == w2.dtype && w1.cols == w2.cols &&
+                      w1.rows == w2.rows;
+    note_backend_dtype(bk, w1.dtype);
+    if (w2.dtype != w1.dtype) note_backend_dtype(bk, w2.dtype);
+    if (bk == duma::BackendKind::Metal && same &&
+        t.gemv_available(bk, w1.dtype) &&
+        w1.rows <= 0xffffffff && w1.cols <= 0xffffffff &&
+        duma::metal::gemv2_dtype(w1.dtype, (const uint8_t*)w1.data,
+                                 (const uint8_t*)w2.data, x, y1, y2,
+                                 (uint32_t)w1.rows, (uint32_t)w1.cols))
+        return true;
+    if (bk == duma::BackendKind::Cuda && same &&
+        t.gemv_available(bk, w1.dtype) &&
+        duma::cuda::gemv2(w1.dtype, w1.data, w2.data, x, y1, y2,
+                          (uint32_t)w1.rows, (uint32_t)w1.cols))
+        return true;
+    duma::flush_shared();         // CPU 读输入前先等挂起的 GPU 写完成
+    c.host->host_gemv2(w1, w2, x, y1, y2);
+    return true;
+}
+
+bool gemm_route(const Call& c, const WeightRef& w, const float* X, int n,
+                float* Y, bool fast) {
+    const duma::KernelTable& t = duma::KernelTable::instance();
+    const duma::BackendKind bk = c.backend;
+    note_backend_dtype(bk, w.dtype);
+    if (bk == duma::BackendKind::Cuda && n > 0 &&
+        t.gemv_available(bk, w.dtype) &&
+        duma::cuda::gemm(w.dtype, w.data, X, n, Y,
+                         (uint32_t)w.rows, (uint32_t)w.cols))
+        return true;
+    if (fast && bk == duma::BackendKind::Metal && n >= 2 && n <= 16 &&
+        t.gemv_available(bk, w.dtype) &&
+        ((w.dtype == 8u && (w.cols & 31) == 0) ||
+         ((w.dtype == 12u || w.dtype == 14u) && (w.cols & 255) == 0)) &&
+        duma::metal::gemv_mt_dtype(w.dtype, (const uint8_t*)w.data, X, Y,
+                                   (uint32_t)w.rows, (uint32_t)w.cols,
+                                   (uint32_t)n))
+        return true;
+    if (fast && bk == duma::BackendKind::Metal && n > 0 &&
+        t.gemv_available(bk, w.dtype) &&
+        (w.dtype == 12u || w.dtype == 14u || w.dtype == 15u) &&
+        (w.cols & 255) == 0 &&
+        duma::metal::gemm_dtype(w.dtype, (const uint8_t*)w.data, X, Y,
+                                (uint32_t)w.rows, (uint32_t)w.cols,
+                                (uint32_t)n))
+        return true;
+    duma::flush_shared();
+    c.host->host_gemm(w, X, n, Y);
+    return true;
+}
+
+void begin_projection_batch() { duma::metal::begin_batch(); }
+void end_projection_batch()   { duma::metal::end_batch(); }
+
+void copy_route(const Call& c, float* dst, const float* src, uint32_t n) {
+    if (c.backend == duma::BackendKind::Metal &&
+        duma::metal::axpy_scaled(dst, src, n, 1.0f, true))
+        return;
+    duma::flush_shared();
+    std::memcpy(dst, src, (size_t)n * sizeof(float));
+}
+
+void drafter_begin_batch(duma::BackendKind bk) {
+    if (bk == duma::BackendKind::Metal) duma::metal::begin_batch();
+}
+void drafter_end_batch(duma::BackendKind bk) {
+    if (bk == duma::BackendKind::Metal) duma::metal::end_batch();
+}
+bool drafter_rmsnorm(duma::BackendKind bk, const float* x, const float* w,
+                     float* y, uint32_t rows, uint32_t cols, float eps,
+                     bool plus_one) {
+    return bk == duma::BackendKind::Metal &&
+           duma::metal::rmsnorm(x, w, y, rows, cols, eps, plus_one);
+}
+bool drafter_residual_add(duma::BackendKind bk, float* dst, const float* src,
+                          uint32_t n) {
+    return bk == duma::BackendKind::Metal &&
+           duma::metal::residual_add(dst, src, n);
+}
+bool drafter_swiglu_gu(duma::BackendKind bk, const float* gate,
+                       const float* up, float* out, uint32_t n) {
+    return bk == duma::BackendKind::Metal &&
+           duma::metal::swiglu_gu(gate, up, out, n);
+}
+bool drafter_dyn_conv(duma::BackendKind bk, const float* x, const float* dyn,
+                      const float* base, float* out, uint32_t n, uint32_t H,
+                      uint32_t K, uint32_t groups, uint32_t G,
+                      uint32_t dyn_stride) {
+    return bk == duma::BackendKind::Metal &&
+           duma::metal::dyn_conv_fused(x, dyn, base, out, n, H, K, groups, G,
+                                       dyn_stride);
+}
+bool drafter_qk_norm_rope(duma::BackendKind bk, float* x, const float* w,
+                          const float* rope, uint32_t n, uint32_t nheads,
+                          uint32_t row_stride, uint32_t HD, float eps) {
+    return bk == duma::BackendKind::Metal &&
+           duma::metal::qk_norm_rope(x, w, rope, n, nheads, row_stride, HD, eps);
+}
+bool drafter_bidir_attn(duma::BackendKind bk, const float* q, const float* kb,
+                        const float* vb, const float* kc, const float* vc,
+                        float* out, uint32_t n, uint32_t NH, uint32_t NK,
+                        uint32_t HD, uint32_t CAP, uint32_t KVD,
+                        int64_t ctx_base, int64_t hi_ctx, int64_t pos0,
+                        int32_t WIN, float scale) {
+    return bk == duma::BackendKind::Metal &&
+           duma::metal::dflash_bidir_attn(q, kb, vb, kc, vc, out, n, NH, NK, HD,
+                                          CAP, KVD, ctx_base, hi_ctx, pos0, WIN,
+                                          scale);
+}
+
 bool ple_prepare_device(uint32_t dtype, const void* proj_w, const void* x_dev,
                         const void* pe_dev, void* u_dev,
                         const float* norm_w_dev, int hidden, int ple_dim,

@@ -31,7 +31,7 @@ Muse Glimmer 1.5 权重 ─►  f16 lmf（内嵌 tokenizer） ─►  Q4_K_M lmf
 | KV cache | 每层独立（无跨层共享），按位置覆写、无递推状态 → 投机解码快照/回退天然安全 |
 | 输出协议 | ATEM（`<|start|>` / `<|message|>` / `<|eot|>` 等），`to=self` 为私有推理、默认隐藏；`-think` 开启时显示 |
 | 后端 | **无设备执行器**：支持 `cpu` / `metal`；`-device cuda` 显式失败，`auto` 自动跳过 CUDA |
-| 已支持部分 | 文本栈 + 视觉塔（图片 / 视频；无音频塔）；HF 的 DFlash drafter（`MuseGlimmerAssistantModel`）尚未支持，转换器显式拒绝 |
+| 已支持部分 | 文本栈 + 视觉塔（图片 / 视频；无音频塔）+ DFlash2 drafter（`DFlash2DraftModel`，转换器 `-assistant` 并入后支持 `-spec_type dflash2` 投机解码） |
 
 架构要点与权重名约定详见 `src/models/muse-glimmer/muse_glimmer15.h` 头注释。
 
@@ -71,9 +71,10 @@ Muse-Glimmer-1.5/
 MODEL_DIR=models/Muse-Glimmer-1.5
 ```
 
-> 若目录中带有 DFlash drafter（`MuseGlimmerAssistantModel`）权重，
-> 转换器会显式报 `MuseGlimmer assistant/drafter not supported` 并退出，
-> 属预期行为。
+> DFlash2 drafter（`DFlash2DraftModel`，独立发布目录，如
+> `meta-models--Muse-Glimmer-1.5-30B-assistant`）随主模型一起转换：
+> `-assistant <drafter_dir>`（见下节 3.1）；仅当把 drafter 目录当作主模型
+> 单独转换时才会显式拒绝。
 
 ---
 
@@ -97,7 +98,50 @@ MODEL_DIR=models/Muse-Glimmer-1.5
 ./build/bin/lhm-lmf-inspect models/muse-glimmer-1.5-f16.lmf
 ```
 
-### 3.1 一步到位：直接从 safetensors 量化（免中间 f16）
+### 3.1 DFlash2 drafter：`-assistant` 并入主 lmf（投机解码）
+
+Muse Glimmer 1.5 的 DFlash2 drafter（`DFlash2DraftModel`，qwen3 底座 +
+动态分组因果卷积 + 双码本 selector）单独发布。把 drafter 目录
+（`config.json` + safetensors，`architectures` 含 `DFlash2DraftModel`）
+随主模型一起转换：
+
+```bash
+./build/bin/lhm-safetensors2lmf $MODEL_DIR models/muse-glimmer-1.5-f16.lmf \
+    -dtype f16 -assistant $DRAFTER_DIR
+```
+
+- drafter 权重以 `assistant.*` 前缀写入同一 lmf，超参展平为
+  `assistant.*` KV（hidden_size / num_hidden_layers / block_size /
+  mask_token_id / selector_top_k / selector_rank / conv_kernel_size /
+  conv_group_size / sliding_window / target_layers 等，块扩散超参来自
+  drafter config.json 的 `dflash_config` 子对象）；
+- 语义（对齐 z-lab/dflash）：特征 = 目标层 `target_layers[i]` 的输出
+  （数量必须等于 drafter 层数，转换器显式校验）；目标层特征经 `fc`
+  concat 融合 + `hidden_norm` 后作为每层草稿 attention 的上下文 K/V
+  来源；drafter 无自有 embed/lm_head——块输入用目标模型 embed_tokens
+  （×input_embedding_scale），logits 用目标模型 lm_head（×
+  output_multiplier → softcap）；
+- 不带 drafter 的 lmf 仍可正常加载与生成，但 `-spec_type dflash2`
+  （显式）会在加载期报 `no DFlash2 draft backend`，不静默降级；
+- `-spec_type auto` 在带 drafter 的 lmf 上自动优先选择 dflash2。
+
+运行（drafter 就绪后）：
+
+```bash
+./build/bin/lhm-cli -m models/muse-glimmer-1.5-q4_k_m.lmf \
+    -spec true -spec_type dflash2
+```
+
+**drafter 投影的设备执行**：`-device metal`（默认可用时）下 drafter 的
+所有权重投影（fc / qkv / o / gate-up-down / 双码本 selector / lm_head）
+经 L2 中性路由走 Metal 内核，中间缓冲用页对齐注册共享内存（`FBuf`）；
+连续投影按层合并进一批 command buffer 提交，避免逐行 commit+wait。
+`lm_head` 使用逐行 fp32 累加的 gemv（与 verify 目标 logits 数值一致），
+不可用近似的 half-MMA 批量 gemm——后者会改变 draft 的 top-1，使所有
+草稿在贪心 verify 处被拒（接受率 0% vs 精确路径的 20%+）。`-device cpu`
+下走宿主 CPU 回退，数值一致。
+
+### 3.2 一步到位：直接从 safetensors 量化（免中间 f16）
 
 ```bash
 ./build/bin/lhm-safetensors-quantize $MODEL_DIR models/muse-glimmer-1.5-q4_k_m.lmf \

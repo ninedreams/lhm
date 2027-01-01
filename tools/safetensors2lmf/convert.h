@@ -24,6 +24,11 @@ struct Options {
     DtypeMode     dtype = DtypeMode::Auto;
     uint64_t      max_mem_mb = 4096;
     QuantOptions  quant;     // policy 非空时逐张量按策略直接量化
+    // Muse Glimmer DFlash2 drafter（MuseGlimmerAssistantModel）目录：
+    // 含 drafter 自己的 config.json + safetensors。非空时把 drafter
+    // 权重以 `assistant.` 前缀写入同一 lmf，并把 drafter 超参展平为
+    // `assistant.*` KV（目标模型按此实现 DFlash2 投机钩子）。
+    std::string   assistant_dir;
 };
 
 // 把 model_dir（config.json + *.safetensors）转换为 out_path 的 lmf。
