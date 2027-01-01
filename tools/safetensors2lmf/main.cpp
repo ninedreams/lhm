@@ -27,13 +27,18 @@ DEFINE_string(dtype, "auto",
 DEFINE_uint64(max_mem_mb, 4096,
               "单张量转换的内存预算（MB）。张量峰值内存（源块 + f32 中间 + "
               "输出块）超过该值时自动分块流式转换，小内存机器可转换大模型");
+DEFINE_string(assistant, "",
+              "Muse Glimmer DFlash2 drafter 目录（MuseGlimmerAssistantModel："
+              "config.json + safetensors）。权重以 assistant.* 前缀并入 lmf，"
+              "供运行时 -spec_type dflash2 使用");
 
 int main(int argc, char** argv) {
     gflags::ParseCommandLineFlags(&argc, &argv, true);
     if (argc < 3) {
         std::fprintf(stderr,
                      "usage: lhm-safetensors2lmf <model_dir> <out.lmf> "
-                     "[-dtype auto|f32|f16|bf16|fp8]\n");
+                     "[-dtype auto|f32|f16|bf16|fp8] "
+                     "[-assistant <drafter_dir>]\n");
         return 1;
     }
 
@@ -45,6 +50,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     opts.max_mem_mb = FLAGS_max_mem_mb;
+    opts.assistant_dir = FLAGS_assistant;
 
     const std::string model_dir = argv[1];
     const std::string out_path  = argv[2];

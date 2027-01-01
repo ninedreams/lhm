@@ -67,9 +67,20 @@ public:
     //   第 i 段 = [i*(n/chunks), (i+1)*(n/chunks))，最后一段到 n（含
     //   余数，可能不对齐）。fn 只读写自己段内的数据（须线程安全）。
     // chunks<=1 时直接串行。阻塞至全部段完成。
+    //
+    // 嵌套调用（worker 线程内再 parallel_chunks）：本线程池只有固定 N 个
+    // worker，若 worker 在 fn 里再发布一代任务并等待 N 个 worker 全部
+    // 完成，则它自己正阻塞等待、无法执行新任务 —— 永久死锁。典型触发：
+    // drafter inject 按 token 分片，片内 wgemv 又按行分片。检测调用方是
+    // 本线程池 worker 时退化为当前线程串行执行整个区间（结果与并行一致，
+    // 只是放弃这一层的并行度；外层仍并行）。
     template <typename F>
     void parallel_chunks(int chunks, int64_t n, F&& fn) {
         if (n <= 0) return;
+        if (in_worker()) {          // 嵌套调用：串行，杜绝自我等待死锁
+            fn(0, n);
+            return;
+        }
         if (chunks > (int)workers_.size())
             chunks = (int)workers_.size();
         if (chunks <= 1) {
@@ -113,7 +124,22 @@ public:
     }
 
 private:
+    // 当前线程是否为本池 worker（含所有 ThreadPool 实例：同一线程同一时刻
+    // 只会处于一个 worker_loop 中，跨实例判断也能防止互等死锁）。
+    static bool& in_worker_flag() {
+        static thread_local bool flag = false;
+        return flag;
+    }
+    static bool in_worker() { return in_worker_flag(); }
+
     void worker_loop(int id) {
+        struct WorkerGuard {
+            explicit WorkerGuard(bool& f) : ref(f) { ref = true; }
+            ~WorkerGuard() { ref = false; }
+            bool& ref;
+        };
+        WorkerGuard guard(in_worker_flag());
+        (void)id;
         uint64_t seen  = 0;
         int      spins = 0;
         for (;;) {

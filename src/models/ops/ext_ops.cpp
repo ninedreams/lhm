@@ -443,9 +443,45 @@ bool k_qsa(void* v) {
     return true;
 }
 
+// ---- 层输入特征捕获（Capture：out = in 逐元素拷贝）----------------------
+bool check_capture(const ComputeGraph& g, const GraphNode& nd,
+                   std::string* err) {
+    const auto& p = *static_cast<const CaptureParams*>(params(nd));
+    if (cap(g, nd.inputs[0]) != p.rows * p.elems ||
+        cap(g, nd.outputs[0]) != p.rows * p.elems) {
+        if (err) *err = "Capture 输入/输出槽位与 rows*elems 不符";
+        return false;
+    }
+    return true;
+}
+bool k_capture(void* v) {
+    const Call& c = *static_cast<const Call*>(v);
+    const auto& p = *static_cast<const CaptureParams*>(params(c));
+    const uint32_t n = (uint32_t)((size_t)p.rows * (size_t)p.elems);
+    // Metal 设备端拷贝并入当前 command buffer，不打断整图批提交（避免逐层
+    // flush 导致 CPU/GPU 串行化）；其他后端经 L2 路由 flush 后 memcpy。
+    kernels::copy_route(c, out(c, 0), in(c, 0), n);
+    return true;
+}
+std::string dump_capture(const void* v) {
+    const auto& p = *static_cast<const CaptureParams*>(v);
+    AttrTail e;
+    e.i("rows", p.rows);
+    e.i("n", p.elems);
+    return e.s;
+}
+
 } // namespace
 
 // ---- ExtensionOp 描述符表（外部链接，供 L3 模型图构建引用）---------------
+const ExtensionOp kExtCapture = {
+    "Capture",
+    {OpCode::COPY},
+    false, StateKind::None, 1, 1, true,
+    &check_capture, &k_capture, nullptr, &dump_capture,
+    &clone_as<CaptureParams>,
+    true,   // metal_batchable：设备路径只编码拷贝内核，不中途 flush
+};
 const ExtensionOp kExtPlePrepare = {
     "PlePrepare",
     {OpCode::GEMV, OpCode::RMSNORM, OpCode::ADD, OpCode::MUL},

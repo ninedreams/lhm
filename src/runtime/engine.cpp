@@ -293,7 +293,7 @@ bool Engine::load(const Params& p) {
                  "greedy decode, sampling params (temp/top_k/top_p/seed/"
                  "repeat_penalty) are ignored");
     }
-    spec_draft_len_ = std::max(1, p.spec_draft_len);
+    spec_draft_len_ = p.spec_draft_len;
     spec_type_ = p.spec_type;
     pos_ = 0;
     if (!init_speculative_()) return false;
@@ -307,6 +307,13 @@ bool Engine::load(const Params& p) {
 bool Engine::init_speculative_() {
     drafter_.reset();
     spec_decoder_.reset();
+    if (spec_draft_len_ < 0) {
+        spec::ModelHooks* h = model_->spec_hooks();
+        const int rec = h ? h->spec_recommended_draft_len() : 0;
+        spec_draft_len_ = rec > 0 ? rec : 5;
+    } else {
+        spec_draft_len_ = std::max(1, spec_draft_len_);
+    }
     spec_cfg_ = spec::Config{};
     spec_cfg_.draft_len = spec_draft_len_;
     if (!speculative_) {

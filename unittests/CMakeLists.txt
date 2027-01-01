@@ -202,7 +202,8 @@ add_executable(test_muse_glimmer test_muse_glimmer.cpp
     $<TARGET_OBJECTS:lhm_media>
     $<TARGET_OBJECTS:lhm_graph>
     $<TARGET_OBJECTS:lhm_lmf>
-    $<TARGET_OBJECTS:lhm_quant>)
+    $<TARGET_OBJECTS:lhm_quant>
+    $<TARGET_OBJECTS:lhm_speculative>)
 target_include_directories(test_muse_glimmer PRIVATE
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}

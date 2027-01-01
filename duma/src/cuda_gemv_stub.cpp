@@ -78,6 +78,8 @@ void residual_add_dev(float*, const float*, int) {}
 
 void deltanet_step_dev(const DeltaNetArgs&) {}
 
+void* stream() { return nullptr; }
+
 bool graph_begin_capture() { return false; }
 
 void* graph_end_capture() { return nullptr; }

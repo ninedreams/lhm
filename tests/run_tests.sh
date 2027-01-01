@@ -166,6 +166,12 @@ if "$BUILD/lhm-quantize" "$QK" "$BUILD_DIR/requant.lmf" -q q8_0 \
     echo "FAIL: 已量化输入未被拒绝"
     exit 1
 fi
+
+# 6e) 主模型与 assistant（drafter）独立量化策略：lhm-quantize 与
+#     lhm-safetensors-quantize 均须支持 -assistant_q，缺省回退 -q
+python3 "$ROOT/tests/test_assistant_quant.py" "$BUILD" \
+    "$BUILD_DIR/assistant_q_test" \
+    || { echo "FAIL: -assistant_q 独立量化策略测试失败"; exit 1; }
 echo "quantize: 对齐预检/strict/混合档位/真实推理/拒绝重复量化 OK (q6_k=$N6 q4_k=$N4)"
 
 echo "run_tests.sh: ALL OK"

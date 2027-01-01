@@ -102,6 +102,17 @@ struct QsaParams {
     int nih = 0, idm = 0, top_k = 0, ratio = 0;
 };
 
+// ---- 层输入特征捕获（Muse Glimmer DFlash2 投机钩子）---------------------
+// out = in（rows × elems 逐元素拷贝）：emit_stack 在指定目标层的入口把
+// 残差流拷贝到持久槽位，供 spec::ModelHooks::last_layer_inputs 读取。
+// forward/forward_all 每次调用前由模型清空累积缓冲，图执行后逐 token 追加。
+struct CaptureParams {
+    int    rows  = 1;    // 批量 prefill token 数
+    int64_t elems = 0;   // 每行元素数（= hidden）
+};
+
+extern const ExtensionOp kExtCapture;
+
 extern const ExtensionOp kExtPlePrepare;
 extern const ExtensionOp kExtHcMix;
 extern const ExtensionOp kExtHcCombine;

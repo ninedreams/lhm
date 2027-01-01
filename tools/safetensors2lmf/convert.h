@@ -14,7 +14,8 @@ enum class DtypeMode { Auto, F32, F16, BF16, FP8 };
 bool parse_dtype_mode(const std::string& s, DtypeMode& out);
 
 struct QuantOptions {
-    std::string policy;      // 量化策略（quant.h 的 mix_valid 取值）；空=只转换不量化
+    std::string policy;      // 主模型量化策略（quant.h 的 mix_valid 取值）；空=只转换不量化
+    std::string assistant_policy;  // assistant.*（drafter）量化策略；空=与 policy 一致
     uint64_t    min_elems = 4096;  // 低于该元素数的张量不量化（保持未量化类型）
     std::string keep;        // 逗号分隔子串：名字命中的张量保持未量化
     bool        strict = false;    // 行宽与量化块不对齐时报错退出（默认跳过并告警）
@@ -24,6 +25,11 @@ struct Options {
     DtypeMode     dtype = DtypeMode::Auto;
     uint64_t      max_mem_mb = 4096;
     QuantOptions  quant;     // policy 非空时逐张量按策略直接量化
+    // Muse Glimmer DFlash2 drafter（MuseGlimmerAssistantModel）目录：
+    // 含 drafter 自己的 config.json + safetensors。非空时把 drafter
+    // 权重以 `assistant.` 前缀写入同一 lmf，并把 drafter 超参展平为
+    // `assistant.*` KV（目标模型按此实现 DFlash2 投机钩子）。
+    std::string   assistant_dir;
 };
 
 // 把 model_dir（config.json + *.safetensors）转换为 out_path 的 lmf。
