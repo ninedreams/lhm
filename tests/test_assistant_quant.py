@@ -198,6 +198,44 @@ def main():
         expect_ok=False)
     run([lmq, base_f32, lmq_split, "-q", "q4_k_m", "-assistant_q", "not_a_q"],
         expect_ok=False)
+
+    # ---- C. 输出参数为已存在目录：自动按 模型名-q[-assistant_q].lmf 命名 ----
+    out_dir = os.path.join(work_dir, "out_dir")
+    os.makedirs(out_dir, exist_ok=True)
+
+    run([stq, main_dir, out_dir, "-q", "q4_k_m", "-assistant", asst_dir,
+         "-min_elems", "1024"])
+    assert os.path.isfile(os.path.join(out_dir, "main-q4_k_m.lmf")), \
+        "stq 未正确生成 main-q4_k_m.lmf"
+    run([stq, main_dir, out_dir, "-q", "q4_k_m", "-assistant_q", "q8_0",
+         "-assistant", asst_dir, "-min_elems", "1024"])
+    auto_asst = os.path.join(out_dir, "main-q4_k_m-draft_q8_0.lmf")
+    assert os.path.isfile(auto_asst), "stq 未正确生成 main-q4_k_m-draft_q8_0.lmf"
+    check_split(inspect_dtypes(bin_dir, auto_asst),
+                {"mlp.gate_proj.weight": "q4_k", "self_attn.v_proj.weight": "q6_k"},
+                {"mlp.gate_proj.weight": "q8_0", "self_attn.v_proj.weight": "q8_0"})
+
+    # ModelScope 缓存目录结构 .../meta-models--Demo-7B/snapshots/master/（带尾斜杠）
+    ms_master = os.path.join(work_dir, "models",
+                             "meta-models--Demo-7B", "snapshots", "master")
+    os.makedirs(ms_master, exist_ok=True)
+    for fn in ("config.json", "model.safetensors"):
+        dst = os.path.join(ms_master, fn)
+        if os.path.exists(dst):
+            os.remove(dst)
+        os.symlink(os.path.join(main_dir, fn), dst)
+    run([stq, ms_master + "/", out_dir, "-q", "q4_k_m", "-min_elems", "1024"])
+    assert os.path.isfile(os.path.join(out_dir, "Demo-7B-q4_k_m.lmf")), \
+        "ModelScope 目录名提取失败，未生成 Demo-7B-q4_k_m.lmf"
+
+    run([lmq, base_f32, out_dir, "-q", "q4_k_m", "-min_elems", "1024"])
+    assert os.path.isfile(os.path.join(out_dir, "base_f32-q4_k_m.lmf")), \
+        "lhm-quantize 未正确生成 base_f32-q4_k_m.lmf"
+    run([lmq, base_f32, out_dir, "-q", "q4_k_m", "-assistant_q", "q8_0",
+         "-min_elems", "1024"])
+    assert os.path.isfile(os.path.join(out_dir, "base_f32-q4_k_m-draft_q8_0.lmf")), \
+        "lhm-quantize 未正确生成 base_f32-q4_k_m-draft_q8_0.lmf"
+
     print("test_assistant_quant: ALL OK")
 
 

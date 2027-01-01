@@ -8,6 +8,7 @@
 // （norm/gate 等小张量）保持原 dtype 不动，精度损失不划算。
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,8 @@ using lhm::LmfWriter;
 using lhm::quant::Type;
 
 DEFINE_string(q, "q8_0", "主模型量化类型/策略: q8_0 | q4_0 | q4_k_m 等");
+// 位置参数 <out.lmf> 也可传已存在的目录，此时自动在目录下生成
+// "<输入模型名>-<q>[-draft_<assistant_q>].lmf"。
 DEFINE_string(assistant_q, "",
               "assistant.* 前缀张量（drafter）的量化策略（取值同 -q，如 q8_0）；"
               "不设置时默认与 -q 一致。若希望 assistant 保持原 dtype 不量化，"
@@ -119,17 +122,36 @@ struct TypeOverride {
     bool        to_f16 = false;
 };
 
+// 若 out_arg 是已存在的目录，按 "<输入模型名>-<q>[-draft_<assistant_q>].lmf"
+// 自动拼出输出文件路径（未指定 -assistant_q 时不追加 draft 段）。
+std::string resolve_out_path(const std::string& out_arg,
+                             const std::string& in_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(fs::path(out_arg), ec)) return out_arg;
+    std::string name = fs::path(in_path).filename().string();
+    const std::string ext = ".lmf";
+    if (name.size() > ext.size() &&
+        name.compare(name.size() - ext.size(), ext.size(), ext) == 0)
+        name.resize(name.size() - ext.size());
+    std::string file = name + "-" + FLAGS_q;
+    if (!FLAGS_assistant_q.empty())
+        file += "-draft_" + FLAGS_assistant_q;
+    return (fs::path(out_arg) / (file + ".lmf")).string();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    gflags::SetUsageMessage("lhm-quantize <in.lmf> <out.lmf> "
+    gflags::SetUsageMessage("lhm-quantize <in.lmf> <out.lmf|out_dir> "
                             "[-q 类型|策略] [-min_elems 4096] (see --help)");
     gflags::ParseCommandLineFlags(&argc, &argv, true);
-    if (argc < 3) die("用法: lhm-quantize <in.lmf> <out.lmf> [-q q8_0|q4_0|"
-                      "q2_k..q8_k|qX_k_s|qX_k_m]");
+    if (argc < 3) die("用法: lhm-quantize <in.lmf> <out.lmf|out_dir> [-q q8_0|q4_0|"
+                      "q2_k..q8_k|qX_k_s|qX_k_m]（out_dir 为已存在目录时自动"
+                      "生成 <模型名>-<q>[-draft_<assistant_q>].lmf）");
 
     const std::string in_path  = argv[1];
-    const std::string out_path = argv[2];
+    const std::string out_path = resolve_out_path(argv[2], in_path);
 
     if (!lhm::quant::mix_valid(FLAGS_q))
         die("-q 非法: " + FLAGS_q + "（可用: f16 q8_0 q4_0 q2_k q3_k q4_k "

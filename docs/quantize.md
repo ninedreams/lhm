@@ -195,6 +195,18 @@ embedding / lm_head 不提档时，Qwen3.5-4B q4_k_m 的 top-2 token logit 间�
 
 `f16` 不是 quantize 的合法 `-q` 值（会提示改用 `safetensors2lmf -dtype f16`）。
 
+**输出参数传目录（两个量化工具通用）**：位置参数 `<out.lmf>` 若指向一个**已存在的目录**，
+工具会自动在该目录下生成文件名，命名规则为 `<模型名>-<q>[-draft_<assistant_q>].lmf`
+（第二段带 `draft_` 前缀标明 draft 策略，仅在显式传入非空 `-assistant_q` 时追加）：
+
+- `lhm-quantize` 的 `<模型名>` 取输入 lmf 文件名去掉 `.lmf`（如 `base-f16.lmf`
+  → `base-f16-q4_k_m-draft_q8_0.lmf`）。
+- `lhm-safetensors-quantize` 的 `<模型名>` 取 `model_dir` 的目录名（兼容 ModelScope
+  缓存路径 `.../<org>--<model>/snapshots/master` 及 `org--model` 前缀，提取出
+  `<model>`，如 `Demo-7B-q4_k_m.lmf`）。
+- 若输出路径不是已存在的目录，则原样作为文件路径使用（不自动创建目录）。
+  工具结束时打印的最终路径即实际落盘位置。
+
 ### 5.1 直接从 safetensors 量化（一步到位）
 
 `lhm-safetensors-quantize` 在转换阶段直接量化：safetensors 源张量解码/归一化到
