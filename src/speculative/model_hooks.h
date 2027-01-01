@@ -151,6 +151,16 @@ public:
         (void)hidden_size;
         return false;
     }
+
+    // 目标 KV cache 是否纯按位置索引（无 deltanet/循环递推状态），且
+    // forward_all 后 layer_inputs 前几行严格对应输入 token。满足时 L2
+    // 可用 pending-bonus 融合循环（把未写入 KV 的 bonus 留到下一轮批量
+    // 验证首行重算，省掉每轮独立的 bonus 前向与 restore_state）。
+    virtual bool kv_cache_positional_only() const { return false; }
+
+    // 模型推荐的投机 draft_len（仅在用户未显式指定 -spec_draft_len 时采用；
+    // 返回 <=0 表示无特殊推荐，用全局回退值）。
+    virtual int spec_recommended_draft_len() const { return 0; }
 };
 
 } // namespace lhm::spec

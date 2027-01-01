@@ -67,6 +67,12 @@ bool gemv2_dtype(uint32_t dtype, const uint8_t* w1, const uint8_t* w2,
 bool gemm_dtype(uint32_t dtype, const uint8_t* w, const float* X, float* Y,
                 uint32_t rows, uint32_t cols, uint32_t n);
 
+// 小批量多 token gemv（2 <= n <= 16）：每行权重块只读一次，在寄存器内与
+// n 个 token 做点积（fp32 累加，非 half-MMA），Y (n, rows) 行主序。
+// 仅支持 Q4_K(12) / Q6_K(14) 且 cols % 256 == 0；w/x/y 须已注册共享内存。
+bool gemv_mt_dtype(uint32_t dtype, const uint8_t* w, const float* x,
+                   float* y, uint32_t rows, uint32_t cols, uint32_t n);
+
 // ---- 轻量逐元素/归一化算子（与 gemv 同队列，并入同一批处理）----------
 // 返回 false 表示不支持/指针未就绪，调用方回退 CPU 路径。
 // rmsnorm：y[r] = x[r] * rsqrt(mean(x^2)+eps) * (plus_one ? 1+w : w)，
@@ -88,6 +94,21 @@ bool geglu(float* out, const float* a, const float* b, uint32_t n,
 // 累加，MoE 专家输出按门控权重求和时避免 CPU 读回）。
 bool axpy_scaled(float* dst, const float* src, uint32_t n, float s,
                  bool overwrite);
+
+// ---- DFlash2 drafter 块前向算子（并入当前批处理，不触发提交）----------------
+// 动态分组因果卷积：base 未注册时内部 stage_buffer 暂存；其余指针须已注册。
+bool dyn_conv_fused(const float* x, const float* dyn, const float* base,
+                    float* out, uint32_t n, uint32_t H, uint32_t K,
+                    uint32_t groups, uint32_t G, uint32_t dyn_stride);
+// per-head plain-w RMSNorm + split-half RoPE（x 原地，rope 每行 [cos|sin]）。
+bool qk_norm_rope(float* x, const float* w, const float* rope, uint32_t n,
+                  uint32_t nheads, uint32_t row_stride, uint32_t HD, float eps);
+// DFlash2 双向块注意力（上下文环形 KV float + 块内 kb/vb，无 gate/softcap）。
+bool dflash_bidir_attn(const float* q, const float* kb, const float* vb,
+                       const float* kc, const float* vc, float* out,
+                       uint32_t n, uint32_t NH, uint32_t NK, uint32_t HD,
+                       uint32_t CAP, uint32_t KVD, int64_t ctx_base,
+                       int64_t hi_ctx, int64_t pos0, int32_t WIN, float scale);
 
 // ---- MoE 融合专家内核（Gemma4 gemma4-26b-a4b 路径）----------------------
 // gate_up（Q4_K，每专家 2*inter 行，布局 [gate(inter)|up(inter)]）：

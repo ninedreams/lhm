@@ -8,6 +8,7 @@
 // （norm/gate 等小张量）保持原 dtype 不动，精度损失不划算。
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -23,7 +24,13 @@ using lhm::LmfTensorInfo;
 using lhm::LmfWriter;
 using lhm::quant::Type;
 
-DEFINE_string(q, "q8_0", "量化类型: q8_0 | q4_0");
+DEFINE_string(q, "q8_0", "主模型量化类型/策略: q8_0 | q4_0 | q4_k_m 等");
+// 位置参数 <out.lmf> 也可传已存在的目录，此时自动在目录下生成
+// "<输入模型名>-<q>[-draft_<assistant_q>].lmf"。
+DEFINE_string(assistant_q, "",
+              "assistant.* 前缀张量（drafter）的量化策略（取值同 -q，如 q8_0）；"
+              "不设置时默认与 -q 一致。若希望 assistant 保持原 dtype 不量化，"
+              "可传 -keep assistant.");
 DEFINE_int64(min_elems, 4096, "小于该元素数的张量跳过量化");
 DEFINE_uint64(max_mem_mb, 4096,
               "单张量量化内存预算（MB）。f32 视图 + 量化输出的峰值超过该值"
@@ -115,17 +122,36 @@ struct TypeOverride {
     bool        to_f16 = false;
 };
 
+// 若 out_arg 是已存在的目录，按 "<输入模型名>-<q>[-draft_<assistant_q>].lmf"
+// 自动拼出输出文件路径（未指定 -assistant_q 时不追加 draft 段）。
+std::string resolve_out_path(const std::string& out_arg,
+                             const std::string& in_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(fs::path(out_arg), ec)) return out_arg;
+    std::string name = fs::path(in_path).filename().string();
+    const std::string ext = ".lmf";
+    if (name.size() > ext.size() &&
+        name.compare(name.size() - ext.size(), ext.size(), ext) == 0)
+        name.resize(name.size() - ext.size());
+    std::string file = name + "-" + FLAGS_q;
+    if (!FLAGS_assistant_q.empty())
+        file += "-draft_" + FLAGS_assistant_q;
+    return (fs::path(out_arg) / (file + ".lmf")).string();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    gflags::SetUsageMessage("lhm-quantize <in.lmf> <out.lmf> "
+    gflags::SetUsageMessage("lhm-quantize <in.lmf> <out.lmf|out_dir> "
                             "[-q 类型|策略] [-min_elems 4096] (see --help)");
     gflags::ParseCommandLineFlags(&argc, &argv, true);
-    if (argc < 3) die("用法: lhm-quantize <in.lmf> <out.lmf> [-q q8_0|q4_0|"
-                      "q2_k..q8_k|qX_k_s|qX_k_m]");
+    if (argc < 3) die("用法: lhm-quantize <in.lmf> <out.lmf|out_dir> [-q q8_0|q4_0|"
+                      "q2_k..q8_k|qX_k_s|qX_k_m]（out_dir 为已存在目录时自动"
+                      "生成 <模型名>-<q>[-draft_<assistant_q>].lmf）");
 
     const std::string in_path  = argv[1];
-    const std::string out_path = argv[2];
+    const std::string out_path = resolve_out_path(argv[2], in_path);
 
     if (!lhm::quant::mix_valid(FLAGS_q))
         die("-q 非法: " + FLAGS_q + "（可用: f16 q8_0 q4_0 q2_k q3_k q4_k "
@@ -133,6 +159,13 @@ int main(int argc, char** argv) {
         if (FLAGS_q == "f16" || FLAGS_q == "bf16")
             die("-q " + FLAGS_q +
                 " 请使用 lhm-safetensors2lmf -dtype " + FLAGS_q);
+    if (!FLAGS_assistant_q.empty() &&
+        (!lhm::quant::mix_valid(FLAGS_assistant_q) ||
+         FLAGS_assistant_q == "f16" || FLAGS_assistant_q == "bf16" ||
+         FLAGS_assistant_q == "fp8"))
+        die("-assistant_q 非法: " + FLAGS_assistant_q +
+            "（取值同 -q 的量化策略，如 q8_0 / q4_k_m；若希望 assistant "
+            "保持原 dtype 不量化，请用 -keep assistant.）");
     Type qtype;
     lhm::quant::parse(FLAGS_q, qtype);  // 纯策略时有效；混合策略逐张量取
 
@@ -200,12 +233,20 @@ int main(int argc, char** argv) {
 
         // 1) 复制全部 KV 元数据（跳过旧的量化标记，避免重复量化时重复）
         for (const auto& kv : in.kv())
-            if (kv.key != "quant") out.add_kv(kv);
+            if (kv.key != "quant" && kv.key != "quant.assistant")
+                out.add_kv(kv);
         {
             LmfKV tag;
             tag.key = "quant";
             tag.type = lhm::LmfKVType::STRING;
             tag.s = FLAGS_q;
+            out.add_kv(tag);
+        }
+        if (!FLAGS_assistant_q.empty() && FLAGS_assistant_q != FLAGS_q) {
+            LmfKV tag;
+            tag.key = "quant.assistant";
+            tag.type = lhm::LmfKVType::STRING;
+            tag.s = FLAGS_assistant_q;
             out.add_kv(tag);
         }
 
@@ -276,10 +317,16 @@ int main(int argc, char** argv) {
                 elems >= (uint64_t)FLAGS_min_elems;
 
             // 混合策略：按张量名选择类型（v_proj/down_proj 提档）。
+            // assistant.* 前缀张量优先使用 -assistant_q（未设置时回退 -q）。
+            const std::string& qpolicy =
+                (t.name.rfind("assistant.", 0) == 0 &&
+                 !FLAGS_assistant_q.empty())
+                    ? FLAGS_assistant_q
+                    : FLAGS_q;
             Type  qt       = Type::F16;
             bool  quant_it = quantizable;
             if (quantizable) {
-                qt = lhm::quant::mix_pick(FLAGS_q, t.name);
+                qt = lhm::quant::mix_pick(qpolicy, t.name);
                 if (has_forced) qt = forced_t;
                 // 行宽块对齐预检：cols' 不是块大小整数倍时，dequant_row 按
                 // row*cols 定位块会跨块错位，文件写得出来但加载期
@@ -406,10 +453,12 @@ int main(int argc, char** argv) {
             skipped = "（其中 " + std::to_string(n_unaligned) +
                       " 个行宽未对齐被跳过: " + unaligned_sample +
                       (n_unaligned > 3 ? ", ..." : "") + "）";
-        std::printf("lhm-quantize: %s -> %s [-q %s]\n"
+        std::printf("lhm-quantize: %s -> %s [-q %s%s%s]\n"
                     "  quantized: %d tensors, kept: %d tensors%s\n"
                     "  weights: %.2f MB -> %.2f MB (%.1f%%)\n",
                     in_path.c_str(), out_path.c_str(), FLAGS_q.c_str(),
+                    FLAGS_assistant_q.empty() ? "" : " assistant_q=",
+                    FLAGS_assistant_q.c_str(),
                     n_quant, n_keep, skipped.c_str(),
                     bytes_in / 1048576.0, bytes_out / 1048576.0,
                     100.0 * (double)bytes_out / (double)bytes_in);

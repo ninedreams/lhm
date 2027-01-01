@@ -203,6 +203,96 @@ def add_multimodal(w):
     t("vision_projection.weight", [H, VPROJ], 0.25)
 
 
+def add_assistant_kvs(w):
+    """DFlash2 drafter（DFlash2DraftModel）超参（assistant.* KV）。
+
+    约定与 tools/safetensors2lmf -assistant 展平一致：特征 = 目标层
+    target_layers[i] 的输出（模型侧捕获层 i+1，size == num_hidden_layers）。
+    """
+    w.add_kv("assistant.arch", "dflash2")
+    w.add_kv("assistant.hidden_size", AH)
+    w.add_kv("assistant.num_hidden_layers", ALAYERS)
+    w.add_kv("assistant.num_attention_heads", AHEADS)
+    w.add_kv("assistant.num_key_value_heads", AKVHEADS)
+    w.add_kv("assistant.head_dim", AHD)
+    w.add_kv("assistant.intermediate_size", AINTER)
+    w.add_kv("assistant.vocab_size", V)
+    w.add_kv("assistant.block_size", ABLOCK)
+    w.add_kv("assistant.mask_token_id", AMASK)
+    w.add_kv("assistant.selector_top_k", ATOPK)
+    w.add_kv("assistant.selector_rank", ARANK)
+    w.add_kv("assistant.conv_kernel_size", ACONVK)
+    w.add_kv("assistant.conv_group_size", ACONVG)
+    w.add_kv("assistant.sliding_window", AWIN)
+    w.add_kv("assistant.input_embedding_scale", 1.0)
+    w.add_kv("assistant.rms_norm_eps", 1e-5)
+    w.add_kv("assistant.rope_theta", 10000.0)
+    w.add_kv("assistant.target_layers", ATARGET_LAYERS)
+
+
+def add_assistant_weights(w):
+    """DFlash2 drafter 权重（assistant.* 前缀，随机固定种子）。
+
+    无自有 embed/lm_head（块输入用目标 embedding，logits 用目标 lm_head）；
+    fc 融合各目标层特征；动态分组因果卷积 + 双码本 selector。
+    """
+    seed = 271828182
+
+    def rnd(scale=0.35):
+        nonlocal seed
+        seed = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
+        return (((seed >> 8) & 0xFFFF) / 65535.0 - 0.5) * 2 * scale
+
+    def t(name, dims, scale=0.35):
+        n = 1
+        for d in dims:
+            n *= d
+        w.add_tensor(name, dims,
+                     struct.pack("<%df" % n, *[rnd(scale) for _ in range(n)]))
+
+    t("assistant.fc.weight", [AH, len(ATARGET_LAYERS) * H])
+    t("assistant.hidden_norm.weight", [AH], 0.1)
+    t("assistant.norm.weight", [AH], 0.1)
+    t("assistant.selector.hidden_projection.weight", [ARANK, AH], 0.2)
+    t("assistant.selector.predecessor_codebook.weight", [V, ARANK], 0.2)
+    t("assistant.selector.successor_codebook.weight", [V, ARANK], 0.2)
+    groups = AH // ACONVG
+    for li in range(ALAYERS):
+        p = "assistant.layers.%d." % li
+        t(p + "input_layernorm.weight", [AH], 0.1)
+        t(p + "post_attention_layernorm.weight", [AH], 0.1)
+        t(p + "self_attn.q_proj.weight", [AHEADS * AHD, AH])
+        t(p + "self_attn.k_proj.weight", [AKVHEADS * AHD, AH])
+        t(p + "self_attn.v_proj.weight", [AKVHEADS * AHD, AH])
+        t(p + "self_attn.o_proj.weight", [AH, AHEADS * AHD])
+        t(p + "self_attn.q_norm.weight", [AHD], 0.1)
+        t(p + "self_attn.k_norm.weight", [AHD], 0.1)
+        t(p + "mlp.gate_proj.weight", [AINTER, AH])
+        t(p + "mlp.up_proj.weight", [AINTER, AH])
+        t(p + "mlp.down_proj.weight", [AH, AINTER])
+        for cv in ("attention_conv", "mlp_conv"):
+            t(p + cv + ".base_kernel", [2, ACONVK, AH], 0.2)
+            t(p + cv + ".kernel_projection.weight",
+              [2 * ACONVK * groups, AH], 0.2)
+
+
+# ---- DFlash2 drafter（DFlash2DraftModel）尺寸（tiny）----
+AH = 16                    # drafter hidden
+ALAYERS = 2
+AHEADS = 2
+AKVHEADS = 1               # GQA 2:1
+AHD = 8                    # head_dim（AH // AHEADS）
+AINTER = 24
+ABLOCK = 4                 # 训练分块大小（每轮最多 3 个候选）
+AMASK = V - 2              # MASK token id（tiny 词表内）
+ATOPK = 2                  # selector top-k
+ARANK = 4                  # 双码本秩
+ACONVK = 2                 # 动态卷积核
+ACONVG = 8                 # 分组卷积组宽（AH % ACONVG == 0）
+AWIN = 8                   # 双向窗口（> ABLOCK）
+ATARGET_LAYERS = [0, 2]    # 特征 = 目标层输出（捕获层 1/3，size == ALAYERS）
+
+
 def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
@@ -222,8 +312,16 @@ def main():
     write_text_stack(wm, before_tensors=add_multimodal_kvs)
     add_multimodal(wm)
     wm.close()
+
+    # DFlash2 drafter 变体：同文本栈 + tiny assistant（-spec_type dflash2）
+    ws = LmfWriter(os.path.join(out, "tiny_muse_glimmer_spec.lmf"))
+    ws.add_asset("tokenizer.json", tok_blob)
+    write_text_stack(ws, before_tensors=add_assistant_kvs)
+    add_assistant_weights(ws)
+    ws.close()
     print("wrote", os.path.join(out, "tiny_muse_glimmer.lmf"),
-          "and", os.path.join(out, "tiny_muse_glimmer_mm.lmf"))
+          "and", os.path.join(out, "tiny_muse_glimmer_mm.lmf"),
+          "and", os.path.join(out, "tiny_muse_glimmer_spec.lmf"))
 
 
 if __name__ == "__main__":

@@ -1012,8 +1012,22 @@ def step_build(rep):
         if rc:
             return
     rc, out = run_cmd(["cmake", "--build", BUILD, "-j"], timeout=1800)
-    rep.add("build", "cmake --build", PASS if rc == 0 else FAIL,
-            out.strip().splitlines()[-1] if out.strip() else "")
+    detail = out.strip().splitlines()[-1] if out.strip() else ""
+    if rc != 0:
+        # make 最后一行只是 "gmake: *** [Makefile:...] Error 2"，
+        # 把真正的编译/链接报错（error:/undefined reference 等）带出来。
+        lines = out.splitlines()
+        hits = []
+        for i, l in enumerate(lines):
+            if ("error:" in l or "undefined reference" in l or
+                    "Undefined symbols" in l or "collect2:" in l or
+                    "ld: " in l and "error" in l.lower()):
+                hits.append(l.strip())
+                if i + 1 < len(lines) and "undefined reference" in lines[i + 1]:
+                    hits.append("  " + lines[i + 1].strip())
+        if hits:
+            detail = (" | " + " ; ".join(hits[-8:]))[:600] + " || " + detail
+    rep.add("build", "cmake --build", PASS if rc == 0 else FAIL, detail)
     if rc:
         return
     rc, out = run_cmd(["ctest", "--test-dir", BUILD, "-N"], timeout=120)

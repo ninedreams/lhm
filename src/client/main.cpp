@@ -54,7 +54,7 @@ DEFINE_bool(spec, false,
             "speculative decoding (default false; true forces greedy decode "
             "and ignores sampling params; draft algorithm selected by "
             "-spec_type)");
-DEFINE_int32(spec_draft_len, 5, "speculative decoding draft length (tokens per turn)");
+DEFINE_int32(spec_draft_len, -1, "speculative decoding draft length (tokens per turn; -1 = model default)");
 DEFINE_string(spec_type, "auto",
               "speculative draft algorithm: auto | ngram | mtp | dflash | "
               "dflash2 (explicit type requires model hooks, else load fails)");
